@@ -1,0 +1,33 @@
+name: Web UI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+jobs:
+  web-ui:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web-ui
+
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+          cache: npm
+          cache-dependency-path: web-ui/package-lock.json
+      - name: Install dependencies
+        run: npm ci
+      - name: Unit tests
+        run: npm test
+      - name: Type check and build
+        run: npm run build
+      - name: Check built assets are up to date
+        working-directory: .
+        run: |
+          test -z "$(git status --porcelain -- module/static/ui)"
+          git diff --exit-code -- module/static/ui
