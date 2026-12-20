@@ -46,16 +46,17 @@ def get_latest_release(proxy_config: dict = None) -> dict:
             url="https://api.github.com/repos/tangyoha/telegram_media_downloader/releases/latest",
             headers=headers,
             proxies=proxies,
-            timeout=60,
+            timeout=10,
         )
-
+        latest_release = json.loads(response.text)
     except Exception as e:
         logger.warning(f"{e}")
         return {}
 
-    latest_release: dict = json.loads(response.text)
+    if not isinstance(latest_release, dict) or not latest_release.get("tag_name"):
+        return {}
 
-    if f"v{__version__}" != latest_release["tag_name"]:
+    if f"v{__version__}" != latest_release.get("tag_name"):
         return latest_release
 
     return {}
@@ -67,8 +68,8 @@ def check_for_updates(proxy_config: dict = None):
     Using Github API checks for new release and prints information of new release if available.
     """
     console = Console()
-    latest_release = get_latest_release(proxy_config)
     try:
+        latest_release = get_latest_release(proxy_config)
         if latest_release:
             update_message: str = (
                 f"## New version of Telegram-Media-Downloader is available - {latest_release['name']}\n"

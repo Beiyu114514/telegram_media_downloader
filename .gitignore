@@ -70,3 +70,6 @@ config.yaml
 data.yaml
 *.scss
 *.css.map
+
+# Web UI dependencies
+node_modules/

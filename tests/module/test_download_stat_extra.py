@@ -1,0 +1,137 @@
+"""Extra tests for module.download_stat."""
+
+import asyncio
+import time
+import unittest
+from unittest import mock
+
+import module.download_stat as ds
+from module.download_stat import (
+    TASK_STATUS_COMPLETED,
+    TASK_STATUS_FAILED,
+    TASK_STATUS_SKIPPED,
+    DownloadState,
+    _create_minimal_stat_locked,
+    _mark_task_completed_locked,
+    mark_download_finished,
+    update_download_status,
+)
+
+
+class _Node:
+    def __init__(self, chat_id=1, task_id=1):
+        self.chat_id = chat_id
+        self.task_id = task_id
+        self.is_stop_transmission = False
+
+
+class _Client:
+    def __init__(self):
+        self.stop_transmission = mock.Mock()
+
+
+class DownloadStatExtraTestCase(unittest.TestCase):
+    def setUp(self):
+        with ds._lock:  # pylint: disable=protected-access
+            ds._download_result.clear()  # pylint: disable=protected-access
+            ds._completed_order.clear()  # pylint: disable=protected-access
+            ds._total_download_speed = 0  # pylint: disable=protected-access
+            ds._total_download_size = 0  # pylint: disable=protected-access
+            ds._last_download_time = (
+                time.time() - 10
+            )  # pylint: disable=protected-access
+            ds._download_state = (
+                DownloadState.Downloading
+            )  # pylint: disable=protected-access
+
+    def test_mark_finished_edge_cases(self):
+        mark_download_finished(1, 2, "invalid")
+        self.assertEqual(ds.get_download_result(), {})
+
+        mark_download_finished(
+            1,
+            2,
+            TASK_STATUS_COMPLETED,
+            file_name="f.mp4",
+            file_path="/tmp/f.mp4",
+            total_size=10,
+        )
+        self.assertEqual(
+            ds.get_download_result()[1][2]["status"], TASK_STATUS_COMPLETED
+        )
+        # second call is a no-op
+        _mark_task_completed_locked(1, 2)
+        _mark_task_completed_locked(999, 1)
+        self.assertEqual(
+            ds.get_download_result()[1][2]["status"], TASK_STATUS_COMPLETED
+        )
+
+        mark_download_finished(1, 3, TASK_STATUS_FAILED, total_size=5)
+        self.assertEqual(ds.get_download_result()[1][3]["status"], TASK_STATUS_FAILED)
+        mark_download_finished(1, 4, TASK_STATUS_SKIPPED)
+        self.assertEqual(ds.get_download_result()[1][4]["status"], TASK_STATUS_SKIPPED)
+
+    def test_mark_completed_clamps_partial_size(self):
+        _create_minimal_stat_locked(
+            2, 5, file_name="a.mp4", total_size=100, down_byte=20
+        )
+        mark_download_finished(2, 5, TASK_STATUS_COMPLETED, total_size=100)
+        stat = ds.get_download_result()[2][5]
+        self.assertEqual(stat["down_byte"], 100)
+        self.assertEqual(stat["status"], TASK_STATUS_COMPLETED)
+
+    def test_minimal_stat_defaults(self):
+        stat = _create_minimal_stat_locked(3, 6)
+        self.assertEqual(stat["down_byte"], 0)
+        self.assertEqual(stat["file_name"], "")
+        self.assertEqual(stat["status"], ds.TASK_STATUS_DOWNLOADING)
+
+    def test_eviction_removes_empty_chat(self):
+        with mock.patch.object(ds, "MAX_COMPLETED_TASKS", 1):
+            asyncio.run(
+                update_download_status(
+                    10, 10, 1, "a", time.time() - 1, _Node(1), _Client()
+                )
+            )
+            asyncio.run(
+                update_download_status(
+                    10, 10, 2, "b", time.time() - 1, _Node(2), _Client()
+                )
+            )
+        result = ds.get_download_result()
+        self.assertNotIn(1, result)
+        self.assertIn(2, result)
+
+    def test_update_existing_task_and_completion(self):
+        node = _Node(10, task_id=7)
+        client = _Client()
+        start = time.time() - 5
+        with mock.patch.object(ds.time, "time", return_value=100.0):
+            asyncio.run(update_download_status(10, 100, 1, "f", start, node, client))
+        with mock.patch.object(ds.time, "time", return_value=102.0):
+            asyncio.run(update_download_status(100, 100, 1, "f", start, node, client))
+        stat = ds.get_download_result()[10][1]
+        self.assertEqual(stat["down_byte"], 100)
+        self.assertEqual(stat["status"], TASK_STATUS_COMPLETED)
+        self.assertGreaterEqual(stat["download_speed"], 0)
+
+        # update a completed task without total size
+        with mock.patch.object(ds.time, "time", return_value=103.0):
+            asyncio.run(update_download_status(120, 0, 1, "f", start, node, client))
+        self.assertEqual(ds.get_download_result()[10][1]["down_byte"], 120)
+
+    def test_paused_state_and_stop_signal(self):
+        node = _Node(11, task_id=1)
+        node.is_stop_transmission = True
+        client = _Client()
+        ds.set_download_state(DownloadState.StopDownload)
+
+        async def fake_sleep(_seconds):
+            ds.set_download_state(DownloadState.Downloading)
+
+        with mock.patch.object(ds.asyncio, "sleep", new=fake_sleep):
+            asyncio.run(
+                update_download_status(5, 100, 1, "f", time.time() - 1, node, client)
+            )
+        self.assertGreaterEqual(client.stop_transmission.call_count, 2)
+        self.assertEqual(ds.get_download_result()[11][1]["down_byte"], 5)

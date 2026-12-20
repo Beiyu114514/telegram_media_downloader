@@ -50,7 +50,8 @@
 #### Web page
 
 > After running, open a browser and visit `localhost:5000`
-> If it is a remote machine, you need to configure web_host: 0.0.0.0
+> If it is a remote machine, you need to configure `web_host: 0.0.0.0` and set `web_login_secret`; when no password is configured, only local requests may change settings or control downloads.
+> When running with Docker, add `web_host: 0.0.0.0` to `config.yaml` so the published port is reachable.
 
 
 <img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
@@ -66,7 +67,7 @@
 | Category             | Support                                          |
 | -------------------- | ------------------------------------------------ |
 | Language             | `Python 3.7` and above                           |
-| Download media types | audio, document, photo, video, video_note, voice |
+| Download media types | audio, document, photo, video, video_note, voice, animation, sticker, new_chat_photo |
 
 ### Version release plan
 
@@ -206,6 +207,7 @@ file_name_prefix:
 - file_name
 file_name_prefix_split: ' - '
 max_download_task: 5
+max_concurrent_chats: 5
 web_host: 127.0.0.1
 web_port: 5000
 language: EN
@@ -223,10 +225,12 @@ enable_download_txt: false
   - `chat_id` -  The id of the chat/channel you want to download media. Which you get from the above-mentioned steps.
   - `download_filter` - Download filter, see [How to use Filter](https://github.com/tangyoha/telegram_media_downloader/wiki/How-to-use-Filter)
   - `last_read_message_id` - If it is the first time you are going to read the channel let it be `0` or if you have already used this script to download media it will have some numbers which are auto-updated after the scripts successful execution. Don't change it.
+  - `topic_title` - Optional forum topic folder name. When set (or auto-detected from a `topic_id == N` / `message_thread_id == N` download filter), files are saved under `chat_title/topic_title/...`. Duplicate `chat_id` entries are supported (for example one per topic filter).
   - `ids_to_retry` - `Leave it as it is.` This is used by the downloader script to keep track of all skipped downloads so that it can be downloaded during the next execution of the script.
 - **media_types** - Type of media to download, you can update which type of media you want to download it can be one or any of the available types.
 - **file_formats** - File types to download for supported media types which are `audio`, `document` and `video`. Default format is `all`, downloads all files.
 - **save_path** - The root directory where you want to store downloaded files.
+- **temp_save_path** - Optional temporary download directory. Defaults to `<save_path>/temp` so finalizing a download is an atomic rename on the same filesystem.
 - **file_path_prefix** - Store file subfolders, the order of the list is not fixed, can be randomly combined.
   - `chat_title`      - Channel or group title, it will be chat id if not exist title.
   - `media_datetime`  - Media date.
@@ -244,16 +248,24 @@ enable_download_txt: false
   - `caption` - The title of the message (may be empty)
 - **file_name_prefix_split** - Custom file name prefix symbol, the default is `-`
 - **max_download_task** - The maximum number of task download tasks, the default is 5.
+- **max_concurrent_chats** - The maximum number of chats/channels downloaded concurrently. The default is `0` (unlimited); set a positive integer to limit concurrency.
 - **hide_file_name** - Whether to hide the web interface file name, default `false`
 - **web_host** - Web host
 - **web_port** - Web port
 - **language** - Application language, the default is English (`EN`), optional `ZH`(Chinese),`RU`,`UA`
-- **web_login_secret** - Web page login password, if not configured, no login is required to access the web page
+- **web_login_secret** - Web page login password. If not configured, the page is accessible locally without login, and only loopback requests may change configuration or pause/resume downloads; configure it before exposing the web UI remotely.
 - **log_level** - see `logging._nameToLevel`.
 - **forward_limit** - Limit the number of forwards per minute, the default is 33, please do not modify this parameter by default.
 - **allowed_user_ids** - Who is allowed to use the robot? The default login account can be used. Please add single quotes to the name with @.
 - **date_format** Support custom configuration of media_datetime format in file_path_prefix.see [python-datetime](https://docs.python.org/3/library/datetime.html)
 - **enable_download_txt** Enable download txt file, default `false`
+
+### Reliability
+
+- Download tasks are persisted in `log/tasks.json`; unfinished tasks are re-queued and recovered on the next start after a crash or container restart.
+- `SIGTERM` triggers a graceful shutdown that flushes download progress, `config.yaml` and `data.yaml` before exit.
+- FloodWait uses an interruptible global cooldown instead of blocking the queue, with tiered retry backoff (10/60/300s for normal errors, 60/120/300s for timeout/network errors) and a 600s per-file FloodWait cap.
+- Failed downloads clean up `.temp` files, and an existing file with a mismatched size is backed up to `.bak` before re-downloading and restored if the retry fails.
 
 ## Execution
 

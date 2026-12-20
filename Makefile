@@ -1,6 +1,6 @@
 TEST_ARTIFACTS ?= /tmp/coverage
 
-.PHONY: install dev_install static_type_check pylint style_check test
+.PHONY: install dev_install static_type_check pylint style_check test ui_install ui_dev ui_build ui_test
 
 install:
 	python3 -m pip install --upgrade pip setuptools
@@ -20,7 +20,20 @@ style_check: static_type_check pylint
 test:
 	py.test --cov media_downloader --doctest-modules \
 		--cov utils \
+		--cov module \
 		--cov-report term-missing \
 		--cov-report html:${TEST_ARTIFACTS} \
 		--junit-xml=${TEST_ARTIFACTS}/media-downloader.xml \
 		tests/
+
+ui_install:
+	cd web-ui && npm ci
+
+ui_dev:
+	cd web-ui && npm run dev
+
+ui_build:
+	cd web-ui && npm run build
+
+ui_test:
+	cd web-ui && npm test

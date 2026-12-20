@@ -4,9 +4,22 @@ from datetime import datetime
 from typing import AsyncGenerator, Optional, Union
 
 import pyrogram
+from loguru import logger
 
 # pylint: disable = W0611
 from pyrogram import raw, types, utils
+
+from module.flood_wait import (
+    MAX_FLOOD_WAIT_TOTAL,
+    record_flood_wait,
+    sleep_with_stop,
+    wait_for_cooldown,
+)
+
+_FLOOD_ERROR_TYPES = (
+    pyrogram.errors.FloodWait,
+    pyrogram.errors.FloodPremiumWait,
+)
 
 
 async def get_chunk_v2(
@@ -18,7 +31,7 @@ async def get_chunk_v2(
     max_id: int = 0,
     from_message_id: int = 0,
     from_date: datetime = utils.zero_datetime(),
-    reverse: bool = False
+    reverse: bool = False,
 ):
     """get chunk"""
     from_message_id = from_message_id or (1 if reverse else 0)
@@ -57,6 +70,7 @@ async def get_chat_history_v2(
     offset_id: int = 0,
     offset_date: datetime = utils.zero_datetime(),
     reverse: bool = False,
+    node=None,
 ) -> Optional[AsyncGenerator["types.Message", None]]:
     """Get messages from a chat history."""
     current = 0
@@ -64,16 +78,39 @@ async def get_chat_history_v2(
     limit = min(100, total)
 
     while True:
-        messages = await get_chunk_v2(
-            client=self,
-            chat_id=chat_id,
-            limit=limit,
-            offset=offset,
-            max_id=max_id + 1 if max_id else 0,
-            from_message_id=offset_id,
-            from_date=offset_date,
-            reverse=reverse,
-        )
+        flood_attempts = 0
+        chunk_flood_total = 0.0
+        while True:
+            if not await wait_for_cooldown(node, sleep_func=sleep_with_stop):
+                return
+            try:
+                messages = await get_chunk_v2(
+                    client=self,
+                    chat_id=chat_id,
+                    limit=limit,
+                    offset=offset,
+                    max_id=max_id + 1 if max_id else 0,
+                    from_message_id=offset_id,
+                    from_date=offset_date,
+                    reverse=reverse,
+                )
+                break
+            except _FLOOD_ERROR_TYPES as wait_err:
+                wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
+                flood_attempts += 1
+                chunk_flood_total += wait_val
+                record_flood_wait(wait_val)
+                if flood_attempts > 5 or chunk_flood_total > MAX_FLOOD_WAIT_TOTAL:
+                    logger.error(
+                        f"get_chat_history FloodWait cap exceeded for chat "
+                        f"{chat_id} ({int(chunk_flood_total)}s)"
+                    )
+                    raise
+                logger.warning(
+                    f"get_chat_history FloodWait {wait_val}s for chat {chat_id}, waiting"
+                )
+                # The next iteration waits for the global cooldown before
+                # retrying, honoring stop requests.
 
         if not messages:
             break_count = offset_id - 1

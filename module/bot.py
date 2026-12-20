@@ -67,7 +67,7 @@ class DownloadBot:
         meta = MetaData(datetime(2022, 8, 5, 14, 35, 12), 0, "", 0, 0, 0, "", 0)
         self.filter.set_meta_data(meta)
 
-        self.download_filter: List[str] = []
+        self.download_filter: str = ""
         self.task_id: int = 0
         self.reply_task = None
 
@@ -122,7 +122,10 @@ class DownloadBot:
         bool
         """
 
-        self.download_filter = _config.get("download_filter", self.download_filter)
+        download_filter = _config.get("download_filter", self.download_filter)
+        if isinstance(download_filter, list):
+            download_filter = download_filter[0] if download_filter else ""
+        self.download_filter = download_filter or ""
 
         return True
 
@@ -130,7 +133,7 @@ class DownloadBot:
         """Update config from str."""
         self.config["download_filter"] = self.download_filter
 
-        with open("d", "w", encoding="utf-8") as yaml_file:
+        with open(self.config_path, "w", encoding="utf-8") as yaml_file:
             self._yaml.dump(self.config, yaml_file)
 
     async def start(
@@ -528,7 +531,8 @@ async def add_filter(client: pyrogram.Client, message: pyrogram.types.Message):
     filter_str = replace_date_time(args[1])
     res, err = _bot.filter.check_filter(filter_str)
     if res:
-        _bot.app.down = args[1]
+        _bot.download_filter = filter_str
+        _bot.update_config()
         await client.send_message(
             message.from_user.id, f"{_t('Add download filter')} : {args[1]}"
         )
@@ -789,10 +793,12 @@ async def remove_replace_advertisement_filter(
             await client.send_message(
                 message.from_user.id, f"{_t('Remove filter')} : {filter_str}"
             )
+            _bot.app.update_config(True)
         else:
-            _bot.app.replace_advertisement_list.append(filter_str)
-            await client.send_message()
-        _bot.app.update_config(True)
+            await client.send_message(
+                message.from_user.id,
+                f"{_t('Filter')} : {filter_str} {_t('not exist')}",
+            )
     except Exception as e:
         await client.send_message(
             message.from_user.id, f"{_t('Add filter')} : {filter_str}\n{e}"
@@ -900,7 +906,7 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
             if download_message:
                 await direct_download(_bot, entity.id, message, download_message)
             else:
-                client.send_message(
+                await client.send_message(
                     message.from_user.id,
                     f"{_t('From')} {entity.title} {_t('download')} {message_id} {_t('error')}!",
                     reply_to_message_id=message.id,
@@ -955,6 +961,8 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
         limit = end_offset_id - start_offset_id + 1
 
     download_filter = args[4] if len(args) > 4 else None
+    if not download_filter:
+        download_filter = _bot.download_filter or None
 
     if download_filter:
         download_filter = replace_date_time(download_filter)
@@ -1064,6 +1072,8 @@ async def get_forward_task_node(
         )
         return None
 
+    if not download_filter:
+        download_filter = _bot.download_filter or None
     if download_filter:
         download_filter = replace_date_time(download_filter)
         res, err = _bot.filter.check_filter(download_filter)
@@ -1071,6 +1081,7 @@ async def get_forward_task_node(
             await client.send_message(
                 message.from_user.id, err, reply_to_message_id=message.id
             )
+            return None
 
     last_reply_message = await client.send_message(
         message.from_user.id,
@@ -1277,14 +1288,19 @@ async def check_new_messages(
         # Only get the most recent message if last_message_id is 0
         if last_message_id == 0:
             async for message in get_chat_history_v2(  # type: ignore
-                client, chat_id, limit=1  # Get only the latest message
+                client, chat_id, limit=1, node=node  # Get only the latest message
             ):
                 last_message_id = message.id
                 return last_message_id
 
         # Otherwise check for new messages after last_message_id
         async for message in get_chat_history_v2(  # type: ignore
-            client, chat_id, limit=100, offset_id=last_message_id, reverse=True
+            client,
+            chat_id,
+            limit=100,
+            offset_id=last_message_id,
+            reverse=True,
+            node=node,
         ):
             if message.id > last_message_id:
                 if not node.has_protected_content:

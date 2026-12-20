@@ -22,7 +22,8 @@ services:
       - "./data.yaml:/app/data.yaml"
       - "./log/:/app/log/"
       - "./sessions/:/app/sessions"
-      - "./temp/:/app/temp"
+      # Temporary files live under ./downloads/temp so finalizing a download
+      # stays on one filesystem (atomic rename). Do not mount temp separately.
     #restart: "unless-stopped"
 # volumes:
 #   sessions:

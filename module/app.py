@@ -1,7 +1,9 @@
 """Application module"""
 
 import asyncio
+import functools
 import os
+import threading
 import time
 from asyncio import Lock
 from concurrent.futures import ThreadPoolExecutor
@@ -135,6 +137,8 @@ class TaskNode:
         task_type: TaskType = TaskType.Download,
         task_id: int = 0,
         topic_id: int = 0,
+        topic_title: Optional[str] = None,
+        config_key=None,
     ):
         self.chat_id = chat_id
         self.from_user_id = from_user_id
@@ -173,6 +177,12 @@ class TaskNode:
         self.upload_status: dict = {}
         self.upload_stat_dict: dict = {}
         self.topic_id = topic_id
+        self.topic_title = topic_title
+        self.config_key = config_key
+        self.task_source: Optional[str] = None
+        self.last_download_error: str = ""
+        self.last_skip_reason: str = ""
+        self._counted_message_ids: set = set()
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}
 
@@ -308,6 +318,8 @@ class ChatDownloadConfig:
         self.need_check: bool = False
         self.upload_telegram_chat_id: Union[int, str] = None
         self.node: TaskNode = TaskNode(0)
+        self.chat_id: Union[int, str, None] = None
+        self.topic_title: Optional[str] = None
 
 
 def get_config(config, key, default=None, val_type=str, verbose=True):
@@ -374,7 +386,9 @@ class Application:
         self.chat_download_config: dict = {}
 
         self.save_path = os.path.join(os.path.abspath("."), "downloads")
-        self.temp_save_path = os.path.join(os.path.abspath("."), "temp")
+        # Keep temporary downloads on the same filesystem as save_path so
+        # finalizing a download is an atomic rename instead of a cross-device copy.
+        self.temp_save_path = os.path.join(os.path.abspath("."), "downloads", "temp")
         self.api_id: str = ""
         self.api_hash: str = ""
         self.bot_token: str = ""
@@ -395,9 +409,10 @@ class Application:
         self.caption_name_dict: dict = {}
         self.caption_entities_dict: dict = {}
         self.max_concurrent_transmissions: int = 1
-        self.web_host: str = "0.0.0.0"
+        self.web_host: str = "127.0.0.1"
         self.web_port: int = 5000
         self.max_download_task: int = 5
+        self.max_concurrent_chats: int = 0
         self.language = Language.EN
         self.after_upload_telegram_delete: bool = True
         self.web_login_secret: str = ""
@@ -421,6 +436,11 @@ class Application:
 
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
+        self.config_lock = threading.RLock()
+        self.progress_save_interval = 30
+        self.progress_save_every = 50
+        self._progress_last_save_time = time.time()
+        self._progress_last_finish_count = 0
 
         self.executor = ThreadPoolExecutor(
             min(32, (os.cpu_count() or 0) + 4), thread_name_prefix="multi_task"
@@ -443,6 +463,9 @@ class Application:
         # TODO: judge the storage if enough,and provide more path
         if _config.get("save_path") is not None:
             self.save_path = _config["save_path"]
+            self.temp_save_path = os.path.join(self.save_path, "temp")
+        if _config.get("temp_save_path"):
+            self.temp_save_path = _config["temp_save_path"]
 
         self.api_id = _config["api_id"]
         self.api_hash = _config["api_hash"]
@@ -502,6 +525,16 @@ class Application:
         self.max_download_task = _config.get(
             "max_download_task", self.max_download_task
         )
+
+        max_concurrent_chats = _config.get(
+            "max_concurrent_chats", self.max_concurrent_chats
+        )
+        if isinstance(max_concurrent_chats, int) and not isinstance(
+            max_concurrent_chats, bool
+        ):
+            self.max_concurrent_chats = max(0, max_concurrent_chats)
+        else:
+            logger.warning("max_concurrent_chats is not int")
 
         self.max_concurrent_transmissions = self.max_download_task * 5
 
@@ -585,25 +618,31 @@ class Application:
 
         if _config.get("chat"):
             chat = _config["chat"]
+            key_counter: dict = {}
             for item in chat:
                 if "chat_id" in item:
-                    self.chat_download_config[item["chat_id"]] = ChatDownloadConfig()
-                    self.chat_download_config[
-                        item["chat_id"]
-                    ].last_read_message_id = item.get("last_read_message_id", 0)
-                    self.chat_download_config[
-                        item["chat_id"]
-                    ].download_filter = item.get("download_filter", "")
-                    self.chat_download_config[
-                        item["chat_id"]
-                    ].upload_telegram_chat_id = item.get(
+                    base_id = item["chat_id"]
+                    count = key_counter.get(base_id, 0)
+                    key_counter[base_id] = count + 1
+                    config_key = base_id if count == 0 else f"{base_id}#{count}"
+                    cfg = ChatDownloadConfig()
+                    cfg.chat_id = base_id
+                    cfg.last_read_message_id = item.get("last_read_message_id", 0)
+                    cfg.download_filter = item.get("download_filter", "")
+                    cfg.upload_telegram_chat_id = item.get(
                         "upload_telegram_chat_id", None
                     )
+                    cfg.topic_title = item.get("topic_title", None)
+                    self.chat_download_config[config_key] = cfg
         elif _config.get("chat_id"):
             # Compatible with lower versions
             self._chat_id = _config["chat_id"]
 
             self.chat_download_config[self._chat_id] = ChatDownloadConfig()
+            self.chat_download_config[self._chat_id].chat_id = self._chat_id
+            self.chat_download_config[self._chat_id].topic_title = _config.get(
+                "topic_title", None
+            )
 
             if _config.get("ids_to_retry"):
                 self.chat_download_config[self._chat_id].ids_to_retry = _config[
@@ -707,15 +746,22 @@ class Application:
         elif self.cloud_drive_config.upload_adapter == "aligo":
             ret = await self.loop.run_in_executor(
                 self.executor,
-                CloudDrive.aligo_upload_file(
-                    self.cloud_drive_config, self.save_path, local_file_path
+                functools.partial(
+                    CloudDrive.aligo_upload_file,
+                    self.cloud_drive_config,
+                    self.save_path,
+                    local_file_path,
                 ),
             )
 
         return ret
 
     def get_file_save_path(
-        self, media_type: str, chat_title: str, media_datetime: str
+        self,
+        media_type: str,
+        chat_title: str,
+        media_datetime: str,
+        topic_title: Optional[str] = None,
     ) -> str:
         """Get file save path prefix.
 
@@ -740,6 +786,8 @@ class Application:
         for prefix in self.file_path_prefix:
             if prefix == "chat_title":
                 res = os.path.join(res, chat_title)
+                if topic_title:
+                    res = os.path.join(res, validate_title(str(topic_title)))
             elif prefix == "media_datetime":
                 res = os.path.join(res, media_datetime)
             elif prefix == "media_type":
@@ -834,6 +882,12 @@ class Application:
         immediate: bool
             If update config immediate,default True
         """
+        with self.config_lock:
+            self._update_config_locked(immediate)
+
+    # pylint: disable = R0912
+    def _update_config_locked(self, immediate: bool = True):
+        """Update config while holding ``config_lock``."""
         # TODO: fix this not exist chat
         if not self.app_data.get("chat") and self.config.get("chat"):
             self.app_data["chat"] = [
@@ -841,17 +895,21 @@ class Application:
             ]
         idx = 0
         # pylint: disable = R1733
-        for key, value in self.chat_download_config.items():
+        for key, value in list(self.chat_download_config.items()):
             # pylint: disable = W0201
-            unfinished_ids = set(value.ids_to_retry)
+            node = value.node
+            download_status = dict(getattr(node, "download_status", {}) or {})
+            retry_ids = list(value.ids_to_retry)
+            unfinished_ids = set(retry_ids)
 
-            for it in value.ids_to_retry:
-                if value.node.download_status.get(
-                    it, DownloadStatus.FailedDownload
-                ) in [DownloadStatus.SuccessDownload, DownloadStatus.SkipDownload]:
-                    unfinished_ids.remove(it)
+            for it in retry_ids:
+                if download_status.get(it, DownloadStatus.FailedDownload) in [
+                    DownloadStatus.SuccessDownload,
+                    DownloadStatus.SkipDownload,
+                ]:
+                    unfinished_ids.discard(it)
 
-            for _idx, _value in value.node.download_status.items():
+            for _idx, _value in list(download_status.items()):
                 if _value not in (
                     DownloadStatus.SuccessDownload,
                     DownloadStatus.SkipDownload,
@@ -871,6 +929,11 @@ class Application:
             self.app_data["chat"][idx]["chat_id"] = key
             self.app_data["chat"][idx]["ids_to_retry"] = value.ids_to_retry
             idx += 1
+
+        self._progress_last_save_time = time.time()
+        self._progress_last_finish_count = sum(
+            value.finish_task for value in self.chat_download_config.values()
+        )
 
         self.config["save_path"] = self.save_path
         self.config["file_path_prefix"] = self.file_path_prefix
@@ -897,12 +960,11 @@ class Application:
         self.config["group_add_advertisement"] = self.group_add_advertisement
 
         if immediate:
+            yaml_dumper = yaml.YAML()
             with open(self.config_file, "w", encoding="utf-8") as yaml_file:
-                _yaml.dump(self.config, yaml_file)
-
-        if immediate:
+                yaml_dumper.dump(self.config, yaml_file)
             with open(self.app_data_file, "w", encoding="utf-8") as yaml_file:
-                _yaml.dump(self.app_data, yaml_file)
+                yaml_dumper.dump(self.app_data, yaml_file)
 
     def set_language(self, language: Language):
         """Set Language"""
@@ -1029,11 +1091,40 @@ class Application:
         if download_status is DownloadStatus.SuccessDownload:
             self.total_download_task += 1
 
-        if node.chat_id not in self.chat_download_config:
-            return
+        config_key = getattr(node, "config_key", None) or node.chat_id
+        if config_key not in self.chat_download_config:
+            if node.chat_id in self.chat_download_config:
+                config_key = node.chat_id
+            else:
+                return
 
-        self.chat_download_config[node.chat_id].finish_task += 1
+        self.chat_download_config[config_key].finish_task += 1
 
-        self.chat_download_config[node.chat_id].last_read_message_id = max(
-            self.chat_download_config[node.chat_id].last_read_message_id, message_id
+        counted = getattr(node, "_counted_message_ids", None)
+        if counted is None:
+            counted = set()
+            node._counted_message_ids = counted
+        counted.add(message_id)
+
+        self.chat_download_config[config_key].last_read_message_id = max(
+            self.chat_download_config[config_key].last_read_message_id, message_id
         )
+        self._maybe_persist_progress()
+
+    def _maybe_persist_progress(self):
+        """Persist progress periodically so a crash does not lose everything."""
+        if not self.config_file:
+            return
+        finished = sum(
+            value.finish_task for value in self.chat_download_config.values()
+        )
+        now = time.time()
+        if (
+            now - self._progress_last_save_time < self.progress_save_interval
+            and finished - self._progress_last_finish_count < self.progress_save_every
+        ):
+            return
+        try:
+            self.update_config()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(f"failed to persist download progress: {exc}")

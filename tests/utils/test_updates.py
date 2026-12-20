@@ -123,6 +123,11 @@ class TestUpdates(unittest.TestCase):
         # Check the result
         self.assertEqual(result, {})
 
+    @patch("requests.get")
+    def test_get_latest_release_rejects_non_json(self, mock_get):
+        mock_get.return_value = MagicMock(text="<html>rate limited</html>")
+        self.assertEqual(get_latest_release({}), {})
+
     @patch("utils.updates.get_latest_release")
     @patch("utils.updates.Console")
     def test_check_for_updates(self, mock_console, mock_get_latest_release):

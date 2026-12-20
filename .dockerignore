@@ -30,3 +30,5 @@ LICENSE
 dev-requirements.txt
 gen_filter_cache.py
 screenshot/
+
+web-ui/node_modules/

@@ -24,6 +24,7 @@ from media_downloader import (
     save_msg_to_file,
     worker,
 )
+from module import flood_wait
 from module.app import Application, DownloadStatus, TaskNode
 from module.cloud_drive import CloudDriveConfig
 from module.pyrogram_extension import (
@@ -114,6 +115,7 @@ def rest_app(conf: dict):
     app.hide_file_name = False
     app.caption_name_dict: dict = {}
     app.max_concurrent_transmissions: int = 1
+    app.max_concurrent_chats: int = 0
     app.web_host: str = "localhost"
     app.web_port: int = 5000
     app.config_file = "config_test.yaml"
@@ -121,6 +123,7 @@ def rest_app(conf: dict):
     app.config = conf
     app.assign_config(conf)
     app.assign_app_data(conf)
+    flood_wait.clear_cooldown()
 
 
 def mock_manage_duplicate_file(file_path: str) -> str:
@@ -359,7 +362,11 @@ def check_for_updates(_: dict = None):
 class MediaDownloaderTestCase(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.loop = asyncio.get_event_loop()
+        try:
+            cls.loop = asyncio.get_event_loop()
+        except RuntimeError:
+            cls.loop = asyncio.new_event_loop()
+            asyncio.set_event_loop(cls.loop)
         rest_app(MOCK_CONF)
 
     # @mock.patch("media_downloader.app.save_path", new=MOCK_DIR)
@@ -857,6 +864,38 @@ class MediaDownloaderTestCase(unittest.TestCase):
         app.chat_download_config[8654123].download_filter = "id != 1213"
         self.loop.run_until_complete(download_all_chat(client))
         moc_put.assert_called()
+
+    def test_download_all_chat_concurrent(self):
+        conf = dict(MOCK_CONF)
+        conf["chat"] = [
+            {"chat_id": 1001, "last_read_message_id": 0},
+            {"chat_id": 1002, "last_read_message_id": 0},
+            {"chat_id": 1003, "last_read_message_id": 0},
+        ]
+        rest_app(conf)
+        client = MockClient()
+
+        async def fake_download_chat_task(client, chat_download_config, node):
+            state["active"] += 1
+            state["max_active"] = max(state["max_active"], state["active"])
+            await asyncio.sleep(0.05)
+            state["active"] -= 1
+
+        state = {"active": 0, "max_active": 0}
+        with mock.patch(
+            "media_downloader.download_chat_task", new=fake_download_chat_task
+        ):
+            app.max_concurrent_chats = 0
+            self.loop.run_until_complete(download_all_chat(client))
+            self.assertEqual(state["max_active"], 3)
+            for value in app.chat_download_config.values():
+                self.assertTrue(value.need_check)
+
+            state["active"] = 0
+            state["max_active"] = 0
+            app.max_concurrent_chats = 2
+            self.loop.run_until_complete(download_all_chat(client))
+            self.assertEqual(state["max_active"], 2)
 
     def test_can_download(self):
         file_formats = {

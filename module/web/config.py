@@ -1,0 +1,478 @@
+"""Configuration read/write service for the web UI.
+
+Only whitelisted, user-facing download settings can be changed. Sensitive
+fields (Telegram credentials and the web password) are returned masked.
+"""
+
+import asyncio
+import copy
+import os
+import threading
+from contextlib import nullcontext
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import utils
+
+MEDIA_TYPE_OPTIONS = [
+    "audio",
+    "document",
+    "photo",
+    "video",
+    "voice",
+    "video_note",
+    "animation",
+    "sticker",
+    "new_chat_photo",
+]
+FILE_PATH_PREFIX_OPTIONS = ["chat_title", "media_datetime", "media_type"]
+FILE_NAME_PREFIX_OPTIONS = ["message_id", "file_name", "caption"]
+
+WRITABLE_FIELDS = (
+    "save_path",
+    "media_types",
+    "file_path_prefix",
+    "file_name_prefix",
+    "file_name_prefix_split",
+    "hide_file_name",
+    "enable_download_txt",
+    "date_format",
+    "max_download_task",
+    "max_concurrent_chats",
+    "filter_advertisement_list",
+    "replace_advertisement_list",
+)
+
+RESTART_FIELDS = {"max_download_task", "max_concurrent_chats"}
+
+_FIELD_ATTRS = {
+    "save_path": "save_path",
+    "media_types": "media_types",
+    "file_path_prefix": "file_path_prefix",
+    "file_name_prefix": "file_name_prefix",
+    "file_name_prefix_split": "file_name_prefix_split",
+    "hide_file_name": "hide_file_name",
+    "enable_download_txt": "enable_download_txt",
+    "date_format": "date_format",
+    "max_download_task": "max_download_task",
+    "max_concurrent_chats": "max_concurrent_chats",
+    "filter_advertisement_list": "filter_advertisement_list",
+    "replace_advertisement_list": "replace_advertisement_list",
+}
+
+_config_lock = threading.RLock()
+
+
+class ConfigValidationError(Exception):
+    """Raised when submitted configuration values are invalid."""
+
+    def __init__(self, fields: Dict[str, str]):
+        super().__init__("invalid configuration values")
+        self.fields = fields
+
+
+def _as_list(value) -> List[str]:
+    """Return a JSON-friendly list of strings."""
+    if not value:
+        return []
+    return [str(item) for item in value]
+
+
+def _mask_secret(value) -> dict:
+    """Describe a sensitive value without exposing it."""
+    configured = bool(str(value or "").strip())
+    return {
+        "configured": configured,
+        "masked": "••••••••" if configured else "",
+    }
+
+
+def _runtime_info(application) -> dict:
+    """Read-only runtime information that needs a restart or file edit."""
+    language = getattr(getattr(application, "language", None), "name", None)
+    cloud_drive = getattr(application, "cloud_drive_config", None)
+    return {
+        "version": utils.__version__,
+        "web_host": str(getattr(application, "web_host", "")),
+        "web_port": int(getattr(application, "web_port", 0) or 0),
+        "language": str(language or getattr(application, "language", "")),
+        "upload_drive_enabled": bool(getattr(cloud_drive, "enable_upload_file", False)),
+    }
+
+
+def build_config(application) -> dict:
+    """Build the GET/PATCH response payload from live application state."""
+    values = {
+        "save_path": str(getattr(application, "save_path", "") or ""),
+        "media_types": _as_list(getattr(application, "media_types", None)),
+        "file_path_prefix": _as_list(getattr(application, "file_path_prefix", None)),
+        "file_name_prefix": _as_list(getattr(application, "file_name_prefix", None)),
+        "file_name_prefix_split": str(
+            getattr(application, "file_name_prefix_split", "") or ""
+        ),
+        "hide_file_name": bool(getattr(application, "hide_file_name", False)),
+        "enable_download_txt": bool(getattr(application, "enable_download_txt", False)),
+        "date_format": str(getattr(application, "date_format", "") or ""),
+        "max_download_task": int(getattr(application, "max_download_task", 0) or 0),
+        "max_concurrent_chats": int(
+            getattr(application, "max_concurrent_chats", 0) or 0
+        ),
+        "filter_advertisement_list": _as_list(
+            getattr(application, "filter_advertisement_list", None)
+        ),
+        "replace_advertisement_list": _as_list(
+            getattr(application, "replace_advertisement_list", None)
+        ),
+    }
+
+    secrets = {
+        "api_id": _mask_secret(getattr(application, "api_id", "")),
+        "api_hash": _mask_secret(getattr(application, "api_hash", "")),
+        "bot_token": _mask_secret(getattr(application, "bot_token", "")),
+        "web_login_secret": _mask_secret(getattr(application, "web_login_secret", "")),
+    }
+
+    return {
+        "values": values,
+        "secrets": secrets,
+        "runtime": _runtime_info(application),
+        "options": {
+            "media_types": MEDIA_TYPE_OPTIONS,
+            "file_path_prefix": FILE_PATH_PREFIX_OPTIONS,
+            "file_name_prefix": FILE_NAME_PREFIX_OPTIONS,
+        },
+    }
+
+
+def _validate_string(
+    field: str,
+    value,
+    errors: Dict[str, str],
+    *,
+    required: bool = True,
+    max_length: int = 4096,
+    allow_newlines: bool = False,
+    strip: bool = True,
+) -> Optional[str]:
+    """Validate an optional/required plain string field."""
+    if not isinstance(value, str):
+        errors[field] = "must be a string"
+        return None
+    cleaned = value.strip() if strip else value
+    if required and not cleaned:
+        errors[field] = "must not be empty"
+        return None
+    if len(cleaned) > max_length:
+        errors[field] = f"must be at most {max_length} characters"
+        return None
+    if "\x00" in cleaned:
+        errors[field] = "must not contain null bytes"
+        return None
+    if not allow_newlines and ("\n" in cleaned or "\r" in cleaned):
+        errors[field] = "must not contain newlines"
+        return None
+    return cleaned
+
+
+def _validate_bool(field: str, value, errors: Dict[str, str]) -> Optional[bool]:
+    """Validate a strict boolean field."""
+    if not isinstance(value, bool):
+        errors[field] = "must be a boolean"
+        return None
+    return value
+
+
+def _validate_int(
+    field: str,
+    value,
+    errors: Dict[str, str],
+    *,
+    minimum: int,
+    maximum: int,
+) -> Optional[int]:
+    """Validate a strict integer range."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        errors[field] = "must be an integer"
+        return None
+    if value < minimum or value > maximum:
+        errors[field] = f"must be between {minimum} and {maximum}"
+        return None
+    return value
+
+
+def _validate_string_list(
+    field: str,
+    value,
+    errors: Dict[str, str],
+    *,
+    allowed: Optional[List[str]] = None,
+    min_items: int = 0,
+    max_items: int = 500,
+    max_length: int = 500,
+    drop_empty: bool = False,
+) -> Optional[List[str]]:
+    """Validate a list of strings, optionally restricted to allowed values."""
+    if not isinstance(value, list):
+        errors[field] = "must be a list of strings"
+        return None
+    if len(value) > max_items:
+        errors[field] = f"must contain at most {max_items} items"
+        return None
+
+    result: List[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            errors[field] = "must contain only strings"
+            return None
+        cleaned = item.strip()
+        if not cleaned:
+            if drop_empty:
+                continue
+            errors[field] = "must not contain empty strings"
+            return None
+        if len(cleaned) > max_length:
+            errors[field] = f"items must be at most {max_length} characters"
+            return None
+        if allowed is not None and cleaned not in allowed:
+            errors[field] = f"unsupported value: {cleaned}"
+            return None
+        if cleaned in result:
+            errors[field] = f"duplicate value: {cleaned}"
+            return None
+        result.append(cleaned)
+
+    if len(result) < min_items:
+        errors[field] = f"requires at least {min_items} item(s)"
+        return None
+    return result
+
+
+def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
+    """Validate and normalize a partial values payload."""
+    if not isinstance(values, dict):
+        raise ConfigValidationError({"values": "must be an object"})
+
+    errors: Dict[str, str] = {}
+    normalized: Dict[str, Any] = {}
+
+    unknown = sorted(set(values.keys()) - set(WRITABLE_FIELDS))
+    if unknown:
+        raise ConfigValidationError(
+            {key: "unknown or read-only field" for key in unknown}
+        )
+
+    if "save_path" in values:
+        save_path_value = _validate_string("save_path", values["save_path"], errors)
+        if save_path_value is not None:
+            normalized["save_path"] = save_path_value
+
+    if "media_types" in values:
+        media_types_value = _validate_string_list(
+            "media_types",
+            values["media_types"],
+            errors,
+            allowed=MEDIA_TYPE_OPTIONS,
+            min_items=1,
+            max_items=len(MEDIA_TYPE_OPTIONS),
+        )
+        if media_types_value is not None:
+            normalized["media_types"] = media_types_value
+
+    if "file_path_prefix" in values:
+        file_path_prefix_value = _validate_string_list(
+            "file_path_prefix",
+            values["file_path_prefix"],
+            errors,
+            allowed=FILE_PATH_PREFIX_OPTIONS,
+            max_items=len(FILE_PATH_PREFIX_OPTIONS),
+        )
+        if file_path_prefix_value is not None:
+            normalized["file_path_prefix"] = file_path_prefix_value
+
+    if "file_name_prefix" in values:
+        file_name_prefix_value = _validate_string_list(
+            "file_name_prefix",
+            values["file_name_prefix"],
+            errors,
+            allowed=FILE_NAME_PREFIX_OPTIONS,
+            min_items=1,
+            max_items=len(FILE_NAME_PREFIX_OPTIONS),
+        )
+        if file_name_prefix_value is not None:
+            normalized["file_name_prefix"] = file_name_prefix_value
+
+    if "file_name_prefix_split" in values:
+        split_value = _validate_string(
+            "file_name_prefix_split",
+            values["file_name_prefix_split"],
+            errors,
+            required=False,
+            max_length=50,
+            strip=False,
+        )
+        if split_value is not None:
+            normalized["file_name_prefix_split"] = split_value
+
+    for bool_field in (
+        "hide_file_name",
+        "enable_download_txt",
+    ):
+        if bool_field in values:
+            bool_value = _validate_bool(bool_field, values[bool_field], errors)
+            if bool_value is not None:
+                normalized[bool_field] = bool_value
+
+    if "date_format" in values:
+        date_value = _validate_string(
+            "date_format",
+            values["date_format"],
+            errors,
+            max_length=100,
+        )
+        if date_value is not None:
+            if "/" in date_value or "\\" in date_value or ".." in date_value:
+                errors["date_format"] = "must not contain path separators"
+            else:
+                try:
+                    datetime.now().strftime(date_value)
+                except (ValueError, TypeError):
+                    errors["date_format"] = "is not a valid date format"
+                else:
+                    normalized["date_format"] = date_value
+
+    if "max_download_task" in values:
+        max_download_value = _validate_int(
+            "max_download_task",
+            values["max_download_task"],
+            errors,
+            minimum=1,
+            maximum=100,
+        )
+        if max_download_value is not None:
+            normalized["max_download_task"] = max_download_value
+
+    if "max_concurrent_chats" in values:
+        max_chats_value = _validate_int(
+            "max_concurrent_chats",
+            values["max_concurrent_chats"],
+            errors,
+            minimum=0,
+            maximum=1000,
+        )
+        if max_chats_value is not None:
+            normalized["max_concurrent_chats"] = max_chats_value
+
+    for list_field in (
+        "filter_advertisement_list",
+        "replace_advertisement_list",
+    ):
+        if list_field in values:
+            list_value = _validate_string_list(
+                list_field,
+                values[list_field],
+                errors,
+                max_items=500,
+                max_length=500,
+                drop_empty=True,
+            )
+            if list_value is not None:
+                normalized[list_field] = list_value
+
+    return normalized, errors
+
+
+def _apply_normalized(
+    application,
+    normalized: dict,
+    old_attributes: dict,
+    old_config_entries: dict,
+    config_dict,
+):
+    """Apply validated values and persist them, rolling back on failure."""
+    app_lock = getattr(application, "config_lock", None)
+    with app_lock if app_lock is not None else nullcontext():
+        old_temp_save_path = getattr(application, "temp_save_path", None)
+        try:
+            for key, value in normalized.items():
+                attr = _FIELD_ATTRS[key]
+                setattr(application, attr, copy.deepcopy(value))
+                if isinstance(config_dict, dict):
+                    config_dict[key] = copy.deepcopy(value)
+            if "save_path" in normalized and not (
+                isinstance(config_dict, dict) and config_dict.get("temp_save_path")
+            ):
+                application.temp_save_path = os.path.join(
+                    str(getattr(application, "save_path", "")), "temp"
+                )
+            application.update_config(immediate=True)
+        except Exception:
+            for key in normalized:
+                attr = _FIELD_ATTRS[key]
+                setattr(application, attr, old_attributes[key])
+                if isinstance(config_dict, dict):
+                    old_entry = old_config_entries.get(key)
+                    if old_entry is None:
+                        config_dict.pop(key, None)
+                    else:
+                        config_dict[key] = old_entry
+            if old_temp_save_path is not None:
+                application.temp_save_path = old_temp_save_path
+            raise
+
+
+def _run_application_update(application, func: Callable[[], None]):
+    """Run an update on the application's event loop when it is active."""
+    loop = getattr(application, "loop", None)
+    if loop is not None and loop.is_running():
+        async def _coro():
+            func()
+
+        future = asyncio.run_coroutine_threadsafe(_coro(), loop)
+        return future.result(timeout=30)
+    return func()
+
+
+def update_config(application, values: dict) -> dict:
+    """Validate, apply and persist a partial configuration update.
+
+    Returns the updated config payload plus a ``restart_required`` flag.
+    """
+    normalized, errors = _validate_values(values)
+    if errors:
+        raise ConfigValidationError(errors)
+
+    if not normalized:
+        payload = build_config(application)
+        payload["restart_required"] = False
+        return payload
+
+    with _config_lock:
+        old_values = build_config(application)["values"]
+        old_attributes = {}
+        old_config_entries = {}
+        config_dict = getattr(application, "config", None)
+
+        for key in normalized:
+            attr = _FIELD_ATTRS[key]
+            old_attributes[key] = copy.deepcopy(getattr(application, attr, None))
+            if isinstance(config_dict, dict):
+                old_config_entries[key] = copy.deepcopy(config_dict.get(key))
+
+        _run_application_update(
+            application,
+            lambda: _apply_normalized(
+                application,
+                normalized,
+                old_attributes,
+                old_config_entries,
+                config_dict,
+            ),
+        )
+
+        restart_required = any(
+            key in RESTART_FIELDS and normalized[key] != old_values.get(key)
+            for key in normalized
+        )
+        payload = build_config(application)
+        payload["restart_required"] = restart_required
+        return payload

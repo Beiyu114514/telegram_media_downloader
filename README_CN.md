@@ -51,7 +51,8 @@
 #### 网页
 
 > 运行后打开浏览器访问`localhost:5000`
-> 如果是远程机器需要配置web_host: 0.0.0.0
+> 如果是远程机器需要配置 `web_host: 0.0.0.0` 并设置 `web_login_secret`；未配置密码时只允许本机请求修改配置或控制下载。
+> 使用 Docker 运行时请在 `config.yaml` 中配置 `web_host: 0.0.0.0`，否则映射的端口无法访问。
 
 
 <img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
@@ -68,7 +69,7 @@
 | 类别         | 支持                                     |
 | ------------ | ---------------------------------------- |
 | 语言         | `Python 3.7` 及以上                      |
-| 下载媒体类型 | 音频、文档、照片、视频、video_note、语音 |
+| 下载媒体类型 | 音频、文档、照片、视频、video_note、语音、动画、贴纸、群组头像 |
 
 ### 版本发布计划
 
@@ -200,6 +201,7 @@ file_name_prefix:
 - file_name
 file_name_prefix_split: ' - '
 max_download_task: 5
+max_concurrent_chats: 5
 web_host: 127.0.0.1
 web_port: 5000
 web_login_secret: 123
@@ -216,12 +218,14 @@ enable_download_txt: false
   - `chat_id` -  您要下载媒体的聊天/频道的 ID。你从上述步骤中得到的。
   - `download_filter` - 下载过滤器, 查阅 [如何使用过滤器](https://github.com/tangyoha/telegram_media_downloader/wiki/%E5%A6%82%E4%BD%95%E4%BD%BF%E7%94%A8%E8%BF%87%E6%BB%A4%E5%99%A8)
   - `last_read_message_id` -如果这是您第一次阅读频道，请将其设置为“0”，或者如果您已经使用此脚本下载媒体，它将有一些数字，这些数字会在脚本成功执行后自动更新。不要改变它。
+  - `topic_title` - 可选的论坛话题子目录名。配置该项（或下载过滤器包含 `topic_id == N` / `message_thread_id == N` 时自动识别）后，文件保存到 `chat_title/topic_title/...`。支持配置多个相同 `chat_id` 的条目（例如每个话题过滤器一个）。
 - **chat_id** - 您要下载媒体的聊天/频道的 ID。你从上述步骤中得到的。
 - **last_read_message_id** - 如果这是您第一次阅读频道，请将其设置为“0”，或者如果您已经使用此脚本下载媒体，它将有一些数字，这些数字会在脚本成功执行后自动更新。不要改变它。
 - **ids_to_retry** - `保持原样。`下载器脚本使用它来跟踪所有跳过的下载，以便在下次执行脚本时可以下载它。
 - **media_types** - 要下载的媒体类型，您可以更新要下载的媒体类型，它可以是一种或任何可用类型。
 - **file_formats** - 为支持的媒体类型（“音频”、“文档”和“视频”）下载的文件类型。默认格式为“all”，下载所有文件。
 - **save_path** - 你想存储下载文件的根目录
+- **temp_save_path** - 可选，临时下载目录，默认为 `<save_path>/temp`，保证下载完成后在同一文件系统内原子移动。
 - **file_path_prefix** - 存储文件子文件夹，列表的顺序不定，可以随机组合
   - `chat_title`      - 聊天频道或者群组标题, 如果找不到标题则为配置文件中的`chat_id`
   - `media_datetime`  - 资源的发布时间
@@ -239,16 +243,24 @@ enable_download_txt: false
   - `caption` - 消息的标题（可能为空）
 - **file_name_prefix_split** - 自定义文件名称分割符号，默认为` - `
 - **max_download_task** - 最大任务下载任务个数，默认为5个。
+- **max_concurrent_chats** - 同时并发下载的群组/频道数量，默认为0表示不限制，设置为正整数可限制并发群组数量。
 - **hide_file_name** - 是否隐藏web界面文件名称，默认`false`
 - **web_host** - web界面地址
 - **web_port** - web界面端口
 - **language** - 应用语言，默认为英文(`EN`),可选`ZH`（中文）,`RU`,`UA`
-- **web_login_secret** - 网页登录密码，如果不配置则访问网页不需要登录
+- **web_login_secret** - 网页登录密码。不配置时仅允许本机无登录访问，且只允许本机请求修改配置或暂停/恢复下载；暴露到远程前请务必配置密码。
 - **log_level** - 默认日志等级，请参阅 `logging._nameToLevel`
 - **forward_limit** - 限制每分钟转发次数，默认为33，默认请不要修改该参数
 - **allowed_user_ids** - 允许哪些人使用机器人，默认登录账号可以使用，带@的名称请加单引号
 - **date_format** - 支持自定义配置file_path_prefix中media_datetime的格式，具体格式查看 [python-datetime](https://docs.python.org/zh-cn/3/library/time.html)
 - **enable_download_txt** 启用下载txt文件，默认`false`
+
+### 可靠性与恢复
+
+- 下载任务持久化到 `log/tasks.json`，程序崩溃或容器重启后未完成任务会重新进入队列并自动恢复。
+- 收到 `SIGTERM` 时优雅退出，退出前落盘下载进度、`config.yaml` 与 `data.yaml`。
+- FloodWait 使用可中断的全局冷却，不阻塞整个队列；重试退避分级（普通错误 10/60/300 秒，超时/网络错误 60/120/300 秒），单个文件累计 FloodWait 超过 600 秒则跳过。
+- 下载失败会清理 `.temp` 残留文件；目标文件已存在但大小不符时先备份为 `.bak` 再重新下载，重试仍失败则恢复原文件。
 
 ## 执行
 
