@@ -47,12 +47,17 @@
 
 ### UI
 
-#### Web page
+#### Web UI
 
-> After running, open a browser and visit `localhost:5000`
-> If it is a remote machine, you need to configure `web_host: 0.0.0.0` and set `web_login_secret`; when no password is configured, only local requests may change settings or control downloads.
-> When running with Docker, add `web_host: 0.0.0.0` to `config.yaml` so the published port is reachable.
+> After startup, open `http://localhost:5000` in a browser. For Docker or remote access, set `web_host: 0.0.0.0` and configure `web_login_secret`; when no password is configured, only local requests may change settings or control downloads.
 
+- Live summary and per-task progress over Server-Sent Events (SSE)
+- Pause/resume download controls
+- Active and completed task lists with search, sorting and pagination
+- Settings panel for whitelisted download options; API keys, bot token and login secret are always masked
+- Password login with `web_login_secret`, light/dark theme, and English/Chinese UI
+
+The Web UI source is a Vue 3 + Vite + TypeScript app in `web-ui/`; built assets are served from `module/static/ui/`.
 
 <img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
 
@@ -90,6 +95,18 @@ git clone https://github.com/tangyoha/telegram_media_downloader.git
 cd telegram_media_downloader
 pip3 install -r requirements.txt
 ```
+
+## Development and testing
+
+```sh
+make dev_install   # install Python dependencies and test tools
+make test          # pytest + coverage for media_downloader, utils and module
+make ui_install    # install Web UI dependencies
+make ui_test       # run Web UI unit tests (Vitest)
+make ui_build      # build Web UI assets into module/static/ui
+```
+
+Python tests cover the downloader, bot, Pyrogram extensions, task persistence/recovery, and the Web API/config service (99% statement coverage). Web UI tests use Vitest and `@vue/test-utils`.
 
 ## Docker
 > For more detailed installation tutorial, please check the wiki
@@ -161,6 +178,7 @@ The very first step requires you to obtain a valid Telegram API key (API id/hash
 ```yaml
 api_hash: your_api_hash
 api_id: your_api_id
+bot_token: your_bot_token
 chat:
 - chat_id: telegram_chat_id
   last_read_message_id: 0
@@ -185,6 +203,7 @@ file_formats:
   video:
   - mp4
 save_path: D:\telegram_media_downloader
+temp_save_path: D:\telegram_media_downloader\temp
 file_path_prefix:
 - chat_title
 - media_datetime
@@ -201,6 +220,7 @@ upload_drive:
   before_upload_file_zip: True
   # option
   after_upload_file_delete: True
+after_upload_telegram_delete: true
 hide_file_name: true
 file_name_prefix:
 - message_id
@@ -208,14 +228,22 @@ file_name_prefix:
 file_name_prefix_split: ' - '
 max_download_task: 5
 max_concurrent_chats: 5
+max_concurrent_transmissions: 25
 web_host: 127.0.0.1
 web_port: 5000
-language: EN
 web_login_secret: 123
+debug_web: false
+log_level: INFO
+start_timeout: 60
+language: EN
 allowed_user_ids:
 - 'me'
 date_format: '%Y_%m'
+forward_limit: 33
 enable_download_txt: false
+filter_advertisement_list: []
+replace_advertisement_list: []
+group_add_advertisement: {}
 ```
 
 - **api_hash**  - The api_hash you got from telegram apps
@@ -242,6 +270,7 @@ enable_download_txt: false
   - `rclone_path` - RClone exe path, see [How to use rclone](https://github.com/tangyoha/telegram_media_downloader/wiki/Rclone)
   - `before_upload_file_zip` - Zip file before upload, default `false`.
   - `after_upload_file_delete` - Delete file after upload success, default `false`.
+- **after_upload_telegram_delete** - Delete the local file after uploading it to the target Telegram chat, default `true`.
 - **file_name_prefix** - Custom file name, use the same as **file_path_prefix**
   - `message_id` - Message id
   - `file_name` - File name (may be empty)
@@ -249,16 +278,24 @@ enable_download_txt: false
 - **file_name_prefix_split** - Custom file name prefix symbol, the default is `-`
 - **max_download_task** - The maximum number of task download tasks, the default is 5.
 - **max_concurrent_chats** - The maximum number of chats/channels downloaded concurrently. The default is `0` (unlimited); set a positive integer to limit concurrency.
+- **max_concurrent_transmissions** - Maximum concurrent file transmissions per client. Defaults to `max_download_task * 5`.
 - **hide_file_name** - Whether to hide the web interface file name, default `false`
 - **web_host** - Web host
 - **web_port** - Web port
+- **debug_web** - Run the Flask web server in debug mode, default `false`
 - **language** - Application language, the default is English (`EN`), optional `ZH`(Chinese),`RU`,`UA`
 - **web_login_secret** - Web page login password. If not configured, the page is accessible locally without login, and only loopback requests may change configuration or pause/resume downloads; configure it before exposing the web UI remotely.
-- **log_level** - see `logging._nameToLevel`.
+- **log_level** - see `logging._nameToLevel`, default `INFO`.
+- **start_timeout** - Telegram client startup timeout in seconds, default `60`.
 - **forward_limit** - Limit the number of forwards per minute, the default is 33, please do not modify this parameter by default.
 - **allowed_user_ids** - Who is allowed to use the robot? The default login account can be used. Please add single quotes to the name with @.
 - **date_format** Support custom configuration of media_datetime format in file_path_prefix.see [python-datetime](https://docs.python.org/3/library/datetime.html)
 - **enable_download_txt** Enable download txt file, default `false`
+- **filter_advertisement_list** - List of substrings; messages whose caption contains any entry are skipped.
+- **replace_advertisement_list** - List of substrings removed from captions before uploading.
+- **group_add_advertisement** - Map of destination chat id to advertisement text appended to uploaded captions, e.g. `{-1001234567890: "@channel"}`.
+
+The Web UI settings panel can edit a whitelisted subset of these options (`save_path`, `media_types`, prefix settings, `date_format`, concurrency limits and advertisement lists). Changes to `max_download_task` or `max_concurrent_chats` require a restart.
 
 ### Reliability
 

@@ -48,12 +48,17 @@
 
 ### 界面
 
-#### 网页
+#### 网页界面
 
-> 运行后打开浏览器访问`localhost:5000`
-> 如果是远程机器需要配置 `web_host: 0.0.0.0` 并设置 `web_login_secret`；未配置密码时只允许本机请求修改配置或控制下载。
-> 使用 Docker 运行时请在 `config.yaml` 中配置 `web_host: 0.0.0.0`，否则映射的端口无法访问。
+> 启动后打开浏览器访问 `http://localhost:5000`。使用 Docker 或远程访问时请配置 `web_host: 0.0.0.0` 并设置 `web_login_secret`；未配置密码时只允许本机请求修改配置或控制下载。
 
+- 通过 Server-Sent Events (SSE) 实时显示下载汇总和单个任务进度
+- 暂停 / 恢复下载
+- 活动与已完成任务列表，支持搜索、排序和分页
+- 白名单下载设置面板；API 密钥、bot token 和登录密码始终以掩码显示
+- 使用 `web_login_secret` 的密码登录、浅色/深色主题以及中英文界面
+
+网页界面源码位于 `web-ui/`（Vue 3 + Vite + TypeScript），构建产物由 Flask 从 `module/static/ui/` 提供。
 
 <img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
 
@@ -92,6 +97,19 @@ git clone https://github.com/tangyoha/telegram_media_downloader.git
 cd telegram_media_downloader
 pip3 install -r requirements.txt
 ```
+
+## 开发与测试
+
+```sh
+make dev_install   # 安装 Python 依赖和测试工具
+make test          # 使用 pytest + coverage 测试 media_downloader、utils 和 module
+make ui_install    # 安装网页界面依赖
+make ui_test       # 运行网页界面单元测试 (Vitest)
+make ui_build      # 构建网页界面到 module/static/ui
+```
+
+Python 测试覆盖下载器、机器人、Pyrogram 扩展、任务持久化/恢复以及 Web API/配置服务（语句覆盖率 99%）。网页界面使用 Vitest 与 `@vue/test-utils` 测试。
+
 ## Docker容器
 > 更详细安装教程请查看wiki
 
@@ -187,14 +205,18 @@ file_formats:
   video:
   - mp4
 save_path: D:\telegram_media_downloader
+temp_save_path: D:\telegram_media_downloader\temp
 file_path_prefix:
 - chat_title
 - media_datetime
 upload_drive:
   enable_upload_file: true
   remote_dir: drive:/telegram
+  upload_adapter: rclone
+  rclone_path: D:\rclone\rclone.exe
   before_upload_file_zip: True
   after_upload_file_delete: True
+after_upload_telegram_delete: true
 hide_file_name: true
 file_name_prefix:
 - message_id
@@ -202,13 +224,22 @@ file_name_prefix:
 file_name_prefix_split: ' - '
 max_download_task: 5
 max_concurrent_chats: 5
+max_concurrent_transmissions: 25
 web_host: 127.0.0.1
 web_port: 5000
 web_login_secret: 123
+debug_web: false
+log_level: INFO
+start_timeout: 60
+language: EN
 allowed_user_ids:
 - 'me'
 date_format: '%Y_%m'
+forward_limit: 33
 enable_download_txt: false
+filter_advertisement_list: []
+replace_advertisement_list: []
+group_add_advertisement: {}
 ```
 
 - **api_hash** - 你从电报应用程序获得的 api_hash
@@ -237,6 +268,7 @@ enable_download_txt: false
   - `rclone_path`，如果配置`upload_adapter`为`rclone`则为必填，`rclone`的可执行目录，查阅 [如何使用rclone](https://github.com/tangyoha/telegram_media_downloader/wiki/Rclone)
   - `before_upload_file_zip` - 上传前压缩文件，默认为`false`
   - `after_upload_file_delete` - 上传成功后删除文件，默认为`false`
+- **after_upload_telegram_delete** - 上传到目标 Telegram 聊天后删除本地文件，默认 `true`。
 - **file_name_prefix** - 自定义文件名称,使用和 **file_path_prefix** 一样
   - `message_id` - 消息id
   - `file_name` - 文件名称（可能为空）
@@ -244,16 +276,24 @@ enable_download_txt: false
 - **file_name_prefix_split** - 自定义文件名称分割符号，默认为` - `
 - **max_download_task** - 最大任务下载任务个数，默认为5个。
 - **max_concurrent_chats** - 同时并发下载的群组/频道数量，默认为0表示不限制，设置为正整数可限制并发群组数量。
+- **max_concurrent_transmissions** - 每个客户端最大并发传输文件数，默认为 `max_download_task * 5`。
 - **hide_file_name** - 是否隐藏web界面文件名称，默认`false`
 - **web_host** - web界面地址
 - **web_port** - web界面端口
+- **debug_web** - 是否以调试模式运行 Flask Web 服务，默认 `false`
 - **language** - 应用语言，默认为英文(`EN`),可选`ZH`（中文）,`RU`,`UA`
 - **web_login_secret** - 网页登录密码。不配置时仅允许本机无登录访问，且只允许本机请求修改配置或暂停/恢复下载；暴露到远程前请务必配置密码。
-- **log_level** - 默认日志等级，请参阅 `logging._nameToLevel`
+- **log_level** - 默认日志等级，请参阅 `logging._nameToLevel`，默认 `INFO`
+- **start_timeout** - Telegram 客户端启动超时时间（秒），默认 `60`
 - **forward_limit** - 限制每分钟转发次数，默认为33，默认请不要修改该参数
 - **allowed_user_ids** - 允许哪些人使用机器人，默认登录账号可以使用，带@的名称请加单引号
 - **date_format** - 支持自定义配置file_path_prefix中media_datetime的格式，具体格式查看 [python-datetime](https://docs.python.org/zh-cn/3/library/time.html)
 - **enable_download_txt** 启用下载txt文件，默认`false`
+- **filter_advertisement_list** - 广告过滤子串列表；消息标题包含任一项时跳过下载。
+- **replace_advertisement_list** - 上传前从标题中移除的推广子串列表。
+- **group_add_advertisement** - 目标聊天 ID 到附加广告文案的映射，例如 `{-1001234567890: "@channel"}`。
+
+网页界面的设置面板可修改白名单内的配置（`save_path`、`media_types`、路径/文件名前缀、`date_format`、并发限制和广告列表）；修改 `max_download_task` 或 `max_concurrent_chats` 后需要重启。
 
 ### 可靠性与恢复
 
@@ -318,3 +358,7 @@ proxy:
 <img alt="Code style: black" style="width:30%" src="./screenshot/alipay.JPG">
 <img alt="Code style: black" style="width:30%" src="./screenshot/wechat.JPG">
 </p>
+
+## Star History
+
+[![Star History Chart](https://api.star-history.com/svg?repos=tangyoha/telegram_media_downloader&type=Date)](https://star-history.com/#tangyoha/telegram_media_downloader&Date)
