@@ -10,13 +10,7 @@ from unittest import mock
 import pyrogram
 
 from module import bot as bot_module
-from module.app import (
-    DownloadStatus,
-    ForwardStatus,
-    TaskNode,
-    TaskType,
-    UploadStatus,
-)
+from module.app import DownloadStatus, ForwardStatus, TaskNode, TaskType, UploadStatus
 from module.bot import DownloadBot, MessageProcessor
 
 

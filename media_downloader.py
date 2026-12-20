@@ -159,6 +159,7 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
                 except OSError:
                     pass
         err = pyrogram.errors.exceptions.bad_request_400.BadRequest()
+        # pylint: disable=protected-access
         err._is_size_mismatch = True  # type: ignore[attr-defined]
         raise err
 
@@ -731,9 +732,7 @@ async def download_media(
             if _can_download(_type, file_formats, file_format):
                 if _is_exist(file_name):
                     file_size = os.path.getsize(file_name)
-                    if (media_size > 0 and file_size == media_size) or (
-                        media_size <= 0 and file_size > 0
-                    ):
+                    if 0 < media_size == file_size or media_size <= 0 < file_size:
                         logger.info(
                             f"id={message.id} {ui_file_name} "
                             f"{_t('already download,download skipped')}.\n"
@@ -745,7 +744,8 @@ async def download_media(
                         os.replace(file_name, backup_path)
                         logger.info(
                             f"id={message.id} {ui_file_name} size mismatch "
-                            f"({file_size} != {media_size}), backing up and re-downloading"
+                            f"({file_size} != {media_size}), backing up and "
+                            "re-downloading"
                         )
             else:
                 node.last_skip_reason = "file_format"
@@ -854,9 +854,7 @@ async def download_media(
                 if delay and not await sleep_with_stop(delay, node):
                     node.last_download_error = "stopped"
                     break
-                message = await _safe_fetch_message(
-                    client, message, node, flood_state
-                )
+                message = await _safe_fetch_message(client, message, node, flood_state)
                 if message is None:
                     break
         except TypeError:
@@ -864,7 +862,8 @@ async def download_media(
             node.last_download_error = "timeout"
             if last_attempt:
                 logger.error(
-                    f"Message[{message.id}]: {_t('Timing out after 3 reties, download skipped.')}"
+                    f"Message[{message.id}]: "
+                    f"{_t('Timing out after 3 reties, download skipped.')}"
                 )
             else:
                 delay = _backoff_seconds(retry, True)
@@ -882,7 +881,8 @@ async def download_media(
                 if _check_timeout(retry, message.id):
                     logger.error(
                         f"Message[{message.id}]: "
-                        f"{_t('could not be downloaded due to following exception')}:\n[{e}]."
+                        f"{_t('could not be downloaded due to following exception')}:\n"
+                        f"[{e}]."
                     )
                 else:
                     delay = _backoff_seconds(retry, True)
@@ -996,6 +996,7 @@ def _node_from_task_record(record: dict) -> TaskNode:
 
 
 def _record_config_key(record: dict):
+    """Return the config key owning a persisted task record."""
     value = record.get("config_key")
     if value in (None, ""):
         value = record.get("chat_id")
@@ -1216,7 +1217,7 @@ async def worker(client: pyrogram.client.Client):
             logger.exception(f"{e}")
             if item is not None:
                 try:
-                    message, node = item
+                    message, node = item  # pylint: disable=unpacking-non-sequence
                     if getattr(node, "is_stop_transmission", False):
                         download_status = DownloadStatus.SkipDownload
                     else:
@@ -1227,6 +1228,7 @@ async def worker(client: pyrogram.client.Client):
                         counted = getattr(node, "_counted_message_ids", None)
                         if counted is None:
                             counted = set()
+                            # pylint: disable=protected-access
                             node._counted_message_ids = counted
                         if message.id not in counted:
                             app.set_download_id(node, message.id, download_status)

@@ -33,6 +33,7 @@ _waited_cooldown: contextvars.ContextVar[float] = contextvars.ContextVar(
 
 def record_flood_wait(seconds: float, now: Optional[float] = None) -> float:
     """Record a FloodWait and extend the global cooldown window."""
+    # pylint: disable=global-statement
     global _cooldown_until
     try:
         value = max(float(seconds or 0), 0.0)
@@ -58,6 +59,7 @@ def is_flood_wait_active(now: Optional[float] = None) -> bool:
 
 def clear_cooldown() -> None:
     """Reset the cooldown state."""
+    # pylint: disable=global-statement
     global _cooldown_until
     with _lock:
         _cooldown_until = 0.0
@@ -65,6 +67,7 @@ def clear_cooldown() -> None:
 
 
 def _is_stopped(node) -> bool:
+    """Whether the task node has been asked to stop."""
     return bool(getattr(node, "is_stop_transmission", False))
 
 
@@ -108,4 +111,4 @@ async def wait_for_cooldown(node=None, sleep_func=None) -> bool:
     completed = await sleeper(wait_seconds, node)
     if completed:
         _waited_cooldown.set(cooldown_until)
-    return completed
+    return bool(completed)

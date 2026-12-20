@@ -172,7 +172,7 @@ class TaskNode:
         self.upload_success_count: int = 0
         self.is_stop_transmission = False
         self.media_group_ids: dict = {}
-        self.media_group_ids_lock: Lock = Lock()
+        self._media_group_ids_lock: Optional[Lock] = None
         self.download_status: dict = {}
         self.upload_status: dict = {}
         self.upload_stat_dict: dict = {}
@@ -185,6 +185,17 @@ class TaskNode:
         self._counted_message_ids: set = set()
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}
+
+    @property
+    def media_group_ids_lock(self) -> Lock:
+        """Return the per-node lock, binding it lazily to the active loop."""
+        if self._media_group_ids_lock is None:
+            self._media_group_ids_lock = Lock()
+        return self._media_group_ids_lock
+
+    @media_group_ids_lock.setter
+    def media_group_ids_lock(self, value: Lock) -> None:
+        self._media_group_ids_lock = value
 
     def skip_msg_id(self, msg_id: int):
         """Skip if message id out of range"""
@@ -1103,7 +1114,7 @@ class Application:
         counted = getattr(node, "_counted_message_ids", None)
         if counted is None:
             counted = set()
-            node._counted_message_ids = counted
+            node._counted_message_ids = counted  # pylint: disable=protected-access
         counted.add(message_id)
 
         self.chat_download_config[config_key].last_read_message_id = max(

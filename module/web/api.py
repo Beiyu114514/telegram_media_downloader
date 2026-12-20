@@ -7,12 +7,7 @@ import utils
 from module.download_stat import DownloadState, get_download_state, set_download_state
 from module.web import config as config_service
 from module.web import service
-from module.web.auth import (
-    User,
-    auth_required,
-    check_password,
-    mutation_authorized,
-)
+from module.web.auth import User, auth_required, check_password, mutation_authorized
 
 api_bp = Blueprint("api", __name__, url_prefix="/api/v1")
 

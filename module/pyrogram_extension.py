@@ -1183,16 +1183,28 @@ async def _report_bot_status(
             )
 
 
+def _create_semaphore(limit: int) -> asyncio.Semaphore:
+    """Create a semaphore even on Python versions that require a current loop."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        try:
+            asyncio.get_event_loop()
+        except RuntimeError:
+            asyncio.set_event_loop(asyncio.new_event_loop())
+    return asyncio.Semaphore(limit)
+
+
 def set_max_concurrent_transmissions(
     client: pyrogram.Client, max_concurrent_transmissions: int
 ):
     """Set maximum concurrent transmissions"""
     if getattr(client, "max_concurrent_transmissions", None):
         client.max_concurrent_transmissions = max_concurrent_transmissions
-        client.save_file_semaphore = asyncio.Semaphore(
+        client.save_file_semaphore = _create_semaphore(
             client.max_concurrent_transmissions
         )
-        client.get_file_semaphore = asyncio.Semaphore(
+        client.get_file_semaphore = _create_semaphore(
             client.max_concurrent_transmissions
         )
 

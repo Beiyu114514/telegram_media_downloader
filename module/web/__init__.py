@@ -12,10 +12,7 @@ from flask import Flask, jsonify, make_response, request
 
 from module.app import Application
 from module.web import api, events
-from module.web.auth import (
-    AUTH_REQUIRED_KEY,
-    LOGIN_SECRET_KEY,
-)
+from module.web.auth import AUTH_REQUIRED_KEY, LOGIN_SECRET_KEY
 from module.web.auth import login_manager as _login_manager
 
 log = logging.getLogger("werkzeug")

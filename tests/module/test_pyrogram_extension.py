@@ -712,7 +712,6 @@ class ChatMessageUploadTestCase(unittest.TestCase):
 class ForwardMultiMediaTestCase(unittest.TestCase):
     def _node(self):
         node = TaskNode(1, upload_telegram_chat_id=2)
-        node.media_group_ids_lock = asyncio.Lock()
         node.media_group_ids = {}
         node.download_status = {}
         node.upload_status = {}
@@ -886,7 +885,6 @@ class ForwardMultiMediaTestCase(unittest.TestCase):
 class ProcCacheForwardTestCase(unittest.TestCase):
     def _node(self):
         node = TaskNode(1, upload_telegram_chat_id=2, topic_id=3)
-        node.media_group_ids_lock = asyncio.Lock()
         node.media_group_ids = {}
         node.download_status = {}
         node.upload_status = {}

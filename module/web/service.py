@@ -177,7 +177,7 @@ def build_summary(tasks: Optional[List[dict]] = None) -> dict:
     return summary
 
 
-def _sort_value(task: dict, field: str):
+def _sort_value(task: dict, field: str) -> tuple:
     """Return a comparable sort key handling missing values."""
     value = task.get(field)
     if value is None:

@@ -173,7 +173,7 @@ def mark_download_finished(
                     else status
                 ),
             )
-            messages = _download_result.get(chat_id)
+            messages = _download_result.setdefault(chat_id, {})
 
         stat = messages[message_id]
         if status == TASK_STATUS_COMPLETED:
@@ -246,11 +246,11 @@ async def update_download_status(
             stat["download_speed"] = download_speed
             stat["each_second_total_download"] = each_second_total_download
 
-            if total_size > 0 and down_byte >= total_size:
+            if 0 < total_size <= down_byte:
                 _mark_task_completed_locked(chat_id, message_id)
         else:
             each_second_total_download = down_byte
-            is_completed = total_size > 0 and down_byte >= total_size
+            is_completed = 0 < total_size <= down_byte
             _download_result[chat_id][message_id] = {
                 "down_byte": down_byte,
                 "total_size": total_size,

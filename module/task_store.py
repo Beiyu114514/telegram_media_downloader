@@ -69,6 +69,7 @@ def configure(path: Optional[str] = None) -> None:
 
     Passing ``None`` restores the default ``log/tasks.json`` location.
     """
+    # pylint: disable=global-statement
     global _configured_path, _tasks, _loaded_path
     with _lock:
         _configured_path = path
@@ -82,10 +83,12 @@ def get_task_file() -> str:
 
 
 def _task_key(chat_id: Any, message_id: Any) -> str:
+    """Build the composite key used in the persisted task map."""
     return f"{chat_id}:{message_id}"
 
 
 def _copy(record: dict) -> dict:
+    """Return a shallow copy with a copied nested node dict."""
     result = dict(record)
     node = result.get("node")
     if isinstance(node, dict):
@@ -94,6 +97,7 @@ def _copy(record: dict) -> dict:
 
 
 def _serialize_value(value: Any) -> Any:
+    """Keep JSON scalar values and stringify anything else."""
     if value is None or isinstance(value, (str, int, float, bool)):
         return value
     return str(value)
@@ -133,6 +137,8 @@ def serialize_node(node: Any) -> dict:
 
 
 def _load_locked() -> Dict[str, dict]:
+    """Load tasks from disk when the cache is missing or path changed."""
+    # pylint: disable=global-statement
     global _tasks, _loaded_path
     path = get_task_file()
     if _tasks is not None and _loaded_path == path:
@@ -156,6 +162,7 @@ def _load_locked() -> Dict[str, dict]:
 
 
 def _atomic_write_locked() -> None:
+    """Atomically write the full task map to disk."""
     tasks = _tasks or {}
     path = get_task_file()
     directory = os.path.dirname(os.path.abspath(path))
@@ -193,6 +200,7 @@ def _atomic_write_locked() -> None:
 
 
 def _trim_history_locked() -> None:
+    """Drop the oldest terminal task records beyond MAX_HISTORY_TASKS."""
     tasks = _tasks if _tasks is not None else {}
     history = [
         (key, record)
@@ -210,6 +218,7 @@ def _trim_history_locked() -> None:
 
 
 def _persist_locked() -> None:
+    """Queue a write inside a batch context or write immediately."""
     state = _batch_state.get()
     if state is not None:
         state.dirty = True
@@ -225,6 +234,7 @@ def _persist_locked() -> None:
 
 
 def _flush_batch_locked(state: _BatchState) -> None:
+    """Trim history and write all pending task-store changes."""
     _trim_history_locked()
     _atomic_write_locked()
     state.dirty = False
@@ -233,9 +243,7 @@ def _flush_batch_locked(state: _BatchState) -> None:
 
 
 @contextmanager
-def batch(
-    max_ops: int = BATCH_MAX_OPS, max_interval: float = BATCH_MAX_INTERVAL
-):
+def batch(max_ops: int = BATCH_MAX_OPS, max_interval: float = BATCH_MAX_INTERVAL):
     """Coalesce task-store writes while many tasks are queued at once.
 
     The in-memory state stays immediately consistent; full JSON rewrites are
@@ -266,6 +274,7 @@ def _build_record(
     config_key: Any = None,
     now: Optional[float] = None,
 ) -> dict:
+    """Create a new task record with the supplied initial state."""
     now = time.time() if now is None else now
     node_data = serialize_node(node) if node is not None else {}
     if chat_id is None:
@@ -536,6 +545,7 @@ def clear_history() -> int:
 
 def reset() -> None:
     """Clear in-memory and on-disk state (primarily for tests)."""
+    # pylint: disable=global-statement
     global _tasks, _loaded_path
     with _lock:
         path = get_task_file()

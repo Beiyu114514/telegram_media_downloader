@@ -36,12 +36,7 @@ from media_downloader import (
     worker,
 )
 from module import flood_wait, task_store
-from module.app import (
-    Application,
-    ChatDownloadConfig,
-    DownloadStatus,
-    TaskNode,
-)
+from module.app import Application, ChatDownloadConfig, DownloadStatus, TaskNode
 from module.cloud_drive import CloudDriveConfig
 
 from .test_common import MockMessage, MockVideo
@@ -511,9 +506,7 @@ class P0FeatureTestCase(unittest.TestCase):
         self.assertTrue(_is_retryable_network_error(TimeoutError("timed out")))
         self.assertFalse(_is_retryable_network_error(PermissionError("denied")))
         self.assertFalse(_is_retryable_network_error(FileNotFoundError("missing")))
-        self.assertFalse(
-            _is_retryable_network_error(OSError(errno.ENOSPC, "no space"))
-        )
+        self.assertFalse(_is_retryable_network_error(OSError(errno.ENOSPC, "no space")))
 
     def test_safe_fetch_message_refetches_after_flood_wait(self):
         message = _video_message(70)
@@ -526,9 +519,7 @@ class P0FeatureTestCase(unittest.TestCase):
             return msg
 
         state = {}
-        with mock.patch(
-            "media_downloader.fetch_message", new=fake_fetch
-        ), mock.patch(
+        with mock.patch("media_downloader.fetch_message", new=fake_fetch), mock.patch(
             "media_downloader.wait_for_cooldown",
             new=mock.AsyncMock(return_value=True),
         ) as wait_mock:
@@ -551,9 +542,7 @@ class P0FeatureTestCase(unittest.TestCase):
         async def fake_fetch(_client, _msg):
             raise pyrogram.errors.exceptions.flood_420.FloodWait(value=700)
 
-        with mock.patch(
-            "media_downloader.fetch_message", new=fake_fetch
-        ), mock.patch(
+        with mock.patch("media_downloader.fetch_message", new=fake_fetch), mock.patch(
             "media_downloader.wait_for_cooldown",
             new=mock.AsyncMock(return_value=True),
         ):

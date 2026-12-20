@@ -40,12 +40,7 @@ from media_downloader import (
     worker,
 )
 from module import flood_wait, task_store
-from module.app import (
-    ChatDownloadConfig,
-    DownloadStatus,
-    TaskNode,
-    TaskType,
-)
+from module.app import ChatDownloadConfig, DownloadStatus, TaskNode, TaskType
 from module.cloud_drive import CloudDriveConfig
 from module.pyrogram_extension import reset_download_cache
 

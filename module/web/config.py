@@ -387,7 +387,7 @@ def _apply_normalized(
     old_attributes: dict,
     old_config_entries: dict,
     config_dict,
-):
+) -> None:
     """Apply validated values and persist them, rolling back on failure."""
     app_lock = getattr(application, "config_lock", None)
     with app_lock if app_lock is not None else nullcontext():
@@ -424,6 +424,7 @@ def _run_application_update(application, func: Callable[[], None]):
     """Run an update on the application's event loop when it is active."""
     loop = getattr(application, "loop", None)
     if loop is not None and loop.is_running():
+
         async def _coro():
             func()
 
@@ -470,8 +471,8 @@ def update_config(application, values: dict) -> dict:
         )
 
         restart_required = any(
-            key in RESTART_FIELDS and normalized[key] != old_values.get(key)
-            for key in normalized
+            key in RESTART_FIELDS and value != old_values.get(key)
+            for key, value in normalized.items()
         )
         payload = build_config(application)
         payload["restart_required"] = restart_required
