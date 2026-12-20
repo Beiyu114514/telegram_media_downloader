@@ -19,6 +19,8 @@ RUN apk add --no-cache rclone
 
 FROM python:3.11.9-alpine AS runtime
 
+LABEL org.opencontainers.image.source="https://github.com/Beiyu114514/telegram_media_downloader"
+
 WORKDIR /app
 
 # Copy installed deps from build stage
