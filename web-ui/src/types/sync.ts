@@ -162,6 +162,7 @@ export interface SyncJob {
   skipped_ad_count: number
   skipped_dup_count: number
   total_bytes: number
+  resume_offset_id?: number
   error: string
   created_at: number
   started_at: number | null

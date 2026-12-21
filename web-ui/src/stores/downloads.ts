@@ -391,22 +391,24 @@ export async function logout(): Promise<void> {
 function applyControlSummary(nextSummary: Summary): void {
   summary.value = nextSummary
   const paused = nextSummary.state === 'paused'
-  activeTasks.value = activeTasks.value.map((task) => {
+  if (paused) {
+    activeTasks.value = []
     if (
-      task.status === 'completed' ||
-      task.status === 'failed' ||
-      task.status === 'skipped'
+      selectedTask.value &&
+      selectedTask.value.status === 'downloading'
     ) {
-      return task
+      selectedTask.value = {
+        ...selectedTask.value,
+        status: 'paused',
+        speed_bps: 0,
+        eta_seconds: null,
+        paused_by: 'global',
+      }
     }
-    if (paused) {
-      return { ...task, status: 'paused', speed_bps: 0, eta_seconds: null }
-    }
-    if (task.status === 'paused') {
-      return { ...task, status: 'downloading' }
-    }
-    return task
-  })
+  }
+  if (query.tab !== 'active') {
+    void loadDone()
+  }
 }
 
 export async function toggleControl(): Promise<void> {
@@ -488,11 +490,7 @@ export async function pauseTask(taskId: string): Promise<boolean> {
     if (currentSession !== sessionVersion) return false
     summary.value = nextSummary
     syncSpeedHistory(nextSummary)
-    activeTasks.value = activeTasks.value.map((item) =>
-      item.id === taskId
-        ? { ...item, status: 'paused', speed_bps: 0, eta_seconds: null, paused_by: 'task' }
-        : item,
-    )
+    activeTasks.value = activeTasks.value.filter((item) => item.id !== taskId)
     if (selectedTask.value?.id === taskId) {
       selectedTask.value = {
         ...selectedTask.value,
@@ -525,9 +523,9 @@ export async function resumeTask(taskId: string, force = false): Promise<boolean
     if (currentSession !== sessionVersion) return false
     summary.value = nextSummary
     syncSpeedHistory(nextSummary)
-    activeTasks.value = activeTasks.value.map((item) =>
-      item.id === taskId ? { ...item, status: 'downloading', paused_by: '' } : item,
-    )
+    if (query.tab === 'paused') {
+      done.items = done.items.filter((item) => item.id !== taskId)
+    }
     if (selectedTask.value?.id === taskId) {
       selectedTask.value = { ...selectedTask.value, status: 'downloading', paused_by: '' }
     }

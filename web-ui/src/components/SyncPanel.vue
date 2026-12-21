@@ -63,29 +63,59 @@ const editingSub = ref<SubscriptionItem | null>(null)
 const inspectingJob = ref<SyncJob | null>(null)
 const jobItems = ref<JobItem[]>([])
 const jobItemsLoading = ref(false)
+const busyIds = ref<Record<string, boolean>>({})
+const confirmDeleteSubId = ref<string | null>(null)
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let loadReqId = 0
+let loadController: AbortController | null = null
+let itemsReqId = 0
+let itemsController: AbortController | null = null
+let skipNextActivated = false
+
+function abortRequests(): void {
+  if (loadController) {
+    loadController.abort()
+    loadController = null
+  }
+  if (itemsController) {
+    itemsController.abort()
+    itemsController = null
+  }
+}
 
 async function loadAll(silent = false): Promise<void> {
+  const reqId = ++loadReqId
+  if (loadController) {
+    loadController.abort()
+    loadController = null
+  }
+  const controller = new AbortController()
+  loadController = controller
   if (!silent) loading.value = true
   try {
     const [subRes, jobRes, presetRes] = await Promise.all([
-      getSubscriptions(),
-      getJobs({ limit: 50 }),
-      presets.value ? Promise.resolve(presets.value) : getFilterPresets(),
+      getSubscriptions(controller.signal),
+      getJobs({ limit: 50 }, controller.signal),
+      getFilterPresets(controller.signal),
     ])
+    if (reqId !== loadReqId) return
     subscriptions.value = subRes.items
     schedulerReady.value = subRes.scheduler_ready
     jobs.value = jobRes.items
     presets.value = presetRes
     errorMessage.value = ''
   } catch (err) {
+    if (reqId !== loadReqId) return
     if (!silent) {
       errorMessage.value =
         err instanceof ApiError ? err.message : t('error.load')
     }
   } finally {
-    if (!silent) loading.value = false
+    if (reqId === loadReqId) {
+      loadController = null
+      if (!silent) loading.value = false
+    }
   }
 }
 
@@ -101,13 +131,19 @@ function stopPolling(): void {
     clearInterval(pollTimer)
     pollTimer = null
   }
+  abortRequests()
 }
 
 onMounted(() => {
+  skipNextActivated = true
   void loadAll()
   startPolling()
 })
 onActivated(() => {
+  if (skipNextActivated) {
+    skipNextActivated = false
+    return
+  }
   void loadAll(true)
   startPolling()
 })
@@ -133,39 +169,93 @@ function openEditSub(sub: SubscriptionItem): void {
   subDrawerOpen.value = true
 }
 
-async function handleToggle(sub: SubscriptionItem): Promise<void> {
-  await toggleSubscription(sub.id)
-  await loadAll(true)
+async function runWithBusy(key: string, fn: () => Promise<void>): Promise<void> {
+  if (busyIds.value[key]) return
+  busyIds.value = { ...busyIds.value, [key]: true }
+  errorMessage.value = ''
+  try {
+    await fn()
+    await loadAll(true)
+  } catch (err) {
+    errorMessage.value =
+      err instanceof ApiError ? err.message : t('error.control')
+  } finally {
+    const next = { ...busyIds.value }
+    delete next[key]
+    busyIds.value = next
+  }
 }
 
-async function handleRun(sub: SubscriptionItem): Promise<void> {
-  await runSubscription(sub.id)
-  await loadAll(true)
+function handleToggle(sub: SubscriptionItem): Promise<void> {
+  return runWithBusy(`sub:${sub.id}`, async () => {
+    await toggleSubscription(sub.id)
+  })
 }
 
-async function handleDeleteSub(sub: SubscriptionItem): Promise<void> {
-  await deleteSubscription(sub.id)
-  await loadAll(true)
+function handleRun(sub: SubscriptionItem): Promise<void> {
+  return runWithBusy(`run:${sub.id}`, async () => {
+    await runSubscription(sub.id)
+  })
 }
 
-async function handleCancelJob(job: SyncJob): Promise<void> {
-  await cancelJob(job.id)
-  await loadAll(true)
+function handleDeleteSub(sub: SubscriptionItem): Promise<void> {
+  if (confirmDeleteSubId.value !== sub.id) {
+    confirmDeleteSubId.value = sub.id
+    return Promise.resolve()
+  }
+  confirmDeleteSubId.value = null
+  return runWithBusy(`del-sub:${sub.id}`, async () => {
+    await deleteSubscription(sub.id)
+  })
 }
 
-async function handleDeleteJob(job: SyncJob): Promise<void> {
-  await deleteJob(job.id)
-  await loadAll(true)
+function handleCancelJob(job: SyncJob): Promise<void> {
+  return runWithBusy(`job:${job.id}`, async () => {
+    await cancelJob(job.id)
+  })
+}
+
+function handleDeleteJob(job: SyncJob): Promise<void> {
+  return runWithBusy(`del-job:${job.id}`, async () => {
+    await deleteJob(job.id)
+  })
+}
+
+function closeJobItems(): void {
+  itemsReqId++
+  if (itemsController) {
+    itemsController.abort()
+    itemsController = null
+  }
+  inspectingJob.value = null
+  jobItems.value = []
+  jobItemsLoading.value = false
 }
 
 async function openJobItems(job: SyncJob): Promise<void> {
+  const reqId = ++itemsReqId
+  if (itemsController) {
+    itemsController.abort()
+    itemsController = null
+  }
+  const controller = new AbortController()
+  itemsController = controller
   inspectingJob.value = job
+  jobItems.value = []
   jobItemsLoading.value = true
   try {
-    const res = await getJobItems(job.id)
+    const res = await getJobItems(job.id, undefined, controller.signal)
+    if (reqId !== itemsReqId) return
     jobItems.value = res.items
+  } catch (err) {
+    if (reqId !== itemsReqId) return
+    errorMessage.value =
+      err instanceof ApiError ? err.message : t('error.load')
   } finally {
-    jobItemsLoading.value = false
+    if (reqId === itemsReqId) {
+      itemsController = null
+      jobItemsLoading.value = false
+    }
   }
 }
 </script>
@@ -278,20 +368,58 @@ async function openJobItems(job: SyncJob): Promise<void> {
 
           <div class="flex items-center justify-between gap-2 border-t px-4 pt-3">
             <div class="flex items-center gap-1">
-              <Button variant="outline" size="xs" type="button" class="gap-1" @click="handleRun(sub)">
+              <Button
+                variant="outline"
+                size="xs"
+                type="button"
+                class="gap-1"
+                :disabled="Boolean(busyIds[`run:${sub.id}`])"
+                @click="handleRun(sub)"
+              >
                 <Play class="size-3" />
                 {{ t('sync.run_now') }}
               </Button>
-              <Button variant="ghost" size="icon-xs" type="button" @click="handleToggle(sub)">
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                type="button"
+                :disabled="Boolean(busyIds[`sub:${sub.id}`])"
+                :aria-label="sub.enabled ? t('action.pause_task') : t('action.resume_task')"
+                @click="handleToggle(sub)"
+              >
                 <Pause v-if="sub.enabled" class="size-3.5" />
                 <Play v-else class="size-3.5" />
               </Button>
             </div>
             <div class="flex items-center gap-1">
-              <Button variant="ghost" size="icon-xs" type="button" @click="openEditSub(sub)">
+              <Button
+                variant="ghost"
+                size="icon-xs"
+                type="button"
+                :aria-label="t('sync.sub_edit_title')"
+                @click="openEditSub(sub)"
+              >
                 <Pencil class="size-3.5" />
               </Button>
-              <Button variant="ghost" size="icon-xs" type="button" class="text-destructive" @click="handleDeleteSub(sub)">
+              <Button
+                v-if="confirmDeleteSubId === sub.id"
+                variant="destructive"
+                size="xs"
+                type="button"
+                :disabled="Boolean(busyIds[`del-sub:${sub.id}`])"
+                @click="handleDeleteSub(sub)"
+              >
+                {{ t('action.confirm_clear') }}
+              </Button>
+              <Button
+                v-else
+                variant="ghost"
+                size="icon-xs"
+                type="button"
+                class="text-destructive"
+                :aria-label="t('chats.action_delete')"
+                @click="handleDeleteSub(sub)"
+              >
                 <Trash2 class="size-3.5" />
               </Button>
             </div>
@@ -337,10 +465,12 @@ async function openJobItems(job: SyncJob): Promise<void> {
                 {{ t('sync.inspect_items') }}
               </Button>
               <Button
-                v-if="job.status === 'running' || job.status === 'queued'"
+                v-if="job.status === 'running' || job.status === 'queued' || job.status === 'paused'"
                 variant="outline"
                 size="icon-xs"
                 type="button"
+                :disabled="Boolean(busyIds[`job:${job.id}`])"
+                :aria-label="t('action.cancel_task')"
                 @click="handleCancelJob(job)"
               >
                 <Square class="size-3" />
@@ -351,6 +481,8 @@ async function openJobItems(job: SyncJob): Promise<void> {
                 size="icon-xs"
                 type="button"
                 class="text-destructive"
+                :disabled="Boolean(busyIds[`del-job:${job.id}`])"
+                :aria-label="t('chats.action_delete')"
                 @click="handleDeleteJob(job)"
               >
                 <Trash2 class="size-3.5" />
@@ -380,7 +512,7 @@ async function openJobItems(job: SyncJob): Promise<void> {
       :title="inspectingJob?.id || ''"
       :description="inspectingJob?.chat_title || inspectingJob?.chat_id || ''"
       width-class="max-w-xl"
-      @close="inspectingJob = null"
+      @close="closeJobItems"
     >
       <div v-if="jobItemsLoading" class="py-8 text-center text-xs text-muted-foreground">
         {{ t('loading') }}

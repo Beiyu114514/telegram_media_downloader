@@ -110,4 +110,52 @@ describe('BotPanel', () => {
 
     expect(input.element.value).toBe('media_file_size >= 1024')
   })
+
+  it('keys and stops multiple listen rules sharing the same chat_id by sub_id', async () => {
+    mockedApi.getBotStatus.mockResolvedValueOnce({
+      ready: true,
+      username: 'my_tmd_bot',
+      default_filter: '',
+      active_tasks: [],
+      listen_rules: [
+        {
+          sub_id: 'sub_a',
+          persisted: true,
+          chat_id: '-100500',
+          chat_title: 'Source Channel',
+          upload_telegram_chat_id: '-100601',
+          download_filter: '',
+          task_id: 0,
+          forwarded_count: 1,
+          total_forward_task: 1,
+        },
+        {
+          sub_id: 'sub_b',
+          persisted: true,
+          chat_id: '-100500',
+          chat_title: 'Source Channel',
+          upload_telegram_chat_id: '-100602',
+          download_filter: '',
+          task_id: 0,
+          forwarded_count: 2,
+          total_forward_task: 2,
+        },
+      ],
+    })
+    mockedApi.stopBotListenRule.mockResolvedValueOnce({
+      ready: true,
+      username: 'my_tmd_bot',
+      default_filter: '',
+      active_tasks: [],
+      listen_rules: [],
+    })
+
+    const wrapper = mount(BotPanel)
+    await flushPromises()
+
+    const stopBtns = wrapper.findAll('button[aria-label="Stop"]')
+    await stopBtns[1].trigger('click')
+    await flushPromises()
+    expect(mockedApi.stopBotListenRule).toHaveBeenCalledWith('sub_b')
+  })
 })

@@ -18,6 +18,8 @@ class _StubClient:
 
     async def get_messages(self, chat_id, message_ids):
         self.calls.append((chat_id, message_ids))
+        if isinstance(message_ids, (list, tuple)):
+            return [self.messages_by_id.get(mid) for mid in message_ids]
         return self.messages_by_id.get(message_ids)
 
 
@@ -106,8 +108,9 @@ class TaskHubTestCase(unittest.TestCase):
         self.assertEqual(summary["retried"], 2)
         self.assertEqual(summary["failed"], 1)
         self.assertEqual(bot_client.calls, [(10, 1)])
-        self.assertIn((-100, 2), user_client.calls)
-        self.assertIn((-100, 3), user_client.calls)
+        self.assertEqual(len(user_client.calls), 1)
+        self.assertEqual(user_client.calls[0][0], -100)
+        self.assertEqual(sorted(user_client.calls[0][1]), [2, 3])
         by_msg = {mid: (src, cli) for mid, src, cli in enqueued}
         self.assertIs(by_msg[1][1], bot_client)
         self.assertIsNone(by_msg[2][1])
@@ -138,3 +141,284 @@ class TaskHubTestCase(unittest.TestCase):
         self.assertEqual(
             task_store.get_task(50, 2)["status"], task_store.TASK_STATUS_PAUSED
         )
+
+    def test_retry_resets_stale_terminal_stat_and_allows_progress(self):
+        node = TaskNode(chat_id=88, task_id=2)
+        task_store.mark_finished(
+            88,
+            1,
+            task_store.TASK_STATUS_FAILED,
+            node=node,
+            error="old boom",
+        )
+        download_stat.mark_download_finished(
+            88, 1, download_stat.TASK_STATUS_FAILED, error="old boom"
+        )
+        user_client = _StubClient({1: SimpleNamespace(id=1, empty=False)})
+
+        async def add_fn(_msg, _node):
+            task_store.mark_pending(88, 1, node=_node)
+            return True
+
+        fake_app = SimpleNamespace(
+            telegram_client=user_client, add_download_task_fn=add_fn
+        )
+        ok, reason = asyncio.run(task_hub.retry_task("88:1", fake_app))
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+
+        # Subsequent progress callbacks must flow through instead of being masked.
+        asyncio.run(
+            download_stat.update_download_status(
+                40,
+                100,
+                1,
+                "video.mp4",
+                1.0,
+                node,
+                SimpleNamespace(stop_transmission=mock.Mock()),
+            )
+        )
+        items = {it["id"]: it for it in task_hub.build_unified_tasks()}
+        self.assertEqual(items["88:1"]["status"], "downloading")
+        self.assertEqual(items["88:1"]["downloaded_bytes"], 40)
+        self.assertEqual(items["88:1"]["error"], "")
+
+    def test_resume_clears_paused_status_and_paused_by(self):
+        node = TaskNode(chat_id=89, task_id=3)
+        task_store.mark_paused(89, 2, paused_by="task", node=node)
+        download_stat.mark_download_paused(
+            89, 2, paused_by="task", down_byte=20, total_size=100
+        )
+        user_client = _StubClient({2: SimpleNamespace(id=2, empty=False)})
+
+        async def add_fn(_msg, _node):
+            task_store.mark_pending(89, 2, node=_node)
+            return True
+
+        fake_app = SimpleNamespace(
+            telegram_client=user_client, add_download_task_fn=add_fn
+        )
+        ok, reason = asyncio.run(task_hub.resume_task("89:2", fake_app))
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+
+        asyncio.run(
+            download_stat.update_download_status(
+                60,
+                100,
+                2,
+                "video.mp4",
+                1.0,
+                node,
+                SimpleNamespace(stop_transmission=mock.Mock()),
+            )
+        )
+        items = {it["id"]: it for it in task_hub.build_unified_tasks()}
+        self.assertEqual(items["89:2"]["status"], "downloading")
+        self.assertEqual(items["89:2"]["paused_by"], "")
+        self.assertEqual(items["89:2"]["downloaded_bytes"], 60)
+
+    def test_pause_task_rejects_missing_and_terminal_tasks(self):
+        ok, reason = task_hub.pause_task("999:1")
+        self.assertFalse(ok)
+        self.assertEqual(reason, "not_found")
+        self.assertIsNone(task_store.get_task(999, 1))
+
+        task_store.mark_downloading(999, 2)
+        download_stat.mark_download_finished(
+            999, 2, download_stat.TASK_STATUS_COMPLETED
+        )
+        ok2, reason2 = task_hub.pause_task("999:2")
+        self.assertFalse(ok2)
+        self.assertEqual(reason2, "not_active")
+        self.assertEqual(
+            task_store.get_task(999, 2)["status"], task_store.TASK_STATUS_DOWNLOADING
+        )
+
+    def test_cancel_task_handles_pending_and_paused_db_records_and_resume_file(self):
+        import os
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            part_path = os.path.join(tmpdir, "clip.mp4.resume.part")
+            with open(part_path, "wb") as fh:
+                fh.write(b"partial")
+
+            # Pending task with no in-memory stat
+            task_store.mark_pending(61, 1)
+            ok, reason = task_hub.cancel_task("61:1")
+            self.assertTrue(ok)
+            self.assertEqual(reason, "ok")
+            self.assertEqual(
+                task_store.get_task(61, 1)["status"], task_store.TASK_STATUS_SKIPPED
+            )
+            self.assertTrue(download_stat.is_task_cancelled(61, 1))
+
+            # Post-restart paused task with no in-memory stat and a resume part on disk
+            task_store.mark_paused(
+                61, 2, paused_by="task", resume_path=part_path, resume_bytes=7
+            )
+            ok2, _ = task_hub.cancel_task("61:2")
+            self.assertTrue(ok2)
+            self.assertFalse(os.path.exists(part_path))
+            self.assertEqual(
+                task_store.get_task(61, 2)["status"], task_store.TASK_STATUS_SKIPPED
+            )
+            self.assertFalse(download_stat.is_task_paused(61, 2))
+
+            # In-memory paused task
+            task_store.mark_paused(61, 3, paused_by="task")
+            download_stat.mark_download_paused(61, 3, paused_by="task")
+            ok3, _ = task_hub.cancel_task("61:3")
+            self.assertTrue(ok3)
+            self.assertFalse(download_stat.is_task_paused(61, 3))
+            self.assertEqual(
+                task_store.get_task(61, 3)["status"], task_store.TASK_STATUS_SKIPPED
+            )
+
+            # Missing and terminal tasks
+            self.assertEqual(task_hub.cancel_task("61:99"), (False, "not_found"))
+            self.assertEqual(task_hub.cancel_task("61:1"), (False, "not_active"))
+
+    def test_retry_all_failed_batches_get_messages_and_filters_message_ids(self):
+        class _BatchClient:
+            def __init__(self):
+                self.calls: list[tuple] = []
+
+            async def get_messages(self, chat_id, message_ids):
+                self.calls.append((chat_id, message_ids))
+                if isinstance(message_ids, list):
+                    return [SimpleNamespace(id=m, empty=False) for m in message_ids]
+                return SimpleNamespace(id=message_ids, empty=False)
+
+        task_store.mark_finished(-200, 1, task_store.TASK_STATUS_FAILED, error="e1")
+        task_store.mark_finished(-200, 2, task_store.TASK_STATUS_FAILED, error="e2")
+        client = _BatchClient()
+        enqueued: list[int] = []
+
+        async def add_fn(msg, _node):
+            enqueued.append(msg.id)
+            return True
+
+        fake_app = SimpleNamespace(telegram_client=client, add_download_task_fn=add_fn)
+        res = asyncio.run(
+            task_hub.retry_all_failed(fake_app, chat_id=-200, message_ids=[1])
+        )
+        self.assertEqual(res["retried"], 1)
+        self.assertEqual(enqueued, [1])
+        self.assertEqual(client.calls, [(-200, 1)])
+
+        # Reset msg 1 to failed and retry both -> single batched get_messages call.
+        task_store.mark_finished(-200, 1, task_store.TASK_STATUS_FAILED, error="e1")
+        client.calls.clear()
+        enqueued.clear()
+        res_all = asyncio.run(task_hub.retry_all_failed(fake_app, chat_id=-200))
+        self.assertEqual(res_all["retried"], 2)
+        self.assertEqual(sorted(enqueued), [1, 2])
+        self.assertEqual(len(client.calls), 1)
+        self.assertEqual(client.calls[0][0], -200)
+        self.assertEqual(sorted(client.calls[0][1]), [1, 2])
+
+    def test_build_node_from_record_restores_metadata_and_dm_callback(self):
+        import media_downloader
+
+        node = TaskNode(chat_id=42, task_id=12)
+        node.task_source = "dm_forward"
+        node.chat_title = "Album Chat"
+        node.media_group_id = "mg-77"
+        node.origin_chat_id = -10055
+        node.origin_message_id = 321
+        node.force_download = True
+        node.ad_notice = {"score": 9, "rules": [{"rule": "promo"}]}
+        rec = task_store.mark_pending(42, 7, node=node)
+
+        cb = mock.AsyncMock()
+        fake_mgr = SimpleNamespace(get_album_callback=lambda cid, mg, mid: cb)
+        fake_bot_sync = SimpleNamespace(dm_intake=fake_mgr)
+        with mock.patch.dict("sys.modules", {"module.bot_sync": fake_bot_sync}):
+            restored = media_downloader._node_from_task_record(rec)
+
+        self.assertEqual(restored.chat_title, "Album Chat")
+        self.assertEqual(restored.media_group_id, "mg-77")
+        self.assertEqual(restored.origin_chat_id, -10055)
+        self.assertEqual(restored.origin_message_id, 321)
+        self.assertTrue(restored.force_download)
+        self.assertEqual(restored.ad_notice["score"], 9)
+        self.assertTrue(restored.skip_cursor_update)
+        self.assertIs(restored.album_card_callback, cb)
+
+    def test_build_live_view_matches_unified_counts_without_double_counting(self):
+        task_store.mark_downloading(30, 1)
+        task_store.mark_paused(30, 2, paused_by="task", resume_bytes=50)
+        task_store.mark_finished(
+            30,
+            3,
+            task_store.TASK_STATUS_COMPLETED,
+            total_bytes=100,
+            downloaded_bytes=100,
+        )
+        task_store.mark_finished(30, 4, task_store.TASK_STATUS_FAILED, error="err")
+        download_stat.mark_download_paused(
+            30, 2, paused_by="task", down_byte=60, total_size=200
+        )
+
+        active, counts = task_hub.build_live_view()
+        self.assertEqual([t["id"] for t in active], ["30:1"])
+        self.assertEqual(counts["paused_count"], 1)
+        self.assertEqual(counts["completed_count"], 1)
+        self.assertEqual(counts["failed_count"], 1)
+        self.assertEqual(counts["total_downloaded_bytes"], 160)
+
+    def test_queue_dedup_and_worker_stop_finalization_and_per_msg_errors(self):
+        import media_downloader
+        from module.app import DownloadStatus
+
+        while not media_downloader.queue.empty():
+            media_downloader.queue.get_nowait()
+
+        node = TaskNode(chat_id=95, task_id=5)
+        node.is_running = True
+        msg = SimpleNamespace(id=10, empty=False, caption=None)
+        asyncio.run(media_downloader.add_download_task(msg, node))
+        # Pause then re-enqueue same message with same node: total_task stays 1
+        task_hub.pause_task("95:10")
+        download_stat.clear_task_pause(95, 10)
+        asyncio.run(media_downloader.add_download_task(msg, node))
+        self.assertEqual(node.total_task, 1)
+        self.assertEqual(media_downloader.queue.qsize(), 2)
+
+        cb = mock.AsyncMock()
+        node.album_card_callback = cb
+        node.is_stop_transmission = True
+        media_downloader.app.is_running = True
+
+        orig_get = media_downloader.queue.get
+        served = {"n": 0}
+
+        async def _get_two():
+            served["n"] += 1
+            if served["n"] <= 2:
+                return await orig_get()
+            media_downloader.app.is_running = False
+            raise RuntimeError("stop")
+
+        with mock.patch("media_downloader.queue.get", new=_get_two), mock.patch(
+            "media_downloader.download_task", new=mock.AsyncMock()
+        ) as dl_mock:
+            asyncio.run(media_downloader.worker(None))
+
+        dl_mock.assert_not_awaited()
+        self.assertEqual(node.download_status[10], DownloadStatus.SkipDownload)
+        self.assertEqual(node.total_download_task, 1)
+        self.assertTrue(node.is_finish())
+        cb.assert_awaited_once_with(force=True)
+        self.assertEqual(
+            task_store.get_task(95, 10)["status"], task_store.TASK_STATUS_SKIPPED
+        )
+
+        # Shared TaskNode error/skip reason isolation per message_id
+        media_downloader._set_node_error(node, 101, "err-101")
+        media_downloader._set_node_error(node, 102, "err-102")
+        self.assertEqual(media_downloader._pop_node_error(node, 101), "err-101")
+        self.assertEqual(media_downloader._pop_node_error(node, 102), "err-102")

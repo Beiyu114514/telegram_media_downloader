@@ -103,7 +103,7 @@ describe('PullDrawer', () => {
         end_date: '2026-02-01',
         hashtags: ['#design', '#tutorial'],
         tag_mode: 'all',
-        ad_policy: { mode: 'strict', action: 'skip' },
+        ad_policy: expect.objectContaining({ mode: 'strict', action: 'skip' }),
         max_scan: 200,
         media_filter: expect.objectContaining({
           include_exts: ['mp4', 'mkv'],
@@ -112,6 +112,7 @@ describe('PullDrawer', () => {
           max_size_bytes: 100 * 1024 * 1024,
         }),
       }),
+      expect.any(AbortSignal),
     )
     expect(wrapper.text()).toContain('demo.mp4')
     expect(wrapper.text()).toContain('ad:sponsor_tag')

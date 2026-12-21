@@ -23,6 +23,63 @@ MAX_REGEX_LENGTH = 256
 MAX_CUSTOM_RULES = 200
 _HARD_SCORE = 100
 
+
+def _has_redos_risk(pattern: str) -> bool:
+    """Detect nested/overlapping quantifiers across parenthesized groups."""
+    in_class = False
+    escaped = False
+    stack: list[dict[str, Any]] = [{"has_quant": False, "has_alt": False}]
+    idx = 0
+    length = len(pattern)
+    while idx < length:
+        ch = pattern[idx]
+        if escaped:
+            escaped = False
+            idx += 1
+            continue
+        if ch == "\\":
+            escaped = True
+            idx += 1
+            continue
+        if ch == "[":
+            in_class = True
+            idx += 1
+            continue
+        if ch == "]" and in_class:
+            in_class = False
+            idx += 1
+            continue
+        if in_class:
+            idx += 1
+            continue
+        if ch == "(":
+            stack.append({"has_quant": False, "has_alt": False})
+            idx += 1
+            continue
+        if ch == ")" and len(stack) > 1:
+            group = stack.pop()
+            next_ch = pattern[idx + 1] if idx + 1 < length else ""
+            is_quantified = next_ch in "+*{"
+            if is_quantified and (group["has_quant"] or group["has_alt"]):
+                return True
+            if is_quantified or next_ch == "?":
+                stack[-1]["has_quant"] = True
+            if group["has_quant"]:
+                stack[-1]["has_quant"] = True
+            idx += 1
+            continue
+        if ch == "|":
+            stack[-1]["has_alt"] = True
+        elif ch in "+*":
+            stack[-1]["has_quant"] = True
+        elif ch == "{":
+            close = pattern.find("}", idx + 1)
+            if close != -1 and "," in pattern[idx + 1 : close]:
+                stack[-1]["has_quant"] = True
+        idx += 1
+    return False
+
+
 _NESTED_QUANTIFIER_RE = re.compile(r"\([^)]*[+*][^)]*\)[+*?{]")
 
 # Built-in rule packs: (rule_id, score, compiled_regex, description)
@@ -54,7 +111,7 @@ AD_RULE_PACKS: dict[str, dict[str, Any]] = {
             (
                 "tg_promo_bot",
                 2,
-                re.compile(r"@[A-Za-z0-9_]{4,}(?:bot)\b", re.I),
+                re.compile(r"@[A-Za-z0-9_]{2,}(?:bot)\b", re.I),
                 "Mentioned Telegram bot",
             ),
         ),
@@ -67,9 +124,10 @@ AD_RULE_PACKS: dict[str, dict[str, Any]] = {
                 "sponsor_tag",
                 4,
                 re.compile(
-                    r"(?:^|[\s\W])(?:#(?:ad|ads|sponsored|promo|广告|推广|赞助)|"
-                    r"\[?(?:广告|赞助|推广|sponsored|paid\s+promotion)\]?|"
-                    r"广告位招租|商务合作|合作联系|推广合作|реклама)",
+                    r"(?:^|[\s\W])(?:#(?:ad|ads|sponsored|promo|广告|推广|赞助)(?=$|[\s\W])|"
+                    r"\[(?:广告|赞助|推广|sponsored|paid\s+promotion)\]|"
+                    r"(?:^|[\s\W])(?:sponsored|paid\s+promotion)(?=$|[\s\W])|"
+                    r"广告位招租|商务合作|合作联系|推广合作|(?<!\w)реклама(?!\w))",
                     re.I,
                 ),
                 "Explicit ad or sponsorship marker",
@@ -86,8 +144,8 @@ AD_RULE_PACKS: dict[str, dict[str, Any]] = {
                 re.compile(
                     r"(?:棋牌|博彩|菠菜|首存|彩金|下注|赔率|赌球|电子游艺|百人牛牛|"
                     r"刷单|日赚|兼职日结|代充|低价会员|永久会员|秒到账|包赔|"
-                    r"casino|betting|jackpot|free\s+usdt|crypto\s+giveaway|"
-                    r"airdrop\s+claim|forex\s+signal|казино|ставки)",
+                    r"(?<!\w)(?:casino|betting|jackpot|free\s+usdt|crypto\s+giveaway|"
+                    r"airdrop\s+claim|forex\s+signal|казино|ставки)(?!\w))",
                     re.I,
                 ),
                 "High-confidence spam/gambling/scam terms",
@@ -112,7 +170,8 @@ AD_RULE_PACKS: dict[str, dict[str, Any]] = {
                 "promo_query_url",
                 2,
                 re.compile(
-                    r"https?://\S+[?&](?:ref|aff|invite|promo|utm_campaign)=",
+                    r"https?://\S+[?&](?:aff|invite|promo|utm_campaign|"
+                    r"ref=[A-Za-z0-9_-]{6,})(?:=|&|$)",
                     re.I,
                 ),
                 "Affiliate or referral URL parameter",
@@ -137,7 +196,7 @@ _BUTTON_TEXT_RE = re.compile(
 )
 _BUTTON_URL_RE = re.compile(
     r"(?:t\.me/(?:\+|joinchat/)|[?&](?:ref|aff|invite|promo)=|"
-    r"bit\.ly|tinyurl\.com|t\.cn|dwz\.cn)",
+    r"(?:^|//|\.)(?:bit\.ly|tinyurl\.com|t\.cn|dwz\.cn)(?:/|$))",
     re.I,
 )
 
@@ -158,13 +217,13 @@ def _clean_str_list(values: Optional[Iterable[Any]], limit: int = MAX_CUSTOM_RUL
 
 
 def validate_safe_regex(pattern: str) -> tuple[bool, Optional[str]]:
-    """Compile-check a regex and guard against common catastrophic backtracking."""
+    """Compile-check a regex and guard against catastrophic backtracking."""
     if not pattern:
         return False, "regex must not be empty"
     if len(pattern) > MAX_REGEX_LENGTH:
         return False, f"regex must be at most {MAX_REGEX_LENGTH} characters"
-    if _NESTED_QUANTIFIER_RE.search(pattern):
-        return False, "regex contains nested quantifiers (ReDoS risk)"
+    if _has_redos_risk(pattern):
+        return False, "regex contains nested or alternating quantifiers (ReDoS risk)"
     try:
         re.compile(pattern, re.IGNORECASE)
     except re.error as exc:
@@ -336,6 +395,18 @@ def validate_ad_filter_policy(raw: Any) -> tuple[dict[str, Any], dict[str, str]]
                 if not ok:
                     errors[f"ad_filter.blacklist_regex[{idx}]"] = str(err)
                     break
+    for list_field in (
+        "blacklist_keywords",
+        "blocked_sender_ids",
+        "whitelist_keywords",
+        "whitelist_domains",
+        "whitelist_sender_ids",
+    ):
+        val = raw.get(list_field)
+        if val is not None and not isinstance(val, list):
+            errors[f"ad_filter.{list_field}"] = "must be a list"
+    if errors:
+        return {}, errors
     return AdFilterPolicy.from_dict(raw).to_dict(), errors
 
 
@@ -368,14 +439,27 @@ def _extract_buttons(message: Any) -> list[tuple[str, str]]:
 
 def _extract_urls(text: str, message: Any = None) -> list[str]:
     """Extract HTTP(S) URLs from message text and hyperlink entities."""
-    urls = re.findall(r"https?://[^\s<>\"']+", text)
+    urls = [raw.rstrip(").,;!?>]") for raw in re.findall(r"https?://[^\s<>\"']+", text)]
     if message is not None:
         for attr in ("entities", "caption_entities"):
             for entity in getattr(message, attr, None) or ():
                 url = getattr(entity, "url", None)
                 if url:
-                    urls.append(str(url))
+                    urls.append(str(url).strip())
     return urls
+
+
+def _normalize_domain(raw_domain: str) -> str:
+    """Normalize a whitelist domain entry, stripping optional scheme and path."""
+    text = str(raw_domain or "").strip().lower()
+    if not text:
+        return ""
+    if "://" in text:
+        try:
+            return (urlparse(text).hostname or "").lower()
+        except ValueError:
+            return ""
+    return text.split("/", 1)[0].split("?", 1)[0].split(":", 1)[0].strip(".")
 
 
 def _domain_matches(url: str, domains: list[str]) -> bool:
@@ -388,7 +472,8 @@ def _domain_matches(url: str, domains: list[str]) -> bool:
         return False
     if not host:
         return False
-    return any(host == dom or host.endswith(f".{dom}") for dom in domains)
+    normalized = [d for d in (_normalize_domain(raw) for raw in domains) if d]
+    return any(host == dom or host.endswith(f".{dom}") for dom in normalized)
 
 
 def _check_whitelist(
@@ -451,8 +536,9 @@ def _evaluate_hard_rules(
                 evidence=",".join(sorted(blocked_match)),
             )
         )
+    lowered_text = clean_text.lower()
     for keyword in policy.blacklist_keywords:
-        if keyword and keyword in clean_text:
+        if keyword and keyword.lower() in lowered_text:
             hits.append(
                 AdRuleHit(
                     rule_id="blacklist_keyword",
@@ -531,9 +617,11 @@ def evaluate_content(
             whitelisted=True,
         )
 
-    hits = _evaluate_hard_rules(clean_text, senders, policy)
-    if threshold is not None and (clean_text.strip() or btn_list):
-        hits.extend(_evaluate_pack_rules(clean_text, btn_list, policy))
+    extra_urls = [u for u in url_list if u and u not in clean_text]
+    scan_text = f"{clean_text}\n" + "\n".join(extra_urls) if extra_urls else clean_text
+    hits = _evaluate_hard_rules(scan_text, senders, policy)
+    if threshold is not None and (scan_text.strip() or btn_list):
+        hits.extend(_evaluate_pack_rules(scan_text, btn_list, policy))
 
     total_score = sum(hit.score for hit in hits)
     hard_matched = any(hit.score >= _HARD_SCORE for hit in hits)
@@ -595,6 +683,9 @@ def strip_ad_lines(
     text: str,
     policy: AdFilterPolicy,
     replace_list: Optional[Iterable[Any]] = None,
+    *,
+    sender_ids: Optional[set[str]] = None,
+    urls: Optional[list[str]] = None,
 ) -> str:
     """Remove explicit replacement strings and lines triggering ad rules."""
     if not text:
@@ -605,10 +696,16 @@ def strip_ad_lines(
         if token:
             cleaned = cleaned.replace(token, "")
 
+    whole = evaluate_content(
+        text=cleaned, policy=policy, sender_ids=sender_ids, urls=urls
+    )
+    if whole.whitelisted or not whole.matched:
+        return cleaned.strip()
+
     kept_lines: list[str] = []
     for line in cleaned.splitlines():
-        decision = evaluate_content(text=line, policy=policy)
-        if not decision.matched:
+        line_decision = evaluate_content(text=line, policy=policy)
+        if not line_decision.reasons and not line_decision.matched:
             kept_lines.append(line)
     return "\n".join(kept_lines).strip()
 

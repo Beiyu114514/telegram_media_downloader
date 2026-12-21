@@ -291,8 +291,12 @@ export function retryAllFailedDownloads(payload?: {
   chat_id?: string | number
   source?: string
   media_group_id?: string
+  message_ids?: Array<string | number>
   force?: boolean
 }): Promise<{
+  job_id?: string
+  status?: string
+  queued?: number
   retried: number
   failed: number
   errors: Array<{ key: string; reason: string }>
@@ -344,45 +348,54 @@ export function stopBotListenRule(chatId: string): Promise<BotStatusResponse> {
   )
 }
 
-export function getFilterPresets(): Promise<FilterPresetsResponse> {
-  return request<FilterPresetsResponse>('/api/v1/filters/presets')
+export function getFilterPresets(signal?: AbortSignal): Promise<FilterPresetsResponse> {
+  return request<FilterPresetsResponse>('/api/v1/filters/presets', { signal })
 }
 
-export function testFilters(payload: {
-  sample: Record<string, unknown>
-  media_filter?: Partial<MediaFilterPolicy>
-  ad_policy?: Partial<AdFilterPolicy>
-}): Promise<FilterTestResponse> {
+export function testFilters(
+  payload: {
+    sample: Record<string, unknown>
+    media_filter?: Partial<MediaFilterPolicy>
+    ad_policy?: Partial<AdFilterPolicy>
+  },
+  signal?: AbortSignal,
+): Promise<FilterTestResponse> {
   return request<FilterTestResponse>('/api/v1/filters/test', {
     method: 'POST',
     body: JSON.stringify(payload),
+    signal,
   })
 }
 
 export function previewHistory(
   payload: HistoryQueryPayload,
+  signal?: AbortSignal,
 ): Promise<HistoryPreviewResponse> {
   return request<HistoryPreviewResponse>(
     '/api/v1/history/preview',
     {
       method: 'POST',
       body: JSON.stringify(payload),
+      signal,
     },
     65_000,
   )
 }
 
-export function getJobs(params?: {
-  status?: string
-  job_type?: string
-  limit?: number
-}): Promise<{ items: SyncJob[] }> {
+export function getJobs(
+  params?: {
+    status?: string
+    job_type?: string
+    limit?: number
+  },
+  signal?: AbortSignal,
+): Promise<{ items: SyncJob[] }> {
   const search = new URLSearchParams()
   if (params?.status) search.set('status', params.status)
   if (params?.job_type) search.set('job_type', params.job_type)
   if (params?.limit) search.set('limit', String(params.limit))
   const qs = search.toString()
-  return request<{ items: SyncJob[] }>(`/api/v1/jobs${qs ? `?${qs}` : ''}`)
+  return request<{ items: SyncJob[] }>(`/api/v1/jobs${qs ? `?${qs}` : ''}`, { signal })
 }
 
 export function createJob(payload: HistoryQueryPayload): Promise<{ item: SyncJob }> {
@@ -395,10 +408,12 @@ export function createJob(payload: HistoryQueryPayload): Promise<{ item: SyncJob
 export function getJobItems(
   jobId: string,
   status?: string,
+  signal?: AbortSignal,
 ): Promise<{ items: JobItem[] }> {
   const qs = status ? `?status=${encodeURIComponent(status)}` : ''
   return request<{ items: JobItem[] }>(
     `/api/v1/jobs/${encodeURIComponent(jobId)}/items${qs}`,
+    { signal },
   )
 }
 
@@ -415,12 +430,13 @@ export function deleteJob(jobId: string): Promise<{ deleted: string }> {
   })
 }
 
-export function getSubscriptions(): Promise<{
+export function getSubscriptions(signal?: AbortSignal): Promise<{
   items: SubscriptionItem[]
   scheduler_ready: boolean
 }> {
   return request<{ items: SubscriptionItem[]; scheduler_ready: boolean }>(
     '/api/v1/subscriptions',
+    { signal },
   )
 }
 

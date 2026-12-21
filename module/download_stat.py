@@ -93,27 +93,64 @@ def _track_cancelled_locked(key: Tuple[str, str]) -> None:
         _cancelled_tasks.popitem(last=False)
 
 
+def _find_stat_keys_locked(chat_id, message_id) -> List[Tuple]:
+    """Return all matching ``(raw_chat, raw_msg)`` keys comparing as strings."""
+    target_chat = str(chat_id)
+    target_msg = str(message_id)
+    matches: List[Tuple] = []
+    for raw_chat, messages in _download_result.items():
+        if str(raw_chat) != target_chat:
+            continue
+        for raw_msg in messages.keys():
+            if str(raw_msg) == target_msg:
+                matches.append((raw_chat, raw_msg))
+    return matches
+
+
 def request_task_cancel(chat_id, message_id) -> bool:
-    """Request cancellation of an existing active download task."""
+    """Request cancellation of an existing active or paused download task."""
     with _lock:
-        for raw_chat, messages in _download_result.items():
-            if str(raw_chat) != str(chat_id):
-                continue
-            for raw_msg, stat in messages.items():
-                if str(raw_msg) != str(message_id):
-                    continue
-                if stat.get("status") in TERMINAL_STATUSES:
-                    _cancelled_tasks.pop(_cancel_key(raw_chat, raw_msg), None)
-                    return False
-                now = time.time()
-                stat["status"] = TASK_STATUS_SKIPPED
-                stat["download_speed"] = 0
-                stat["end_time"] = now
-                stat["updated_at"] = now
-                _track_finished_locked(raw_chat, raw_msg)
-                _track_cancelled_locked(_cancel_key(raw_chat, raw_msg))
-                return True
+        for raw_chat, raw_msg in _find_stat_keys_locked(chat_id, message_id):
+            stat = _download_result[raw_chat][raw_msg]
+            key = _cancel_key(raw_chat, raw_msg)
+            if stat.get("status") in TERMINAL_STATUSES:
+                _cancelled_tasks.pop(key, None)
+                return False
+            now = time.time()
+            stat["status"] = TASK_STATUS_SKIPPED
+            stat["download_speed"] = 0
+            stat.pop("paused_by", None)
+            stat["skip_reason"] = stat.get("skip_reason") or "cancelled"
+            stat["end_time"] = now
+            stat["updated_at"] = now
+            _paused_tasks.pop(key, None)
+            _track_finished_locked(raw_chat, raw_msg)
+            _track_cancelled_locked(key)
+            return True
         return False
+
+
+def mark_task_cancelled(chat_id, message_id) -> None:
+    """Record a pending cancellation marker even if no in-memory stat exists yet."""
+    with _lock:
+        key = _cancel_key(chat_id, message_id)
+        _paused_tasks.pop(key, None)
+        _track_cancelled_locked(key)
+
+
+def reset_task_stat(chat_id, message_id) -> None:
+    """Remove stale in-memory stat and markers before retrying or re-enqueueing."""
+    key = _cancel_key(chat_id, message_id)
+    with _lock:
+        _paused_tasks.pop(key, None)
+        _cancelled_tasks.pop(key, None)
+        for raw_chat, raw_msg in _find_stat_keys_locked(chat_id, message_id):
+            messages = _download_result.get(raw_chat)
+            if messages is not None:
+                messages.pop(raw_msg, None)
+                if not messages:
+                    _download_result.pop(raw_chat, None)
+            _completed_order.pop((raw_chat, raw_msg), None)
 
 
 def clear_task_cancel(chat_id, message_id) -> None:
@@ -131,30 +168,36 @@ def is_task_cancelled(chat_id, message_id) -> bool:
 def request_task_pause(chat_id, message_id, paused_by: str = "task") -> bool:
     """Mark a task as paused so the active chunk stream flushes and exits."""
     key = _cancel_key(chat_id, message_id)
+    reason = paused_by or "task"
     with _lock:
-        _paused_tasks[key] = paused_by or "task"
-        for raw_chat, messages in _download_result.items():
-            if str(raw_chat) != str(chat_id):
-                continue
-            for raw_msg, stat in messages.items():
-                if str(raw_msg) != str(message_id):
-                    continue
-                if stat.get("status") in TERMINAL_STATUSES:
-                    _paused_tasks.pop(key, None)
-                    return False
-                now = time.time()
-                stat["status"] = TASK_STATUS_PAUSED
-                stat["paused_by"] = paused_by or "task"
-                stat["download_speed"] = 0
-                stat["updated_at"] = now
-                return True
+        matches = _find_stat_keys_locked(chat_id, message_id)
+        for raw_chat, raw_msg in matches:
+            stat = _download_result[raw_chat][raw_msg]
+            if stat.get("status") in TERMINAL_STATUSES:
+                _paused_tasks.pop(key, None)
+                return False
+            now = time.time()
+            stat["status"] = TASK_STATUS_PAUSED
+            stat["paused_by"] = reason
+            stat["download_speed"] = 0
+            stat["updated_at"] = now
+            _paused_tasks[key] = reason
+            return True
+        _paused_tasks[key] = reason
         return True
 
 
 def clear_task_pause(chat_id, message_id) -> None:
-    """Clear any per-task pause marker."""
+    """Clear any per-task pause marker and restore paused in-memory stat."""
+    now = time.time()
     with _lock:
         _paused_tasks.pop(_cancel_key(chat_id, message_id), None)
+        for raw_chat, raw_msg in _find_stat_keys_locked(chat_id, message_id):
+            stat = _download_result[raw_chat][raw_msg]
+            if stat.get("status") == TASK_STATUS_PAUSED:
+                stat["status"] = TASK_STATUS_DOWNLOADING
+                stat.pop("paused_by", None)
+                stat["updated_at"] = now
 
 
 def is_task_paused(chat_id, message_id) -> bool:
@@ -182,17 +225,18 @@ def mark_download_paused(
     now = time.time()
     with _lock:
         _paused_tasks[key] = paused_by or "task"
-        messages = _download_result.get(chat_id)
-        if not messages or message_id not in messages:
-            _create_minimal_stat_locked(
+        matches = _find_stat_keys_locked(chat_id, message_id)
+        if matches:
+            raw_chat, raw_msg = matches[0]
+            stat = _download_result[raw_chat][raw_msg]
+        else:
+            stat = _create_minimal_stat_locked(
                 chat_id,
                 message_id,
                 total_size=total_size or 0,
                 down_byte=down_byte or 0,
                 status=TASK_STATUS_PAUSED,
             )
-            messages = _download_result.setdefault(chat_id, {})
-        stat = messages[message_id]
         stat["status"] = TASK_STATUS_PAUSED
         stat["paused_by"] = paused_by or "task"
         stat["download_speed"] = 0
@@ -368,6 +412,10 @@ def mark_download_finished(  # pylint: disable=too-many-arguments
         stat = messages[message_id]
         _cancelled_tasks.pop(_cancel_key(chat_id, message_id), None)
         _paused_tasks.pop(_cancel_key(chat_id, message_id), None)
+        stat.pop("paused_by", None)
+        if status == TASK_STATUS_COMPLETED:
+            stat.pop("error", None)
+            stat.pop("skip_reason", None)
         if error:
             stat["error"] = str(error)
         if skip_reason:
@@ -429,6 +477,11 @@ async def update_download_status(
             # Ignore stale/late progress callbacks once a task reaches a terminal state.
             if existing.get("status") in TERMINAL_STATUSES:
                 return
+            if existing.get("status") == TASK_STATUS_PAUSED:
+                existing["status"] = TASK_STATUS_DOWNLOADING
+                existing.pop("paused_by", None)
+                existing.pop("error", None)
+                existing.pop("skip_reason", None)
 
             last_download_byte = existing["down_byte"]
             last_time = existing["end_time"]

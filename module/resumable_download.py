@@ -101,18 +101,16 @@ def _can_use_resumable(media_obj: Any, expected_size: int) -> bool:
     return bool(file_id and expected_size > 0)
 
 
-async def _invoke_progress(
-    progress_cb: Optional[Callable[..., Any]],
-    current_bytes: int,
-    total_bytes: int,
-    progress_args: tuple[Any, ...],
-) -> None:
-    """Invoke a sync or async progress callback when provided."""
-    if progress_cb is None:
+async def _invoke_callback(cb: Optional[Callable[..., Any]], *args: Any) -> None:
+    """Invoke a sync or async callback when provided."""
+    if cb is None:
         return
-    result = progress_cb(current_bytes, total_bytes, *progress_args)
+    result = cb(*args)
     if hasattr(result, "__await__"):
         await result
+
+
+PROGRESS_FLUSH_INTERVAL_SECONDS = 2.0
 
 
 # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
@@ -129,7 +127,7 @@ async def download_media_resumable(
     should_cancel: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[..., Any]] = None,
     progress_args: tuple[Any, ...] = (),
-    on_chunk_flushed: Optional[Callable[[str, int], None]] = None,
+    on_chunk_flushed: Optional[Callable[[str, int], Any]] = None,
 ) -> ResumeOutcome:
     """Download ``media_obj`` chunk-by-chunk with 1 MiB ``offset`` resume support."""
     if not _can_use_resumable(media_obj, expected_size):
@@ -174,7 +172,7 @@ async def download_media_resumable(
     last_flush_notify = time.monotonic()
 
     if callable(on_chunk_flushed):
-        on_chunk_flushed(part_path, bytes_written)
+        await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
 
     gen = client.get_file(file_id_obj, file_size=expected_size, offset=start_chunk)
     try:
@@ -190,7 +188,9 @@ async def download_media_resumable(
                 if callable(should_pause) and should_pause():
                     out_file.flush()
                     if callable(on_chunk_flushed):
-                        on_chunk_flushed(part_path, bytes_written)
+                        await _invoke_callback(
+                            on_chunk_flushed, part_path, bytes_written
+                        )
                     return ResumeOutcome(
                         status=ResumableDownloadResult.PAUSED,
                         path=part_path,
@@ -201,25 +201,28 @@ async def download_media_resumable(
                 out_file.write(chunk)
                 bytes_written += len(chunk)
                 out_file.flush()
-                await _invoke_progress(
+                await _invoke_callback(
                     progress_cb,
                     min(bytes_written, expected_size),
                     expected_size,
-                    progress_args,
+                    *progress_args,
                 )
                 now = time.monotonic()
                 if callable(on_chunk_flushed) and (
-                    now - last_flush_notify >= 1.0 or bytes_written >= expected_size
+                    now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
+                    or bytes_written >= expected_size
                 ):
                     last_flush_notify = now
-                    on_chunk_flushed(part_path, bytes_written)
+                    await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
                 if callable(should_cancel) and should_cancel():
                     out_file.close()
                     remove_resume_part(part_path)
                     return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
                 if callable(should_pause) and should_pause():
                     if callable(on_chunk_flushed):
-                        on_chunk_flushed(part_path, bytes_written)
+                        await _invoke_callback(
+                            on_chunk_flushed, part_path, bytes_written
+                        )
                     return ResumeOutcome(
                         status=ResumableDownloadResult.PAUSED,
                         path=part_path,
@@ -230,7 +233,7 @@ async def download_media_resumable(
             remove_resume_part(part_path)
             return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
         if callable(on_chunk_flushed):
-            on_chunk_flushed(part_path, bytes_written)
+            await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
         return ResumeOutcome(
             status=ResumableDownloadResult.PAUSED,
             path=part_path,
@@ -248,7 +251,7 @@ async def download_media_resumable(
         # Align down cleanly because Pyrogram get_file swallows non-Flood/Stop errors.
         _, aligned = align_resume_file(part_path, expected_size, allow_resume=True)
         if callable(on_chunk_flushed):
-            on_chunk_flushed(part_path, aligned)
+            await _invoke_callback(on_chunk_flushed, part_path, aligned)
         return ResumeOutcome(
             status=ResumableDownloadResult.TRUNCATED,
             path=part_path,

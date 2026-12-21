@@ -117,3 +117,69 @@ class TaskStoreExtraTestCase(unittest.TestCase):
         task_store.mark_pending(1, 2)
         with mock.patch.object(task_store.os, "remove", side_effect=OSError("bad")):
             task_store.reset()
+
+    def test_mark_pending_preserves_resume_and_file_metadata(self):
+        node = TaskNode(chat_id=55, task_id=8)
+        node.chat_title = "My Chat"
+        node.media_group_id = "mg-42"
+        node.ad_notice = {"score": 5, "rules": [{"rule": "url"}]}
+        task_store.mark_pending(55, 10, node=node)
+        task_store.mark_finished(
+            55,
+            10,
+            task_store.TASK_STATUS_FAILED,
+            node=node,
+            file_name="clip.mp4",
+            file_path="/downloads/clip.mp4",
+            total_bytes=4096,
+            downloaded_bytes=2048,
+            error="timeout",
+        )
+        task_store.update_resume_progress(
+            55,
+            10,
+            "/tmp/clip.mp4.resume.part",
+            2048,
+            file_unique_id="uniq-55",
+            ad_notice={"score": 5, "rules": [{"rule": "url"}]},
+        )
+
+        # Even if re-queued with a bare node, resume & file metadata must remain intact.
+        bare_node = TaskNode(chat_id=55)
+        pending = task_store.mark_pending(55, 10, node=bare_node)
+        self.assertEqual(pending["status"], task_store.TASK_STATUS_PENDING)
+        self.assertEqual(pending["resume_path"], "/tmp/clip.mp4.resume.part")
+        self.assertEqual(pending["resume_bytes"], 2048)
+        self.assertEqual(pending["file_unique_id"], "uniq-55")
+        self.assertEqual(pending["downloaded_bytes"], 2048)
+        self.assertEqual(pending["total_bytes"], 4096)
+        self.assertEqual(pending["file_name"], "clip.mp4")
+        self.assertEqual(pending["file_path"], "/downloads/clip.mp4")
+        self.assertEqual(pending["media_group_id"], "mg-42")
+        self.assertEqual(pending["ad_notice"]["score"], 5)
+        self.assertEqual(pending["node"]["chat_title"], "My Chat")
+
+    def test_sqlite_update_resume_progress_and_live_snapshot_records(self):
+        db_path = os.path.join(self.tmp.name, "state.db")
+        task_store.configure_sqlite(db_path)
+        node = TaskNode(chat_id=12, task_id=1)
+        task_store.mark_downloading(12, 1, node=node)
+        task_store.mark_finished(
+            12,
+            2,
+            task_store.TASK_STATUS_COMPLETED,
+            node=node,
+            total_bytes=100,
+            downloaded_bytes=100,
+        )
+        task_store.update_resume_progress(
+            12, 1, "/tmp/1.mp4.resume.part", 512, file_unique_id="u-1"
+        )
+        rec = task_store.get_task(12, 1)
+        self.assertEqual(rec["resume_bytes"], 512)
+        self.assertEqual(rec["file_unique_id"], "u-1")
+        active_recs, other_rows = task_store.get_live_snapshot_records()
+        self.assertEqual([r["key"] for r in active_recs], ["12:1"])
+        self.assertEqual(len(other_rows), 1)
+        self.assertEqual(other_rows[0]["key"], "12:2")
+        self.assertEqual(other_rows[0]["downloaded_bytes"], 100)

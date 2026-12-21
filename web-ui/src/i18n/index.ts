@@ -800,7 +800,7 @@ const messages: Record<Locale, Record<string, string>> = {
     'config.ad_action_strip': 'Keep media, strip ad lines',
     'config.ad_packs': 'Built-in ad rule packs',
     'config.default_media_presets': 'Default file type presets (empty = all)',
-    'config.whitelist_domains': 'Whitelist domains',
+    'config.whitelist_domains': 'Whitelist domains (comma-separated)',
     'config.blacklist_regex': 'Custom blacklist regex (one per line)',
     'config.whitelist_keywords': 'Whitelist keywords (one per line)',
     'config.dedup_enabled': 'Global file_unique_id dedup',

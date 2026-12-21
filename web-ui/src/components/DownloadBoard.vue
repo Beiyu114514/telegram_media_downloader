@@ -78,21 +78,12 @@ const sortOptions = computed(() =>
   ),
 )
 
-const statusPills = computed<Array<{ value: 'all' | TaskStatus; label: string }>>(() => {
-  if (query.tab === 'active') {
-    return [
-      { value: 'all', label: t('filter.all') },
-      { value: 'downloading', label: t('status.downloading') },
-      { value: 'paused', label: t('status.paused') },
-    ]
-  }
-  return [
-    { value: 'all', label: t('filter.all') },
-    { value: 'completed', label: t('status.completed') },
-    { value: 'failed', label: t('status.failed') },
-    { value: 'skipped', label: t('status.skipped') },
-  ]
-})
+const statusPills = computed<Array<{ value: 'all' | TaskStatus; label: string }>>(() => [
+  { value: 'all', label: t('filter.all') },
+  { value: 'completed', label: t('status.completed') },
+  { value: 'failed', label: t('status.failed') },
+  { value: 'skipped', label: t('status.skipped') },
+])
 
 const loading = computed(() =>
   query.tab !== 'active' ? done.loading : refreshing.value,
@@ -400,7 +391,7 @@ async function confirmClearDone(): Promise<void> {
         </div>
       </div>
 
-      <div v-if="query.tab === 'active' || query.tab === 'done'" class="flex flex-wrap items-center gap-1.5">
+      <div v-if="query.tab === 'done'" class="flex flex-wrap items-center gap-1.5">
         <Button
           v-for="pill in statusPills"
           :key="pill.value"

@@ -7,6 +7,7 @@ local and timezone-aware datetimes accurately to UTC Unix epoch seconds.
 
 from __future__ import annotations
 
+import math
 import re
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Iterable, Optional, Sequence, cast
@@ -193,9 +194,25 @@ async def search_messages_raw(
     offset_id = 0
     yielded = 0
     total_limit = limit if limit and limit > 0 else (1 << 31) - 1
-    peer = cast(Any, await client.resolve_peer(chat_id))
-    min_date_int = max(int(min_date_ts), 0) if min_date_ts is not None else 0
-    max_date_int = max(int(max_date_ts), 0) if max_date_ts is not None else 0
+    min_date_int = max(int(min_date_ts) - 1, 0) if min_date_ts is not None else 0
+    max_date_int = max(math.ceil(max_date_ts) + 1, 0) if max_date_ts is not None else 0
+    peer: Any = None
+    resolve_flood_attempts = 0
+    resolve_flood_total = 0.0
+    while peer is None:
+        if not await wait_for_cooldown(node, sleep_func=sleep_with_stop):
+            return
+        try:
+            peer = cast(Any, await client.resolve_peer(chat_id))
+        except _FLOOD_ERROR_TYPES as wait_err:
+            raw_wait = getattr(wait_err, "value", None)
+            wait_val = 60 if raw_wait is None else max(int(raw_wait), 0)
+            resolve_flood_attempts += 1
+            resolve_flood_total += wait_val
+            record_flood_wait(wait_val)
+            if resolve_flood_attempts > 5 or resolve_flood_total > MAX_FLOOD_WAIT_TOTAL:
+                logger.error(f"resolve_peer FloodWait cap exceeded for {chat_id}")
+                raise
 
     while yielded < total_limit:
         chunk_limit = min(100, total_limit - yielded)
@@ -227,7 +244,8 @@ async def search_messages_raw(
                 messages = await utils.parse_messages(client, response, replies=0)
                 break
             except _FLOOD_ERROR_TYPES as wait_err:
-                wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
+                raw_wait = getattr(wait_err, "value", None)
+                wait_val = 60 if raw_wait is None else max(int(raw_wait), 0)
                 flood_attempts += 1
                 chunk_flood_total += wait_val
                 record_flood_wait(wait_val)
@@ -279,7 +297,7 @@ def _in_bounds(
     return True
 
 
-# pylint: disable=too-many-arguments,too-many-locals
+# pylint: disable=too-many-arguments,too-many-locals,too-many-statements
 async def iter_history_messages(
     client: pyrogram.Client,
     chat_id: Any,
@@ -309,6 +327,42 @@ async def iter_history_messages(
     if tags:
         # Query each tag (or first tag for 'all'), then verify entities client-side.
         query_tags = [tags[0]] if tag_mode == "all" else tags
+        if len(query_tags) > 1 and limit and limit > 0:
+            merged: dict[int, Any] = {}
+            for tag in query_tags:
+                tag_count = 0
+                async for message in search_messages_raw(
+                    client,
+                    chat_id,
+                    query=f"#{tag}",
+                    msg_filter=search_filter,
+                    min_date_ts=start_ts,
+                    max_date_ts=end_ts,
+                    top_msg_id=source_topic_id,
+                    min_id=min_id,
+                    max_id=max_id,
+                    node=node,
+                ):
+                    msg_id = int(getattr(message, "id", 0) or 0)
+                    if msg_id in merged:
+                        continue
+                    if not _in_bounds(
+                        message,
+                        start_ts=start_ts,
+                        end_ts=end_ts,
+                        min_id=min_id,
+                        max_id=max_id,
+                    ):
+                        continue
+                    if not message_matches_hashtags(message, tags, tag_mode):
+                        continue
+                    merged[msg_id] = message
+                    tag_count += 1
+                    if tag_count >= cap:
+                        break
+            for msg_id in sorted(merged.keys(), reverse=True)[:cap]:
+                yield merged[msg_id]
+            return
         for tag in query_tags:
             async for message in search_messages_raw(
                 client,
@@ -458,12 +512,14 @@ async def iter_incremental_messages(
             chat_id,
             top_msg_id=source_topic_id,
             min_id=last_seen_message_id,
-            limit=limit,
+            limit=0,
             node=node,
         ):
             if int(getattr(message, "id", 0) or 0) > last_seen_message_id:
                 collected.append(message)
         collected.sort(key=lambda msg: int(getattr(msg, "id", 0) or 0))
+        if limit and limit > 0:
+            collected = collected[:limit]
         for message in collected:
             yield message
         return

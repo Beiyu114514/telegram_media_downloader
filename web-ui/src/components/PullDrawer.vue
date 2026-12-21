@@ -15,10 +15,12 @@ import { Label } from '@/components/ui/label'
 import {
   ApiError,
   createJob,
+  getConfig,
   previewHistory,
 } from '../api/client'
 import { t } from '../i18n'
 import type {
+  AdFilterPolicy,
   AdMode,
   FilterPresetsResponse,
   HistoryPreviewResponse,
@@ -65,13 +67,36 @@ const preview = ref<HistoryPreviewResponse | null>(null)
 const previewLoading = ref(false)
 const submitting = ref(false)
 const errorMessage = ref('')
+const globalAdPolicy = ref<Partial<AdFilterPolicy> | null>(null)
+let previewReqId = 0
+let previewController: AbortController | null = null
+
+function abortPreview(): void {
+  if (previewController) {
+    previewController.abort()
+    previewController = null
+  }
+}
 
 watch(
   () => props.open,
   (isOpen) => {
+    abortPreview()
+    previewReqId++
+    previewLoading.value = false
     if (isOpen) {
       errorMessage.value = ''
       preview.value = null
+      void getConfig()
+        .then((cfg) => {
+          const ad = cfg.values.ad_filter
+          if (ad) {
+            globalAdPolicy.value = { ...ad, enabled_packs: [...ad.enabled_packs] }
+            form.ad_mode = ad.mode
+            form.ad_action = ad.action
+          }
+        })
+        .catch(() => {})
     }
   },
 )
@@ -115,6 +140,7 @@ function buildPayload(): HistoryQueryPayload {
       max_size_bytes: maxBytes,
     },
     ad_policy: {
+      ...(globalAdPolicy.value ?? {}),
       mode: form.ad_mode,
       action: form.ad_action,
     },
@@ -131,15 +157,30 @@ async function runPreview(): Promise<void> {
     errorMessage.value = t('sync.err_chat_required')
     return
   }
+  abortPreview()
+  const reqId = ++previewReqId
+  const controller = new AbortController()
+  previewController = controller
   errorMessage.value = ''
   previewLoading.value = true
   try {
-    preview.value = await previewHistory({ ...buildPayload(), max_scan: 200 })
+    const res = await previewHistory(
+      { ...buildPayload(), max_scan: 200 },
+      controller.signal,
+    )
+    if (reqId !== previewReqId) return
+    preview.value = res
   } catch (err) {
+    if (reqId !== previewReqId) return
     errorMessage.value =
-      err instanceof ApiError ? err.message : t('error.generic')
+      err instanceof ApiError
+        ? Object.values(err.fields || {})[0] || err.message
+        : t('error.generic')
   } finally {
-    previewLoading.value = false
+    if (reqId === previewReqId) {
+      previewController = null
+      previewLoading.value = false
+    }
   }
 }
 
@@ -149,11 +190,14 @@ async function submitJob(): Promise<void> {
   submitting.value = true
   try {
     await createJob(buildPayload())
+    if (!props.open) return
     emit('created')
     emit('close')
   } catch (err) {
     errorMessage.value =
-      err instanceof ApiError ? err.message : t('error.generic')
+      err instanceof ApiError
+        ? Object.values(err.fields || {})[0] || err.message
+        : t('error.generic')
   } finally {
     submitting.value = false
   }

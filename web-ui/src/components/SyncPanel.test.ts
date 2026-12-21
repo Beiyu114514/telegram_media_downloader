@@ -150,6 +150,9 @@ describe('SyncPanel', () => {
 
     await cardFooterBtns[3].trigger('click')
     await flushPromises()
+    expect(mockedApi.deleteSubscription).not.toHaveBeenCalled()
+    await wrapper.findAll('.border-t button')[3].trigger('click')
+    await flushPromises()
     expect(mockedApi.deleteSubscription).toHaveBeenCalledWith('sub_abc')
   })
 
@@ -196,7 +199,11 @@ describe('SyncPanel', () => {
       .find((btn) => btn.text().includes('Details') || btn.text().includes('明细'))!
     await inspectBtn.trigger('click')
     await flushPromises()
-    expect(mockedApi.getJobItems).toHaveBeenCalledWith('job_99')
+    expect(mockedApi.getJobItems).toHaveBeenCalledWith(
+      'job_99',
+      undefined,
+      expect.any(AbortSignal),
+    )
     expect(wrapper.text()).toContain('ad:sponsor_tag')
     expect(wrapper.text()).toContain('ad_score=4')
     expect(wrapper.text()).toContain('rules=sponsor_tag')

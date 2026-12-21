@@ -132,3 +132,53 @@ class DownloadStatExtraTestCase(unittest.TestCase):
         # Non-blocking pause: calls stop_transmission and returns immediately.
         self.assertGreaterEqual(client.stop_transmission.call_count, 2)
         self.assertNotIn(11, ds.get_download_result())
+
+    def test_reset_task_stat_clears_terminal_and_allows_retry_progress(self):
+        node = _Node(21, task_id=3)
+        client = _Client()
+        mark_download_finished(21, 5, TASK_STATUS_FAILED, error="boom")
+        ds.request_task_pause(21, 5, paused_by="task")
+        ds.reset_task_stat(21, 5)
+
+        self.assertNotIn(21, ds.get_download_result())
+        self.assertFalse(ds.is_task_paused(21, 5))
+        asyncio.run(
+            update_download_status(
+                25, 100, 5, "retry.mp4", time.time() - 1, node, client
+            )
+        )
+        stat = ds.get_download_result()[21][5]
+        self.assertEqual(stat["status"], ds.TASK_STATUS_DOWNLOADING)
+        self.assertEqual(stat["down_byte"], 25)
+        self.assertNotIn("error", stat)
+
+    def test_clear_task_pause_and_progress_restore_downloading(self):
+        node = _Node(22, task_id=4)
+        client = _Client()
+        ds.mark_download_paused(22, 7, paused_by="task", down_byte=10, total_size=100)
+        self.assertTrue(ds.is_task_paused(22, 7))
+
+        ds.clear_task_pause(22, 7)
+        self.assertFalse(ds.is_task_paused(22, 7))
+        stat = ds.get_download_result()[22][7]
+        self.assertEqual(stat["status"], ds.TASK_STATUS_DOWNLOADING)
+        self.assertNotIn("paused_by", stat)
+
+        # Even if a paused stat remains in memory without a pause flag, new progress restores downloading.
+        with ds._lock:  # pylint: disable=protected-access
+            ds._download_result[22][7]["status"] = ds.TASK_STATUS_PAUSED
+            ds._download_result[22][7]["paused_by"] = "global"
+            ds._download_result[22][7]["error"] = "stale"
+        asyncio.run(
+            update_download_status(50, 100, 7, "r.mp4", time.time() - 2, node, client)
+        )
+        stat = ds.get_download_result()[22][7]
+        self.assertEqual(stat["status"], ds.TASK_STATUS_DOWNLOADING)
+        self.assertNotIn("paused_by", stat)
+        self.assertNotIn("error", stat)
+
+    def test_request_task_cancel_clears_pause_marker(self):
+        ds.mark_download_paused(23, 9, paused_by="task", down_byte=10, total_size=100)
+        self.assertTrue(ds.request_task_cancel(23, 9))
+        self.assertFalse(ds.is_task_paused(23, 9))
+        self.assertEqual(ds.get_download_result()[23][9]["status"], TASK_STATUS_SKIPPED)

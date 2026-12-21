@@ -185,3 +185,130 @@ class DMIntakeTestCase(unittest.TestCase):
         self.assertTrue(added)
         self.assertEqual(media_downloader.queue.qsize(), 1)
         media_downloader.queue.get_nowait()
+
+    def test_report_bot_status_skips_dm_forward_and_album_callback(self):
+        from module.pyrogram_extension import _report_bot_status
+
+        bot_client = _FakeBotClient()
+        node = TaskNode(
+            chat_id=42, from_user_id=42, reply_message_id=500, bot=bot_client
+        )
+        node.task_source = "dm_forward"
+        asyncio.run(_report_bot_status(bot_client, node, immediate_reply=True))
+        self.assertEqual(bot_client.edited, [])
+
+        node2 = TaskNode(
+            chat_id=43, from_user_id=43, reply_message_id=501, bot=bot_client
+        )
+        node2.album_card_callback = mock.AsyncMock()
+        asyncio.run(_report_bot_status(bot_client, node2, immediate_reply=True))
+        self.assertEqual(bot_client.edited, [])
+
+    def test_single_file_dm_retry_only_retries_current_message(self):
+        manager = dm_intake.DMIntakeManager()
+        bot_client = _FakeBotClient()
+        fake_bot = SimpleNamespace(
+            app=_FakeApp(),
+            bot=bot_client,
+            gen_task_id=lambda: 15,
+            add_task_node=lambda _n: None,
+            add_download_task=mock.AsyncMock(return_value=True),
+        )
+        m1 = _make_media_msg(41, chat_id=42, file_unique_id="u41")
+        m2 = _make_media_msg(42, chat_id=42, file_unique_id="u42")
+
+        async def _run():
+            await manager.enqueue(fake_bot, bot_client, m1)
+            await manager.enqueue(fake_bot, bot_client, m2)
+            with mock.patch.object(
+                dm_intake.task_hub, "retry_all_failed", new=mock.AsyncMock()
+            ) as retry_mock:
+                query = SimpleNamespace(
+                    message=SimpleNamespace(id=500, chat=SimpleNamespace(id=42))
+                )
+                await manager.handle_callback(
+                    fake_bot, bot_client, query, "dm:retry:42:41"
+                )
+                retry_mock.assert_awaited_once()
+                _, kwargs = retry_mock.await_args
+                self.assertEqual(kwargs.get("message_ids"), [41])
+                self.assertNotIn("media_group_id", kwargs)
+
+        asyncio.run(_run())
+
+    def test_force_redownload_attaches_card_and_handles_missing_message(self):
+        dedup.record_media(
+            dedup.LOCAL_SCOPE,
+            "force-card-uid",
+            chat_id=99,
+            message_id=2,
+            file_name="dup2.mp4",
+            file_path="",
+            size_bytes=1024,
+        )
+        msg = _make_media_msg(61, file_unique_id="force-card-uid")
+        bot_client = _FakeBotClient({61: msg})
+        nodes: list[TaskNode] = []
+        fake_bot = SimpleNamespace(
+            app=_FakeApp(),
+            bot=bot_client,
+            gen_task_id=lambda: 19,
+            add_task_node=nodes.append,
+            add_download_task=mock.AsyncMock(return_value=True),
+        )
+        manager = dm_intake.DMIntakeManager()
+
+        async def _run():
+            await manager.enqueue(fake_bot, bot_client, msg)
+            btn = bot_client.sent[0]["kwargs"]["reply_markup"].inline_keyboard[0][0]
+            query = SimpleNamespace(
+                message=SimpleNamespace(id=500, chat=SimpleNamespace(id=42))
+            )
+            await manager.handle_callback(
+                fake_bot, bot_client, query, btn.callback_data
+            )
+            self.assertEqual(nodes[0].reply_message_id, 500)
+            self.assertTrue(callable(nodes[0].album_card_callback))
+
+            # Missing message case gives clear feedback
+            tok = manager._store_force_entry(42, 999, "Gone")
+            await manager.handle_callback(
+                fake_bot, bot_client, query, f"dm:force:{tok}"
+            )
+            self.assertIn("999", bot_client.edited[-1]["text"])
+
+        asyncio.run(_run())
+
+    def test_render_album_card_truncates_before_html_escape(self):
+        from module import download_stat
+
+        download_stat.clear_finished_downloads()
+        node = TaskNode(chat_id=55, task_id=1)
+        evil_name = "a" * 31 + "&<b>"
+        download_stat.mark_download_finished(
+            55, 1, download_stat.TASK_STATUS_FAILED, file_name=evil_name
+        )
+        text, _ = dm_intake._render_album_card("Title", node, [1])
+        self.assertIn("&amp;", text)
+        self.assertNotIn("&a\n", text)
+        self.assertFalse(text.endswith("&"))
+
+    def test_groups_pruning_enforces_ttl_and_max_size(self):
+        import time
+
+        manager = dm_intake.DMIntakeManager()
+        with mock.patch.object(dm_intake, "MAX_GROUPS", 3), mock.patch.object(
+            dm_intake, "GROUP_FINISHED_TTL_SECONDS", 10.0
+        ):
+            for idx in range(5):
+                node = TaskNode(chat_id=70, task_id=idx)
+                node.media_group_id = f"g-{idx}"
+                manager._groups[f"g-{idx}"] = {
+                    "node": node,
+                    "msg_ids": [idx],
+                    "finished_at": time.monotonic() - (20.0 if idx == 0 else 0.0),
+                }
+            with manager._lock:
+                manager._prune_groups_locked()
+            self.assertNotIn("g-0", manager._groups)
+            self.assertLessEqual(len(manager._groups), 3)

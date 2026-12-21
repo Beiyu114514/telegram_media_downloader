@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import secrets
+import sqlite3
 import threading
 import time
 from dataclasses import dataclass, field
@@ -47,6 +48,8 @@ TERMINAL_JOB_STATUSES = ("completed", "partial", "failed", "cancelled")
 _runtime_lock = threading.RLock()
 _active_nodes: dict[str, TaskNode] = {}
 _active_tasks: dict[str, asyncio.Task] = {}
+_filter_lock = threading.Lock()
+_shared_filter = Filter()
 
 
 @dataclass
@@ -460,14 +463,26 @@ def unregister_job_runtime(job_id: str) -> None:
 
 
 def cancel_job(job_id: str) -> bool:
-    """Stop an active job or mark a queued/paused job cancelled."""
+    """Stop an active job or mark a queued/paused job cancelled safely."""
     with _runtime_lock:
         node = _active_nodes.get(job_id)
         task = _active_tasks.get(job_id)
     if node is not None:
         node.stop_transmission()
     if task is not None and not task.done():
-        task.cancel()
+        try:
+            task_loop = task.get_loop()
+            running_loop: Optional[asyncio.AbstractEventLoop]
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if running_loop is task_loop:
+                task.cancel()
+            else:
+                task_loop.call_soon_threadsafe(task.cancel)
+        except RuntimeError:
+            pass
     existing = get_job(job_id)
     if existing is None:
         return False
@@ -512,14 +527,18 @@ def _resolve_policies(
 
 
 def _eval_custom_expr(expr: str, message: Any, raw_caption: str) -> bool:
-    """Evaluate a legacy PLY filter expression against message metadata."""
+    """Evaluate a legacy PLY filter expression reusing one locked Filter."""
     if not expr:
         return True
-    flt = Filter()
     meta = MetaData()
     set_meta_data(meta, message, raw_caption)
-    flt.set_meta_data(meta)
-    return bool(flt.exec(expr))
+    try:
+        with _filter_lock:
+            _shared_filter.set_meta_data(meta)
+            return bool(_shared_filter.exec(expr))
+    except Exception as exc:
+        logger.warning(f"Custom filter evaluation failed for {expr!r}: {exc}")
+        return False
 
 
 def _coerce_chat_id(raw_chat_id: Any) -> Any:
@@ -623,6 +642,7 @@ async def preview_history(  # pylint: disable=too-many-locals
     samples: list[dict[str, Any]] = []
     truncated = False
     seen_ids: set[int] = set()
+    local_captions: dict[str, str] = {}
 
     async for message in iter_history_messages(
         client,
@@ -646,15 +666,12 @@ async def preview_history(  # pylint: disable=too-many-locals
             break
         scanned += 1
         raw_caption = getattr(message, "caption", None) or ""
+        group_key = str(getattr(message, "media_group_id", None) or "")
         if raw_caption:
-            app.set_caption_name(
-                chat_id, getattr(message, "media_group_id", None), raw_caption
-            )
-        else:
-            raw_caption = (
-                app.get_caption_name(chat_id, getattr(message, "media_group_id", None))
-                or ""
-            )
+            if group_key:
+                local_captions[group_key] = raw_caption
+        elif group_key:
+            raw_caption = local_captions.get(group_key, "")
 
         verdict, info = _evaluate_single_message(
             app,
@@ -711,6 +728,14 @@ async def preview_history(  # pylint: disable=too-many-locals
     }
 
 
+def _safe_record_job_item(*args: Any, **kwargs: Any) -> None:
+    """Persist a job item, ignoring FK errors if the parent job was deleted."""
+    try:
+        record_job_item(*args, **kwargs)
+    except sqlite3.IntegrityError:
+        pass
+
+
 def _make_completion_callback(
     job_id: str,
     scope: str,
@@ -718,6 +743,7 @@ def _make_completion_callback(
     uid_by_msg: dict[int, str],
     failed_ids: set[int],
     pending_events: dict[int, asyncio.Event],
+    queued_inflight: dict[int, str],
 ) -> Callable[..., None]:
     """Build the worker completion hook updating job items and dedup state."""
 
@@ -732,24 +758,15 @@ def _make_completion_callback(
         error: str = "",
     ) -> None:
         msg_id = int(getattr(message, "id", 0) or 0)
-        file_uid = uid_by_msg.get(msg_id) or dedup.extract_file_unique_id(message)
+        file_uid = (
+            queued_inflight.pop(msg_id, "")
+            or uid_by_msg.get(msg_id)
+            or dedup.extract_file_unique_id(message)
+        )
         media_type, _ = resolve_media_info(message)
         if spec.dedup_enabled and file_uid:
             dedup.release_inflight(scope, file_uid)
         if download_status is DownloadStatus.SuccessDownload:
-            increment_job_counters(
-                job_id, downloaded_count=1, total_bytes=max(int(file_size or 0), 0)
-            )
-            record_job_item(
-                job_id,
-                node.chat_id,
-                msg_id,
-                file_unique_id=file_uid,
-                status="completed",
-                file_name=file_name,
-                file_path=file_name,
-                size_bytes=file_size,
-            )
             if spec.dedup_enabled and file_uid:
                 dedup.record_media(
                     scope,
@@ -762,10 +779,23 @@ def _make_completion_callback(
                     media_type=media_type or "",
                     status="present",
                 )
+            increment_job_counters(
+                job_id, downloaded_count=1, total_bytes=max(int(file_size or 0), 0)
+            )
+            _safe_record_job_item(
+                job_id,
+                node.chat_id,
+                msg_id,
+                file_unique_id=file_uid,
+                status="completed",
+                file_name=file_name,
+                file_path=file_name,
+                size_bytes=file_size,
+            )
         elif download_status is DownloadStatus.FailedDownload:
             failed_ids.add(msg_id)
             increment_job_counters(job_id, failed_count=1)
-            record_job_item(
+            _safe_record_job_item(
                 job_id,
                 node.chat_id,
                 msg_id,
@@ -773,9 +803,18 @@ def _make_completion_callback(
                 status="failed",
                 error=error or "download failed",
             )
+        elif download_status is DownloadStatus.Paused:
+            _safe_record_job_item(
+                job_id,
+                node.chat_id,
+                msg_id,
+                file_unique_id=file_uid,
+                status="skipped",
+                skip_reason=skip_reason or "paused",
+            )
         else:
             increment_job_counters(job_id, skipped_type_count=1)
-            record_job_item(
+            _safe_record_job_item(
                 job_id,
                 node.chat_id,
                 msg_id,
@@ -796,13 +835,17 @@ async def _expand_album_if_needed(
     message: Any,
     spec: SyncSpec,
     seen_ids: set[int],
+    *,
+    node: Any = None,
 ) -> list[Any]:
     """Expand hashtag-matched album messages into all unseen sibling items."""
     group_id = getattr(message, "media_group_id", None)
     if not (spec.include_album and group_id and spec.hashtags):
         return [message]
     try:
-        album = await get_media_group_with_retry(client, chat_id, int(message.id), 2, 5)
+        album = await get_media_group_with_retry(
+            client, chat_id, int(message.id), 2, 5, node=node
+        )
     except Exception as exc:
         logger.debug(f"Album expand failed for {chat_id}:{message.id}: {exc}")
         return [message]
@@ -874,13 +917,15 @@ async def execute_sync_job(
     uid_by_msg: dict[int, str] = {}
     failed_ids: set[int] = set()
     pending_events: dict[int, asyncio.Event] = {}
+    queued_inflight: dict[int, str] = {}
     active_node.job_completion_callback = _make_completion_callback(
-        job_id, scope, spec, uid_by_msg, failed_ids, pending_events
+        job_id, scope, spec, uid_by_msg, failed_ids, pending_events, queued_inflight
     )
 
     update_job_status(job_id, "running", started_at=time.time())
     register_job_runtime(job_id, active_node, asyncio.current_task())
     high_water = int(last_seen_message_id or 0)
+    orig_high_water = high_water
     seen_ids: set[int] = set()
     inflight_held: list[str] = []
     final_status = "completed"
@@ -954,7 +999,7 @@ async def execute_sync_job(
                 continue
 
             batch_messages = await _expand_album_if_needed(
-                client, chat_id, message, spec, seen_ids
+                client, chat_id, message, spec, seen_ids, node=active_node
             )
             for item in batch_messages:
                 if active_node.is_stop_transmission:
@@ -969,6 +1014,9 @@ async def execute_sync_job(
 
                 raw_caption = getattr(item, "caption", None) or base_caption
                 item_group = getattr(item, "media_group_id", None)
+                album_cache_key = getattr(getattr(item, "chat", None), "id", None)
+                if album_cache_key is None:
+                    album_cache_key = chat_id
                 if raw_caption:
                     app.set_caption_name(chat_id, item_group, raw_caption)
 
@@ -987,7 +1035,7 @@ async def execute_sync_job(
 
                 if verdict == "skipped_type":
                     increment_job_counters(job_id, skipped_type_count=1)
-                    record_job_item(
+                    _safe_record_job_item(
                         job_id,
                         chat_id,
                         msg_id,
@@ -998,9 +1046,9 @@ async def execute_sync_job(
                     )
                     continue
                 if verdict == "skipped_ad":
-                    app.album_ad_cache.set(chat_id, item_group, ad_dec)
+                    app.album_ad_cache.set(album_cache_key, item_group, ad_dec)
                     increment_job_counters(job_id, skipped_ad_count=1)
-                    record_job_item(
+                    _safe_record_job_item(
                         job_id,
                         chat_id,
                         msg_id,
@@ -1014,7 +1062,7 @@ async def execute_sync_job(
                     continue
                 if verdict == "skipped_dup":
                     increment_job_counters(job_id, skipped_dup_count=1)
-                    record_job_item(
+                    _safe_record_job_item(
                         job_id,
                         chat_id,
                         msg_id,
@@ -1026,7 +1074,7 @@ async def execute_sync_job(
                     continue
 
                 # Check cached album-level ad rejection for captionless siblings.
-                cached_ad = app.album_ad_cache.get(chat_id, item_group)
+                cached_ad = app.album_ad_cache.get(album_cache_key, item_group)
                 if (
                     cached_ad is not None
                     and cached_ad.matched
@@ -1034,7 +1082,7 @@ async def execute_sync_job(
                     and not getattr(item, "caption", None)
                 ):
                     increment_job_counters(job_id, skipped_ad_count=1)
-                    record_job_item(
+                    _safe_record_job_item(
                         job_id,
                         chat_id,
                         msg_id,
@@ -1050,7 +1098,7 @@ async def execute_sync_job(
                 if spec.dedup_enabled and file_uid:
                     if not dedup.acquire_inflight(scope, file_uid):
                         increment_job_counters(job_id, skipped_dup_count=1)
-                        record_job_item(
+                        _safe_record_job_item(
                             job_id,
                             chat_id,
                             msg_id,
@@ -1071,29 +1119,59 @@ async def execute_sync_job(
                     and callable(forward_fn)
                 ):
                     try:
-                        await forward_fn(active_node, item)
-                        increment_job_counters(job_id, forwarded_count=1)
-                        record_job_item(
-                            job_id,
-                            chat_id,
-                            msg_id,
-                            media_group_id=str(item_group or ""),
-                            file_unique_id=file_uid,
-                            status="completed",
-                        )
-                        if spec.dedup_enabled and file_uid:
-                            dedup.record_media(
-                                scope,
-                                file_uid,
-                                chat_id=chat_id,
-                                message_id=msg_id,
-                                media_type=info["media_type"],
-                                status="forwarded",
+                        fwd_res = await forward_fn(active_node, item)
+                        if (
+                            fwd_res is not None
+                            and getattr(fwd_res, "name", None) == "FailedForward"
+                        ):
+                            failed_ids.add(msg_id)
+                            increment_job_counters(job_id, failed_count=1)
+                            _safe_record_job_item(
+                                job_id,
+                                chat_id,
+                                msg_id,
+                                media_group_id=str(item_group or ""),
+                                file_unique_id=file_uid,
+                                status="failed",
+                                error="forward failed",
+                            )
+                        elif (
+                            fwd_res is not None
+                            and getattr(fwd_res, "name", None) == "SkipForward"
+                        ):
+                            increment_job_counters(job_id, skipped_type_count=1)
+                            _safe_record_job_item(
+                                job_id,
+                                chat_id,
+                                msg_id,
+                                media_group_id=str(item_group or ""),
+                                file_unique_id=file_uid,
+                                status="skipped",
+                                skip_reason="forward_skipped",
+                            )
+                        else:
+                            if spec.dedup_enabled and file_uid:
+                                dedup.record_media(
+                                    scope,
+                                    file_uid,
+                                    chat_id=chat_id,
+                                    message_id=msg_id,
+                                    media_type=info["media_type"],
+                                    status="forwarded",
+                                )
+                            increment_job_counters(job_id, forwarded_count=1)
+                            _safe_record_job_item(
+                                job_id,
+                                chat_id,
+                                msg_id,
+                                media_group_id=str(item_group or ""),
+                                file_unique_id=file_uid,
+                                status="completed",
                             )
                     except Exception as exc:
                         failed_ids.add(msg_id)
                         increment_job_counters(job_id, failed_count=1)
-                        record_job_item(
+                        _safe_record_job_item(
                             job_id,
                             chat_id,
                             msg_id,
@@ -1112,10 +1190,12 @@ async def execute_sync_job(
                         pending_events[msg_id] = asyncio.Event()
                     added = await add_download_fn(item, active_node)
                     if added:
-                        if spec.dedup_enabled and file_uid in inflight_held:
-                            inflight_held.remove(file_uid)
+                        if spec.dedup_enabled and file_uid:
+                            queued_inflight[msg_id] = file_uid
+                            if file_uid in inflight_held:
+                                inflight_held.remove(file_uid)
                         increment_job_counters(job_id, queued_count=1)
-                        record_job_item(
+                        _safe_record_job_item(
                             job_id,
                             chat_id,
                             msg_id,
@@ -1129,16 +1209,28 @@ async def execute_sync_job(
                             dedup.release_inflight(scope, file_uid)
                             if file_uid in inflight_held:
                                 inflight_held.remove(file_uid)
-                        increment_job_counters(job_id, skipped_ad_count=1)
-                        record_job_item(
+                        skip_reasons = getattr(active_node, "skip_reasons", None)
+                        if isinstance(skip_reasons, dict) and msg_id in skip_reasons:
+                            reason = str(skip_reasons.pop(msg_id) or "skipped")
+                        else:
+                            reason = str(
+                                getattr(active_node, "last_skip_reason", "")
+                                or "skipped"
+                            )
+                        if reason.startswith("ad") or reason == "advertisement":
+                            increment_job_counters(job_id, skipped_ad_count=1)
+                        elif "dup" in reason:
+                            increment_job_counters(job_id, skipped_dup_count=1)
+                        else:
+                            increment_job_counters(job_id, skipped_type_count=1)
+                        _safe_record_job_item(
                             job_id,
                             chat_id,
                             msg_id,
                             media_group_id=str(item_group or ""),
                             file_unique_id=file_uid,
                             status="skipped",
-                            skip_reason=getattr(active_node, "last_skip_reason", "")
-                            or "skipped",
+                            skip_reason=reason,
                         )
 
         active_node.is_running = True
@@ -1157,16 +1249,24 @@ async def execute_sync_job(
         final_status = "failed"
         final_error = str(exc)
     finally:
-        for file_uid in inflight_held:
-            dedup.release_inflight(scope, file_uid)
+        if spec.dedup_enabled:
+            for file_uid in inflight_held:
+                dedup.release_inflight(scope, file_uid)
+            for file_uid in list(queued_inflight.values()):
+                dedup.release_inflight(scope, file_uid)
         unregister_job_runtime(job_id)
         update_job_status(
             job_id, final_status, error=final_error, finished_at=time.time()
         )
 
+    safe_high_water = orig_high_water
+    if final_status == "completed":
+        safe_high_water = high_water
+    elif final_status == "partial" and failed_ids:
+        safe_high_water = max(orig_high_water, min(failed_ids) - 1)
     return {
         "status": final_status,
-        "last_seen_message_id": high_water,
+        "last_seen_message_id": safe_high_water,
         "failed_ids": sorted(failed_ids),
         "error": final_error,
     }

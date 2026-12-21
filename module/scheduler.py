@@ -183,7 +183,9 @@ class SubscriptionScheduler:  # pylint: disable=too-many-instance-attributes
                 logger.exception(f"Scheduler loop error: {exc}")
                 await asyncio.sleep(5)
 
-    async def run_subscription(self, sub_id: str) -> Optional[dict[str, Any]]:
+    async def run_subscription(  # pylint: disable=too-many-locals
+        self, sub_id: str
+    ) -> Optional[dict[str, Any]]:
         """Execute one subscription tick under a per-subscription non-overlap lock."""
         lock = self._get_lock(sub_id)
         if lock.locked():
@@ -245,13 +247,23 @@ class SubscriptionScheduler:  # pylint: disable=too-many-instance-attributes
 
             final_job = sync_engine.get_job(job["id"]) or {}
             status = str(result.get("status") or "completed")
-            new_high_water = max(
-                last_seen, int(result.get("last_seen_message_id") or 0)
-            )
+            new_high_water = last_seen
+            if status == "completed":
+                new_high_water = max(
+                    last_seen, int(result.get("last_seen_message_id") or 0)
+                )
+            elif status == "partial":
+                new_high_water = max(
+                    last_seen, int(result.get("last_seen_message_id") or 0)
+                )
             for failed_msg_id in result.get("failed_ids") or ():
                 subscriptions.upsert_retry(
                     sub_id, int(failed_msg_id), "sync download failed"
                 )
+            if status in ("completed", "partial"):
+                due_retries = subscriptions.list_due_retries(sub_id)[:20]
+                if due_retries:
+                    await self._drain_due_retries(sub_id, spec, due_retries)
             subscriptions.increment_subscription_stats(
                 sub_id,
                 downloaded=int(final_job.get("downloaded_count") or 0),
@@ -277,3 +289,75 @@ class SubscriptionScheduler:  # pylint: disable=too-many-instance-attributes
                     updates["next_run_at"] = time.time() + backoff
             subscriptions.update_subscription(sub_id, updates)
             return {"job_id": job["id"], "status": status, "last_seen": new_high_water}
+
+    async def _drain_due_retries(
+        self,
+        sub_id: str,
+        spec: sync_engine.SyncSpec,
+        due_ids: list[int],
+    ) -> None:
+        """Re-enqueue due retry message IDs for a subscription."""
+        try:
+            chat_id = (
+                int(spec.chat_id)
+                if str(spec.chat_id).lstrip("-").isdigit()
+                else spec.chat_id
+            )
+            fetched = await self.client.get_messages(
+                chat_id=chat_id, message_ids=due_ids if len(due_ids) > 1 else due_ids[0]
+            )
+            msgs = (
+                fetched
+                if isinstance(fetched, (list, tuple))
+                else ([fetched] if fetched is not None else [])
+            )
+        except Exception as exc:
+            logger.debug(f"Retry fetch failed for subscription {sub_id}: {exc}")
+            for mid in due_ids:
+                subscriptions.upsert_retry(sub_id, int(mid), str(exc)[:200])
+            return
+
+        by_id = {
+            int(getattr(m, "id", 0) or 0): m
+            for m in msgs
+            if m is not None and not getattr(m, "empty", False)
+        }
+        node = sync_engine.TaskNode(
+            chat_id=chat_id,
+            upload_telegram_chat_id=(
+                int(spec.upload_telegram_chat_id)
+                if spec.upload_telegram_chat_id
+                and str(spec.upload_telegram_chat_id).lstrip("-").isdigit()
+                else spec.upload_telegram_chat_id
+            ),
+            has_protected_content=spec.has_protected_content,
+            task_type=sync_engine.TaskType.Download,
+            topic_id=spec.target_topic_id,
+        )
+        node.subscription_id = sub_id
+        node.skip_cursor_update = True
+        node.ad_policy_override = dict(spec.ad_policy or {})
+        node.media_filter_override = dict(spec.media_filter or {})
+        node.task_source = spec.job_type
+        for mid in due_ids:
+            msg = by_id.get(int(mid))
+            if msg is None:
+                subscriptions.clear_retry(sub_id, int(mid))
+                continue
+            try:
+                if spec.kind == "forward" and callable(self.forward_fn):
+                    res = await self.forward_fn(node, msg)
+                    if (
+                        res is not None
+                        and getattr(res, "name", None) == "FailedForward"
+                    ):
+                        subscriptions.upsert_retry(
+                            sub_id, int(mid), "forward retry failed"
+                        )
+                    else:
+                        subscriptions.clear_retry(sub_id, int(mid))
+                else:
+                    await self.add_download_fn(msg, node)
+                    subscriptions.clear_retry(sub_id, int(mid))
+            except Exception as exc:
+                subscriptions.upsert_retry(sub_id, int(mid), str(exc)[:200])

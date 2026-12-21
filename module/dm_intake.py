@@ -35,6 +35,8 @@ ALBUM_QUIET_SECONDS = 0.8
 ALBUM_MAX_WAIT_SECONDS = 2.5
 FORCE_CACHE_TTL_SECONDS = 3600.0
 MAX_FORCE_CACHE = 256
+GROUP_FINISHED_TTL_SECONDS = 3600.0
+MAX_GROUPS = 256
 
 
 def _extract_ad_notice(
@@ -147,7 +149,7 @@ def _render_album_card(  # pylint: disable=too-many-locals
             speed_bps += max(int(stat.get("download_speed") or 0), 0)
         icon = _status_icon(item_status)
         if len(item_lines) < 10:
-            name = html.escape(str(stat.get("file_name") or f"#{msg_id}"))[:32]
+            name = html.escape(str(stat.get("file_name") or f"#{msg_id}")[:32])
             item_lines.append(f"{icon} <code>#{msg_id}</code> {name}")
 
     total = len(msg_ids) + skipped_dups
@@ -226,7 +228,121 @@ class DMIntakeManager:
         self._lock = threading.RLock()
         self._pending: dict[tuple[Any, str], dict[str, Any]] = {}
         self._force_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
-        self._groups: dict[str, dict[str, Any]] = {}
+        self._groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
+
+    def _is_group_finished(self, group: dict[str, Any]) -> bool:
+        """Return True when every message in a tracked group reached a terminal state."""
+        node = group.get("node")
+        msg_ids = group.get("msg_ids") or []
+        if node is None:
+            return True
+        if getattr(node, "is_stop_transmission", False):
+            return True
+        if not msg_ids:
+            return True
+        dl_map = get_download_result().get(getattr(node, "chat_id", None), {})
+        for mid in msg_ids:
+            st = _effective_item_status(
+                node,
+                int(mid),
+                dl_map.get(mid, {}),
+                group_paused=bool(group.get("paused")),
+            )
+            if st not in ("completed", "failed", "skipped"):
+                return False
+        return True
+
+    def _prune_groups_locked(self) -> None:
+        """Evict expired finished groups and enforce ``MAX_GROUPS`` LRU cap."""
+        now = time.monotonic()
+        expired: list[str] = []
+        for tok, group in self._groups.items():
+            finished_at = group.get("finished_at")
+            if (
+                finished_at is not None
+                and now - float(finished_at) > GROUP_FINISHED_TTL_SECONDS
+            ):
+                expired.append(tok)
+        for tok in expired:
+            self._groups.pop(tok, None)
+
+        while len(self._groups) > MAX_GROUPS:
+            evict_tok: Optional[str] = None
+            for tok, group in self._groups.items():
+                if group.get("finished_at") is not None:
+                    evict_tok = tok
+                    break
+            if evict_tok is None:
+                self._groups.popitem(last=False)
+            else:
+                self._groups.pop(evict_tok, None)
+
+    def _register_group_card(
+        self,
+        bot_inst: Any,
+        user_id: Any,
+        status_msg_id: int,
+        node: TaskNode,
+        msg_ids: list[int],
+        title: str,
+        *,
+        skipped_dups: int = 0,
+        ad_notice: Optional[dict[str, Any]] = None,
+    ) -> str:
+        """Track a DM group/single-file card and bind its throttled refresher."""
+        group_token = node.media_group_id or f"{node.chat_id}:{msg_ids[0]}"
+        group_state: dict[str, Any] = {
+            "node": node,
+            "msg_ids": msg_ids,
+            "title": title,
+            "skipped_dups": skipped_dups,
+            "ad_notice": ad_notice,
+            "last_edit": 0.0,
+            "paused": False,
+            "finished_at": None,
+        }
+        with self._lock:
+            self._groups[group_token] = group_state
+            self._groups.move_to_end(group_token)
+            self._prune_groups_locked()
+
+        async def _refresh_card(force: bool = False) -> None:
+            now = time.monotonic()
+            if not force and now - float(group_state["last_edit"]) < 1.0:
+                return
+            group_state["last_edit"] = now
+            if self._is_group_finished(group_state):
+                if group_state["finished_at"] is None:
+                    group_state["finished_at"] = now
+            else:
+                group_state["finished_at"] = None
+            with self._lock:
+                if group_token in self._groups:
+                    self._groups.move_to_end(group_token)
+                self._prune_groups_locked()
+            card_text, card_kb = _render_album_card(
+                title,
+                node,
+                msg_ids,
+                skipped_dups=skipped_dups,
+                ad_notice=ad_notice,
+                paused=bool(group_state["paused"]),
+            )
+            try:
+                await bot_inst.bot.edit_message_text(
+                    user_id,
+                    status_msg_id,
+                    card_text,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                    reply_markup=card_kb,
+                )
+            except Exception as exc:
+                if "MESSAGE_NOT_MODIFIED" not in str(exc).upper():
+                    logger.debug(f"Album card refresh skipped: {exc}")
+
+        node.reply_message_id = status_msg_id
+        node.album_card_callback = _refresh_card
+        return group_token
 
     def _prune_force_cache_locked(self) -> None:
         """Evict expired or overflow entries from the duplicate force cache."""
@@ -266,7 +382,10 @@ class DMIntakeManager:
         """Look up the existing consolidated card refresher for a DM item."""
         token = media_group_id or f"{chat_id}:{message_id}"
         with self._lock:
+            self._prune_groups_locked()
             group = self._groups.get(token)
+            if group is not None:
+                self._groups.move_to_end(token)
         if not group:
             return None
         node = group.get("node")
@@ -411,46 +530,16 @@ class DMIntakeManager:
             reply_to_message_id=int(first.id),
             reply_markup=markup,
         )
-        node.reply_message_id = status_msg.id
-        group_token = group_id or f"{user_id}:{msg_ids[0]}"
-        group_state: dict[str, Any] = {
-            "node": node,
-            "msg_ids": msg_ids,
-            "title": title,
-            "skipped_dups": len(dup_msgs),
-            "ad_notice": ad_notice,
-            "last_edit": 0.0,
-            "paused": False,
-        }
-        with self._lock:
-            self._groups[group_token] = group_state
-
-        async def _refresh_card(force: bool = False) -> None:
-            now = time.monotonic()
-            if not force and now - float(group_state["last_edit"]) < 1.0:
-                return
-            group_state["last_edit"] = now
-            card_text, card_kb = _render_album_card(
-                title,
-                node,
-                msg_ids,
-                skipped_dups=len(dup_msgs),
-                ad_notice=ad_notice,
-                paused=bool(group_state["paused"]),
-            )
-            try:
-                await bot_inst.bot.edit_message_text(
-                    user_id,
-                    status_msg.id,
-                    card_text,
-                    parse_mode=pyrogram.enums.ParseMode.HTML,
-                    reply_markup=card_kb,
-                )
-            except Exception as exc:
-                if "MESSAGE_NOT_MODIFIED" not in str(exc).upper():
-                    logger.debug(f"Album card refresh skipped: {exc}")
-
-        node.album_card_callback = _refresh_card
+        self._register_group_card(
+            bot_inst,
+            user_id,
+            status_msg.id,
+            node,
+            msg_ids,
+            title,
+            skipped_dups=len(dup_msgs),
+            ad_notice=ad_notice,
+        )
         bot_inst.add_task_node(node)
 
         for msg in queued_msgs:
@@ -470,7 +559,7 @@ class DMIntakeManager:
                 )
         node.is_running = True
 
-    async def handle_callback(
+    async def handle_callback(  # pylint: disable=too-many-locals,too-many-statements
         self,
         bot_inst: Any,
         client: pyrogram.Client,
@@ -496,37 +585,85 @@ class DMIntakeManager:
                     user_id, query.message.id, _t("Link expired or not found")
                 )
                 return True
-            msg = await client.get_messages(entry["chat_id"], entry["message_id"])
-            if msg and not getattr(msg, "empty", False):
-                force_node = TaskNode(
-                    chat_id=entry["chat_id"],
-                    from_user_id=user_id,
-                    limit=1,
-                    bot=bot_inst.bot,
-                    task_id=bot_inst.gen_task_id(),
-                )
-                force_node.chat_title = entry["title"]
-                force_node.client = client
-                force_node.task_source = "dm_forward"
-                force_node.force_download = True
-                force_node.skip_cursor_update = True
-                force_node.ad_notice = _extract_ad_notice(
-                    bot_inst.app, msg, str(getattr(msg, "caption", None) or "")
-                )
-                bot_inst.add_task_node(force_node)
-                await bot_inst.add_download_task(msg, force_node)
-                force_node.is_running = True
+            try:
+                msg = await client.get_messages(entry["chat_id"], entry["message_id"])
+            except Exception as exc:
                 await client.edit_message_text(
                     user_id,
                     query.message.id,
-                    f"⬇️ {_t('Queued for download')}: "
+                    f"❌ {html.escape(str(exc)[:160])}",
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                )
+                return True
+            if not msg or getattr(msg, "empty", False):
+                await client.edit_message_text(
+                    user_id,
+                    query.message.id,
+                    f"❌ {_t('Message deleted or inaccessible')}: "
                     f"<code>#{entry['message_id']}</code>",
                     parse_mode=pyrogram.enums.ParseMode.HTML,
                 )
+                return True
+
+            force_node = TaskNode(
+                chat_id=entry["chat_id"],
+                from_user_id=user_id,
+                limit=1,
+                bot=bot_inst.bot,
+                task_id=bot_inst.gen_task_id(),
+            )
+            force_node.chat_title = entry["title"]
+            force_node.client = client
+            force_node.task_source = "dm_forward"
+            force_node.force_download = True
+            force_node.skip_cursor_update = True
+            force_node.ad_notice = _extract_ad_notice(
+                bot_inst.app, msg, str(getattr(msg, "caption", None) or "")
+            )
+            force_msg_ids = [int(entry["message_id"])]
+            self._register_group_card(
+                bot_inst,
+                user_id,
+                query.message.id,
+                force_node,
+                force_msg_ids,
+                entry["title"],
+                ad_notice=force_node.ad_notice,
+            )
+            card_text, card_kb = _render_album_card(
+                entry["title"],
+                force_node,
+                force_msg_ids,
+                ad_notice=force_node.ad_notice,
+            )
+            await client.edit_message_text(
+                user_id,
+                query.message.id,
+                card_text,
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+                reply_markup=card_kb,
+            )
+            bot_inst.add_task_node(force_node)
+            _, media_obj = resolve_media_info(msg)
+            uid = str(getattr(media_obj, "file_unique_id", None) or "")
+            await bot_inst.add_download_task(msg, force_node)
+            if uid or force_node.ad_notice:
+                task_store.update_resume_progress(
+                    force_node.chat_id,
+                    int(entry["message_id"]),
+                    "",
+                    0,
+                    file_unique_id=uid,
+                    ad_notice=force_node.ad_notice,
+                )
+            force_node.is_running = True
             return True
 
         with self._lock:
+            self._prune_groups_locked()
             group = self._groups.get(token)
+            if group is not None:
+                self._groups.move_to_end(token)
         if group is None:
             return True
         node: TaskNode = group["node"]
@@ -542,13 +679,23 @@ class DMIntakeManager:
                 await task_hub.resume_task(f"{node.chat_id}:{mid}", bot_inst.app)
         elif action == "cancel":
             node.stop_transmission()
+            for mid in msg_ids:
+                task_hub.cancel_task(f"{node.chat_id}:{mid}")
         elif action == "retry":
-            await task_hub.retry_all_failed(
-                bot_inst.app,
-                chat_id=node.chat_id,
-                source="dm_forward",
-                media_group_id=node.media_group_id or None,
-            )
+            if node.media_group_id:
+                await task_hub.retry_all_failed(
+                    bot_inst.app,
+                    chat_id=node.chat_id,
+                    source="dm_forward",
+                    media_group_id=node.media_group_id,
+                )
+            else:
+                await task_hub.retry_all_failed(
+                    bot_inst.app,
+                    chat_id=node.chat_id,
+                    source="dm_forward",
+                    message_ids=msg_ids,
+                )
         cb = getattr(group["node"], "album_card_callback", None)
         if callable(cb):
             await cb(force=True)

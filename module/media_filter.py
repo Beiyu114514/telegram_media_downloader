@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional, Sequence
@@ -95,6 +96,7 @@ MEDIA_TYPE_PRESETS: dict[str, dict[str, Any]] = {
             "tar.gz",
             "tar.bz2",
             "tar.xz",
+            "tar.zst",
         ),
     },
     "subtitle": {
@@ -252,14 +254,16 @@ def resolve_file_extension(
 
     mime_type = str(getattr(media_obj, "mime_type", None) or "").strip().lower()
     if mime_type:
-        mapped = _MIME_TO_EXT.get(mime_type)
-        if mapped:
-            return mapped
-        subtype = mime_type.split("/", 1)[-1].split(";", 1)[0].strip()
-        if subtype and subtype.replace("-", "").replace("+", "").isalnum():
-            if subtype == "mpeg" and media_type == "audio":
-                return "mp3"
-            return subtype.removeprefix("x-")
+        mime_base = mime_type.split(";", 1)[0].strip()
+        if mime_base not in ("application/octet-stream", "binary/octet-stream"):
+            mapped = _MIME_TO_EXT.get(mime_base)
+            if mapped:
+                return mapped
+            subtype = mime_base.split("/", 1)[-1].strip()
+            if subtype and subtype.replace("-", "").replace("+", "").isalnum():
+                if subtype == "mpeg" and media_type == "audio":
+                    return "mp3"
+                return subtype.removeprefix("x-")
 
     if media_type == "photo":
         return "jpg"
@@ -439,6 +443,33 @@ def validate_media_filter_policy(raw: Any) -> tuple[dict[str, Any], dict[str, st
             if bad:
                 errors["media_filter.presets"] = f"unknown preset(s): {', '.join(bad)}"
 
+    for list_field in ("include_exts", "exclude_exts", "media_types"):
+        val = raw.get(list_field)
+        if val is not None and not isinstance(val, list):
+            errors[f"media_filter.{list_field}"] = "must be a list"
+    for num_field in (
+        "min_size_bytes",
+        "max_size_bytes",
+        "min_duration_sec",
+        "max_duration_sec",
+        "min_width",
+        "min_height",
+    ):
+        val = raw.get(num_field)
+        if val in (None, ""):
+            continue
+        if isinstance(val, bool):
+            errors[f"media_filter.{num_field}"] = "must be a non-negative integer"
+            continue
+        try:
+            fval = float(val)
+            if not math.isfinite(fval) or int(fval) < 0:
+                errors[f"media_filter.{num_field}"] = "must be a non-negative integer"
+        except (TypeError, ValueError, OverflowError):
+            errors[f"media_filter.{num_field}"] = "must be a non-negative integer"
+    if errors:
+        return {}, errors
+
     policy = MediaFilterPolicy.from_dict(raw)
     if (
         policy.min_size_bytes is not None
@@ -469,13 +500,41 @@ def _check_ext_and_type(
         return "ext_missing"
 
     allowed_types = policy.allowed_media_types()
-    if allowed_types and media_type not in allowed_types and not policy.include_exts:
+    allowed_exts = policy.allowed_extensions()
+    preset_types: set[str] = set()
+    preset_exts: set[str] = set()
+    for preset in policy.presets:
+        meta = MEDIA_TYPE_PRESETS.get(preset)
+        if meta:
+            preset_types.update(meta["media_types"])
+            preset_exts.update(meta["extensions"])
+    doc_allowed_by_preset_ext = (
+        media_type == "document" and bool(ext) and ext in preset_exts
+    )
+    if (
+        allowed_types
+        and media_type not in allowed_types
+        and not policy.include_exts
+        and not doc_allowed_by_preset_ext
+    ):
         return "type_excluded"
 
-    allowed_exts = policy.allowed_extensions()
     if allowed_exts:
+        explicit_extra_type = (
+            media_type in policy.media_types and media_type not in preset_types
+        )
+        if explicit_extra_type and not policy.include_exts:
+            return None
         if not ext:
-            if media_type in ("photo", "video", "audio", "voice", "video_note"):
+            if media_type in (
+                "photo",
+                "video",
+                "audio",
+                "voice",
+                "video_note",
+                "animation",
+                "sticker",
+            ):
                 if allowed_types and media_type in allowed_types:
                     return None
             return "ext_not_allowed"
@@ -496,15 +555,23 @@ def _check_constraints(
         return "size_too_small"
     if policy.max_size_bytes is not None and 0 < policy.max_size_bytes < size_bytes:
         return "size_too_large"
-    if policy.min_duration_sec is not None:
+    if policy.min_duration_sec is not None and policy.min_duration_sec > 0:
         if duration is None or duration < policy.min_duration_sec:
             return "duration_too_short"
     if policy.max_duration_sec is not None and policy.max_duration_sec > 0:
         if duration is not None and duration > policy.max_duration_sec:
             return "duration_too_long"
-    if policy.min_width is not None and (width is None or width < policy.min_width):
+    if (
+        policy.min_width is not None
+        and policy.min_width > 0
+        and (width is None or width < policy.min_width)
+    ):
         return "resolution_too_low"
-    if policy.min_height is not None and (height is None or height < policy.min_height):
+    if (
+        policy.min_height is not None
+        and policy.min_height > 0
+        and (height is None or height < policy.min_height)
+    ):
         return "resolution_too_low"
     return None
 
@@ -580,6 +647,8 @@ def evaluate_message_media(
 
 def suggest_telegram_search_filter(policy: MediaFilterPolicy) -> enums.MessagesFilter:
     """Pick a safe server-side MessagesFilter pre-filter for messages.Search."""
+    if policy.include_exts:
+        return enums.MessagesFilter.EMPTY
     types = policy.allowed_media_types()
     if not types:
         return enums.MessagesFilter.EMPTY

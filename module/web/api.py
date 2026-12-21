@@ -271,9 +271,24 @@ def control():
         if current is DownloadState.StopDownload:
             set_download_state(DownloadState.Downloading)
             try:
-                service._run_coro_on_loop(  # pylint: disable=protected-access
-                    application, task_hub.resume_globally_paused(application)
-                )
+                import asyncio  # pylint: disable=import-outside-toplevel
+
+                loop = getattr(application, "loop", None)
+                if loop is not None and loop.is_running():
+                    fut = asyncio.run_coroutine_threadsafe(
+                        task_hub.resume_globally_paused(application), loop
+                    )
+                    fut.add_done_callback(
+                        lambda f: (
+                            logger.warning(
+                                f"resume_globally_paused failed: {f.exception()}"
+                            )
+                            if not f.cancelled() and f.exception() is not None
+                            else None
+                        )
+                    )
+                else:
+                    asyncio.run(task_hub.resume_globally_paused(application))
             except Exception as exc:
                 logger.warning(f"resume_globally_paused failed: {exc}")
     else:
@@ -313,14 +328,26 @@ def resume_download(task_key: str):
     if application is None:
         return _error("not_ready", "application is not initialized", 503)
     body = _json_object() or {}
-    ok, reason = service.resume_download_task(
-        task_key, application, force=bool(body.get("force"))
-    )
+    try:
+        ok, reason = service.resume_download_task(
+            task_key, application, force=bool(body.get("force"))
+        )
+    except TimeoutError:
+        return _error("timeout", "timed out resuming download task", 504)
+    except RuntimeError:
+        return _error("not_ready", "application event loop is unavailable", 503)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"resume_download failed for {task_key}: {exc}")
+        return _error("internal_error", "failed to resume download task", 500)
     if not ok:
         status = (
             400
             if reason in ("invalid_task_id", "not_paused")
-            else (503 if reason == "client_not_ready" else 404)
+            else (
+                409
+                if reason in ("already_retrying", "already_active")
+                else (503 if reason == "client_not_ready" else 404)
+            )
         )
         return _error(reason, "unable to resume download task", status)
     return jsonify(
@@ -340,14 +367,26 @@ def retry_download(task_key: str):
     if application is None:
         return _error("not_ready", "application is not initialized", 503)
     body = _json_object() or {}
-    ok, reason = service.retry_download_task(
-        task_key, application, force=bool(body.get("force"))
-    )
+    try:
+        ok, reason = service.retry_download_task(
+            task_key, application, force=bool(body.get("force"))
+        )
+    except TimeoutError:
+        return _error("timeout", "timed out retrying download task", 504)
+    except RuntimeError:
+        return _error("not_ready", "application event loop is unavailable", 503)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"retry_download failed for {task_key}: {exc}")
+        return _error("internal_error", "failed to retry download task", 500)
     if not ok:
         status = (
             400
             if reason in ("invalid_task_id", "not_failed")
-            else (503 if reason == "client_not_ready" else 404)
+            else (
+                409
+                if reason in ("already_retrying", "already_active")
+                else (503 if reason == "client_not_ready" else 404)
+            )
         )
         return _error(reason, "unable to retry download task", status)
     return jsonify(
@@ -362,30 +401,55 @@ def retry_download(task_key: str):
 @login_required
 @_require_mutation("configure web_login_secret to control downloads remotely")
 def retry_failed_downloads():
-    """Batch-retry matching failed download tasks."""
+    """Schedule a background batch-retry job for matching failed tasks."""
     application = _application()
     if application is None:
         return _error("not_ready", "application is not initialized", 503)
     body = _json_object() or {}
-    result = service.retry_all_failed_downloads(
-        application,
-        chat_id=body.get("chat_id"),
-        source=body.get("source") or None,
-        media_group_id=body.get("media_group_id") or None,
-        force=bool(body.get("force")),
-    )
+    raw_msg_ids = body.get("message_ids")
+    message_ids = raw_msg_ids if isinstance(raw_msg_ids, list) else None
+    try:
+        result = service.start_retry_all_failed_job(
+            application,
+            chat_id=body.get("chat_id"),
+            source=body.get("source") or None,
+            media_group_id=body.get("media_group_id") or None,
+            message_ids=message_ids,
+            force=bool(body.get("force")),
+        )
+    except RuntimeError:
+        return _error("not_ready", "application event loop is unavailable", 503)
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"retry_failed_downloads failed: {exc}")
+        return _error("internal_error", "failed to schedule batch retry", 500)
     result["summary"] = service.build_summary(
         hide_file_name=_hide_file_name_flag(),
         application=application,
     )
-    return jsonify(result)
+    return jsonify(result), 202
+
+
+@api_bp.route("/downloads/retry-failed/<string:job_id>", methods=["GET"])
+@login_required
+def retry_failed_job_status(job_id: str):
+    """Read the status of an async batch-retry job."""
+    if not read_authorized():
+        return _error(
+            "auth_required",
+            "configure web_login_secret to access remotely",
+            403,
+        )
+    job = service.get_retry_job_status(job_id)
+    if job is None:
+        return _error("not_found", "retry job not found", 404)
+    return jsonify(job)
 
 
 @api_bp.route("/downloads/<path:task_key>/cancel", methods=["POST"])
 @login_required
 @_require_mutation("configure web_login_secret to control downloads remotely")
 def cancel_download(task_key: str):
-    """Cancel a single active download task."""
+    """Cancel a single pending, paused, or downloading task."""
     ok, reason = service.cancel_download_task(task_key)
     if not ok:
         status = 400 if reason == "invalid_task_id" else 404

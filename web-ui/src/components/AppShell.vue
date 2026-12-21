@@ -79,6 +79,14 @@ function setView(next: AppView): void {
   }
 }
 
+const activePanel = computed(() => {
+  if (view.value === 'sync') return SyncPanel
+  if (view.value === 'chats') return ChatsPanel
+  if (view.value === 'bot') return BotPanel
+  if (view.value === 'settings') return ConfigPanel
+  return null
+})
+
 function syncViewFromHash(): void {
   view.value = viewFromHash(window.location.hash)
 }
@@ -328,17 +336,8 @@ const navItems = computed(() => [
           <SummaryBar />
           <DownloadBoard />
         </template>
-        <KeepAlive v-else-if="view === 'sync'">
-          <SyncPanel />
-        </KeepAlive>
-        <KeepAlive v-else-if="view === 'chats'">
-          <ChatsPanel />
-        </KeepAlive>
-        <KeepAlive v-else-if="view === 'bot'">
-          <BotPanel />
-        </KeepAlive>
         <KeepAlive v-else>
-          <ConfigPanel />
+          <component :is="activePanel" />
         </KeepAlive>
       </main>
     </div>

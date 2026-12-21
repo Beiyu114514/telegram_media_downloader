@@ -216,7 +216,7 @@ def filter_presets():
 @sync_bp.route("/filters/test", methods=["POST"])
 @login_required
 @_require_mutation("configure web_login_secret to test filter rules remotely")
-def test_filters():
+def test_filters():  # pylint: disable=too-many-locals
     """Dry-test a sample message against media and ad filter rules."""
     application = _application()
     payload = _json_object()
@@ -261,20 +261,45 @@ def test_filters():
             self.file_name = data.get("file_name") or ""
             self.mime_type = data.get("mime_type") or ""
 
+    def _parse_sample_int(key: str, *, allow_none: bool = False):
+        raw_val = sample.get(key)
+        if raw_val in (None, ""):
+            return None if allow_none else 0, None
+        if isinstance(raw_val, bool):
+            return None, f"sample.{key} must be a non-negative integer"
+        try:
+            parsed = int(raw_val)
+        except (TypeError, ValueError):
+            return None, f"sample.{key} must be a non-negative integer"
+        if parsed < 0:
+            return None, f"sample.{key} must be a non-negative integer"
+        return parsed, None
+
+    size_bytes, err_s = _parse_sample_int("size_bytes", allow_none=False)
+    duration, err_d = _parse_sample_int("duration", allow_none=True)
+    width, err_w = _parse_sample_int("width", allow_none=True)
+    height, err_h = _parse_sample_int("height", allow_none=True)
+    sample_errs = {
+        k: v
+        for k, v in (
+            ("sample.size_bytes", err_s),
+            ("sample.duration", err_d),
+            ("sample.width", err_w),
+            ("sample.height", err_h),
+        )
+        if v
+    }
+    if sample_errs:
+        return _error("invalid_request", "invalid sample attributes", 400, sample_errs)
+
     media_type = str(sample.get("media_type") or "document")
     ext = resolve_file_extension(_SampleMedia(sample), media_type)
-    size_bytes = max(int(sample.get("size_bytes") or 0), 0)
-    duration = (
-        int(sample["duration"]) if sample.get("duration") not in (None, "") else None
-    )
-    width = int(sample["width"]) if sample.get("width") not in (None, "") else None
-    height = int(sample["height"]) if sample.get("height") not in (None, "") else None
 
     media_dec = evaluate_media_attributes(
         media_policy,
         media_type=media_type,
         extension=ext,
-        size_bytes=size_bytes,
+        size_bytes=int(size_bytes or 0),
         duration=duration,
         width=width,
         height=height,
@@ -375,7 +400,8 @@ def jobs_collection():
     client = getattr(application, "telegram_client", None)
     add_fn = getattr(application, "add_download_task_fn", None)
     forward_fn = getattr(application, "forward_task_fn", None)
-    if client is None or not callable(add_fn):
+    loop = getattr(application, "loop", None)
+    if client is None or not callable(add_fn) or loop is None or not loop.is_running():
         return _error("client_not_ready", "telegram client is not ready", 503)
 
     payload = _json_object()
@@ -386,19 +412,24 @@ def jobs_collection():
         return _error("invalid_request", "invalid job specification", 400, errs)
 
     job = sync_engine.create_job(spec)
-    loop = getattr(application, "loop", None)
-    if loop is not None and loop.is_running():
-        asyncio.run_coroutine_threadsafe(
-            sync_engine.execute_sync_job(
-                client,
-                application,
-                job["id"],
-                spec,
-                add_download_fn=add_fn,
-                forward_fn=forward_fn,
-            ),
-            loop,
+    fut = asyncio.run_coroutine_threadsafe(
+        sync_engine.execute_sync_job(
+            client,
+            application,
+            job["id"],
+            spec,
+            add_download_fn=add_fn,
+            forward_fn=forward_fn,
+        ),
+        loop,
+    )
+    fut.add_done_callback(
+        lambda f: (
+            logger.warning(f"Sync job {job['id']} failed: {f.exception()}")
+            if not f.cancelled() and f.exception() is not None
+            else None
         )
+    )
     return jsonify({"item": job}), 201
 
 
@@ -435,7 +466,7 @@ def job_items(job_id: str):
         return _error("not_found", "job not found", 404)
     status_filter = request.args.get("status", "").strip() or None
     try:
-        limit = int(request.args.get("limit", "100"))
+        limit = max(1, min(int(request.args.get("limit", "100")), 500))
     except ValueError:
         limit = 100
     items = sync_engine.list_job_items(job_id, status=status_filter, limit=limit)
@@ -555,7 +586,21 @@ def subscription_detail(sub_id: str):  # pylint: disable=too-many-return-stateme
     payload = _json_object()
     if payload is None:
         return _error("invalid_request", "body must be a JSON object", 400)
+    existing = subscriptions.get_subscription(sub_id)
+    if existing is None:
+        return _error("not_found", "subscription not found", 404)
     norm, errs = subscriptions.validate_subscription_payload(payload, creating=False)
+    if not errs:
+        eff_kind = norm.get("kind", existing.get("kind"))
+        eff_dst = (
+            norm["upload_telegram_chat_id"]
+            if "upload_telegram_chat_id" in norm
+            else existing.get("upload_telegram_chat_id")
+        )
+        if eff_kind in ("forward", "both") and not eff_dst:
+            errs["upload_telegram_chat_id"] = (
+                "destination chat is required for forward/both subscriptions"
+            )
     if errs:
         return _error("invalid_request", "invalid subscription update", 400, errs)
     updated = subscriptions.update_subscription(sub_id, norm)
@@ -599,7 +644,22 @@ def subscription_run(sub_id: str):
         return _error("client_not_ready", "scheduler is not ready", 503)
     loop = getattr(application, "loop", None)
     if loop is not None and loop.is_running():
-        asyncio.run_coroutine_threadsafe(scheduler.run_subscription(sub_id), loop)
+        lock_getter = getattr(scheduler, "_get_lock", None)
+        if callable(lock_getter) and lock_getter(sub_id).locked():
+            return (
+                jsonify(
+                    {"triggered": False, "already_running": True, "item": existing}
+                ),
+                409,
+            )
+        fut = asyncio.run_coroutine_threadsafe(scheduler.run_subscription(sub_id), loop)
+        fut.add_done_callback(
+            lambda f: (
+                logger.warning(f"Subscription {sub_id} run failed: {f.exception()}")
+                if not f.cancelled() and f.exception() is not None
+                else None
+            )
+        )
         return jsonify({"triggered": True, "item": existing}), 202
     res = cast(dict[str, Any], asyncio.run(scheduler.run_subscription(sub_id)) or {})
     return jsonify(

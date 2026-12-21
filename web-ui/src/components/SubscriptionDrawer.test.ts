@@ -197,4 +197,74 @@ describe('SubscriptionDrawer', () => {
     )
     expect(wrapper.emitted('saved')).toHaveLength(1)
   })
+
+  it('preserves non-UI media_filter and ad_policy fields including strip action on edit', async () => {
+    const richSub: SubscriptionItem = {
+      ...existingSub,
+      filters: {
+        media_filter: {
+          presets: ['video'],
+          media_types: ['video'],
+          include_exts: ['mkv'],
+          exclude_exts: ['avi'],
+          min_size_bytes: 1024,
+          max_size_bytes: null,
+          min_duration_sec: 10,
+          max_duration_sec: null,
+          min_width: 720,
+          min_height: null,
+          skip_no_extension: true,
+        },
+        custom_filter: '',
+        dedup_enabled: true,
+      },
+      ad_policy: {
+        mode: 'strict',
+        action: 'strip',
+        enabled_packs: ['tg_promo'],
+        blacklist_keywords: ['spam'],
+        blacklist_regex: [],
+        blocked_sender_ids: [],
+        whitelist_keywords: ['keep'],
+        whitelist_domains: ['github.com'],
+        whitelist_sender_ids: [],
+      },
+    }
+    mockedApi.updateSubscription.mockResolvedValue({
+      item: richSub,
+      items: [richSub],
+    })
+
+    const wrapper = mount(SubscriptionDrawer, {
+      props: { open: true, editing: richSub, presets: samplePresets },
+    })
+
+    expect((wrapper.find('#sub-ad-action').element as HTMLSelectElement).value).toBe('strip')
+    const saveBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Save') || btn.text().includes('保存'))!
+    await saveBtn.trigger('click')
+    await flushPromises()
+
+    expect(mockedApi.updateSubscription).toHaveBeenCalledWith(
+      'sub_1',
+      expect.objectContaining({
+        filters: expect.objectContaining({
+          media_filter: expect.objectContaining({
+            include_exts: ['mkv'],
+            min_size_bytes: 1024,
+            min_width: 720,
+            skip_no_extension: true,
+          }),
+        }),
+        ad_policy: expect.objectContaining({
+          mode: 'strict',
+          action: 'strip',
+          enabled_packs: ['tg_promo'],
+          blacklist_keywords: ['spam'],
+          whitelist_domains: ['github.com'],
+        }),
+      }),
+    )
+  })
 })

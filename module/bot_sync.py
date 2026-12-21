@@ -38,33 +38,48 @@ _SUB_USAGE = (
 )
 
 
+_BOOL_FLAGS = {"keep"}
+
+
 def _split_flags(tokens: list[str]) -> Tuple[list[str], dict[str, str]]:
-    """Separate positional arguments and ``--flag value`` options."""
+    """Separate positional arguments, boolean flags, and ``--flag value`` options."""
     positional: list[str] = []
     flags: dict[str, str] = {}
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
-        if tok.startswith("--") and idx + 1 < len(tokens):
-            flags[tok[2:].lower()] = tokens[idx + 1]
-            idx += 2
-        else:
-            positional.append(tok)
-            idx += 1
+        if tok.startswith("--"):
+            name = tok[2:].lower()
+            if name in _BOOL_FLAGS:
+                flags[name] = "1"
+                idx += 1
+                continue
+            if idx + 1 < len(tokens):
+                flags[name] = tokens[idx + 1]
+                idx += 2
+                continue
+        positional.append(tok)
+        idx += 1
     return positional, flags
 
 
-def _parse_type_presets(raw: Optional[str]) -> list[str]:
-    """Parse comma-separated preset names with common short aliases."""
+def _parse_type_presets(raw: Optional[str]) -> Tuple[list[str], list[str]]:
+    """Parse comma-separated preset names, returning ``(valid, invalid)``."""
     if not raw:
-        return []
+        return [], []
     aliases = {"doc": "document", "img": "image", "pic": "image", "photo": "image"}
-    result = []
+    result: list[str] = []
+    invalid: list[str] = []
     for part in raw.split(","):
         key = aliases.get(part.strip().lower(), part.strip().lower())
-        if key in MEDIA_TYPE_PRESETS and key not in result:
-            result.append(key)
-    return result
+        if not key:
+            continue
+        if key in MEDIA_TYPE_PRESETS:
+            if key not in result:
+                result.append(key)
+        else:
+            invalid.append(key)
+    return result, invalid
 
 
 def build_subscriptions_card() -> Tuple[str, InlineKeyboardMarkup]:
@@ -123,7 +138,7 @@ def build_subscriptions_card() -> Tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
-async def handle_pull_command(  # pylint: disable=too-many-locals
+async def handle_pull_command(  # pylint: disable=too-many-locals,too-many-statements
     bot_inst: Any,
     client: pyrogram.Client,
     message: pyrogram.types.Message,
@@ -167,12 +182,42 @@ async def handle_pull_command(  # pylint: disable=too-many-locals
         title = str(chat_id)
         resolved_chat_id = str(chat_id)
 
-    presets = _parse_type_presets(flags.get("type"))
+    presets, bad_presets = _parse_type_presets(flags.get("type"))
+    if bad_presets:
+        await client.send_message(
+            user_id,
+            f"❌ Unknown --type preset(s): {html.escape(', '.join(bad_presets))}",
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+        )
+        return
     ad_mode = (flags.get("ad") or "balanced").strip().lower()
     if ad_mode not in AD_MODES:
         ad_mode = "balanced"
-    src_topic = int(flags.get("topic") or topic_id or 0)
-    limit = int(flags.get("limit") or 0) if (flags.get("limit") or "").isdigit() else 0
+    raw_topic = flags.get("topic")
+    if raw_topic is not None:
+        try:
+            src_topic = max(int(raw_topic), 0)
+        except ValueError:
+            await client.send_message(
+                user_id, "❌ Invalid --topic (must be an integer)"
+            )
+            return
+    else:
+        src_topic = int(topic_id or 0)
+    raw_limit = flags.get("limit")
+    if raw_limit is not None:
+        try:
+            limit = int(raw_limit)
+        except ValueError:
+            await client.send_message(
+                user_id, "❌ Invalid --limit (must be an integer)"
+            )
+            return
+        if limit < 0:
+            await client.send_message(user_id, "❌ Invalid --limit (must be >= 0)")
+            return
+    else:
+        limit = 0
     tz_name = flags.get("tz") or "UTC"
     hashtags = normalize_hashtags(flags.get("tag"))
     tag_mode = "all" if (flags.get("mode") or "any").lower() == "all" else "any"
@@ -236,11 +281,20 @@ async def handle_pull_command(  # pylint: disable=too-many-locals
                 wait_for_downloads=True,
             )
             done_job = sync_engine.get_job(job["id"]) or {}
-            job_status = done_job.get("status", "done")
+            job_status = str(done_job.get("status", "done"))
+            status_icon = (
+                "✅"
+                if job_status == "completed"
+                else (
+                    "⏹"
+                    if job_status == "cancelled"
+                    else ("⚠️" if job_status == "partial" else "❌")
+                )
+            )
             await client.edit_message_text(
                 user_id,
                 status_msg.id,
-                f"✅ <b>{html.escape(title)}</b> · <code>{job_status}</code>\n"
+                f"{status_icon} <b>{html.escape(title)}</b> · <code>{job_status}</code>\n"
                 f"• Scanned: {done_job.get('scanned_count', 0)} · "
                 f"Downloaded: {done_job.get('downloaded_count', 0)} "
                 f"({format_byte(done_job.get('total_bytes', 0))})\n"
@@ -256,7 +310,7 @@ async def handle_pull_command(  # pylint: disable=too-many-locals
     bot_inst.app.loop.create_task(_run())
 
 
-async def handle_sub_command(  # pylint: disable=too-many-locals
+async def handle_sub_command(  # pylint: disable=too-many-locals,too-many-statements,too-many-return-statements
     bot_inst: Any,
     client: pyrogram.Client,
     message: pyrogram.types.Message,
@@ -336,8 +390,33 @@ async def handle_sub_command(  # pylint: disable=too-many-locals
         dst_id = None
         dst_topic = 0
         if dst_link:
-            dst_id, _, dst_topic = await parse_link(bot_inst.client, dst_link)
-        presets = _parse_type_presets(flags.get("type"))
+            try:
+                dst_id, _, dst_topic = await parse_link(bot_inst.client, dst_link)
+            except Exception as exc:
+                await client.send_message(user_id, f"❌ {html.escape(str(exc))}")
+                return
+            if not dst_id:
+                await client.send_message(user_id, _t("Invalid chat link"))
+                return
+        presets, bad_presets = _parse_type_presets(flags.get("type"))
+        if bad_presets:
+            await client.send_message(
+                user_id,
+                f"❌ Unknown --type preset(s): {html.escape(', '.join(bad_presets))}",
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+            )
+            return
+        raw_topic = flags.get("topic")
+        if raw_topic is not None:
+            try:
+                source_topic_id = max(int(raw_topic), 0)
+            except ValueError:
+                await client.send_message(
+                    user_id, "❌ Invalid --topic (must be an integer)"
+                )
+                return
+        else:
+            source_topic_id = int(topic_id or 0)
         payload = {
             "chat_id": str(chat_id),
             "name": flags.get("name") or str(chat_id),
@@ -347,7 +426,7 @@ async def handle_sub_command(  # pylint: disable=too-many-locals
                 else ("forward" if dst_id else "download")
             ),
             "upload_telegram_chat_id": str(dst_id) if dst_id else None,
-            "source_topic_id": int(flags.get("topic") or topic_id or 0),
+            "source_topic_id": source_topic_id,
             "target_topic_id": int(dst_topic or 0),
             "hashtags": normalize_hashtags(flags.get("tag")),
             "schedule": schedule,
@@ -391,13 +470,13 @@ async def handle_sync_callback(
     scheduler = getattr(bot_inst.app, "scheduler", None)
     if data.startswith("pull:cancel:"):
         job_id = data.split(":", 2)[2]
-        sync_engine.cancel_job(job_id)
-        await edit_or_send(
-            client,
-            target_id,
-            f"⏹ Cancelled <code>{html.escape(job_id)}</code>",
-            query=query,
+        cancelled = sync_engine.cancel_job(job_id)
+        msg_text = (
+            f"⏹ Cancelled <code>{html.escape(job_id)}</code>"
+            if cancelled
+            else f"⚠️ Job not found: <code>{html.escape(job_id)}</code>"
         )
+        await edit_or_send(client, target_id, msg_text, query=query)
         return True
 
     if not data.startswith("sub:"):
@@ -481,15 +560,18 @@ def build_listen_rules_snapshot(bot_inst: Any) -> list[dict[str, Any]]:
 def stop_listen_rule(bot_inst: Any, chat_id_str: str) -> bool:
     """Disable matching persisted listen subscription and stop any runtime node."""
     stopped = False
+    target_chat_ids: set[str] = {str(chat_id_str)}
     try:
         sub = subscriptions.get_subscription(str(chat_id_str))
         if sub is not None:
             subscriptions.update_subscription(sub["id"], {"enabled": False})
+            target_chat_ids.add(str(sub["chat_id"]))
             stopped = True
         else:
             for row in subscriptions.find_listen_subscriptions():
                 if str(row["chat_id"]) == str(chat_id_str):
                     subscriptions.update_subscription(row["id"], {"enabled": False})
+                    target_chat_ids.add(str(row["chat_id"]))
                     stopped = True
     except Exception as exc:
         logger.debug(f"Failed disabling persisted listen subscription: {exc}")
@@ -498,7 +580,7 @@ def stop_listen_rule(bot_inst: Any, chat_id_str: str) -> bool:
         scheduler.wake()
     with bot_inst._get_state_lock():  # pylint: disable=protected-access
         for key, node in list(bot_inst.listen_forward_chat.items()):
-            if str(key) == str(chat_id_str):
+            if str(key) in target_chat_ids:
                 node.stop_transmission()
                 bot_inst.listen_forward_chat.pop(key, None)
                 bot_inst.task_node.pop(node.task_id, None)

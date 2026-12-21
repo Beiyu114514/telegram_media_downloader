@@ -38,7 +38,7 @@ from module.app import (
     UploadStatus,
 )
 from module.download_stat import get_download_result
-from module.flood_wait import record_flood_wait
+from module.flood_wait import record_flood_wait, sleep_with_stop, wait_for_cooldown
 from module.language import Language, _t
 from module.media_filter import resolve_media_info
 from module.send_media_group_v2 import cache_media, send_media_group_v2
@@ -331,17 +331,42 @@ async def upload_telegram_chat(
         if download_status is DownloadStatus.SuccessDownload or (
             download_status is DownloadStatus.SkipDownload and not message.media
         ):
+            import copy  # pylint: disable=import-outside-toplevel
+
+            msg_to_send = message
+            ad_policy = (
+                app.get_ad_policy(getattr(node, "ad_policy_override", None))
+                if hasattr(app, "get_ad_policy")
+                else None
+            )
+            raw_cap = getattr(message, "caption", None)
+            if ad_policy is not None and ad_policy.action == "strip" and raw_cap:
+                from module.ad_filter import (  # pylint: disable=import-outside-toplevel
+                    strip_ad_lines,
+                )
+
+                orig_cap = str(raw_cap)
+                stripped = strip_ad_lines(
+                    orig_cap, ad_policy, app.replace_advertisement_list
+                )
+                if stripped != orig_cap:
+                    msg_to_send = copy.copy(message)
+                    msg_to_send.caption = cast(Any, stripped)
+                    msg_to_send.caption_entities = cast(Any, None)
             uploaded = False
             try:
-                await upload_telegram_chat_message(
+                fwd_status = await upload_telegram_chat_message(
                     client,
                     upload_user,
                     app,
                     node,
-                    message,
+                    msg_to_send,
                     file_name,
                 )
-                uploaded = True
+                uploaded = fwd_status not in (
+                    ForwardStatus.FailedForward,
+                    ForwardStatus.SkipForward,
+                )
             except Exception as e:
                 logger.exception(f"Upload file {file_name} error: {e}")
             finally:
@@ -1227,6 +1252,10 @@ async def _report_bot_status(
     """
     if not node.reply_message_id or not node.bot:
         return
+    if getattr(node, "task_source", None) == "dm_forward" or callable(
+        getattr(node, "album_card_callback", None)
+    ):
+        return
 
     if not (immediate_reply or node.can_reply()):
         return
@@ -1350,8 +1379,8 @@ async def _report_bot_status(
         extra = len(upload_lines) - len(shown)
         if extra > 0:
             shown.append(f"<i>… {_t('and more')} {extra}</i>")
-        upload_result_str = (
-            f"\n\n📤 <b>{_t('Upload Progresses')}</b>:\n" + "\n".join(shown)
+        upload_result_str = f"\n\n📤 <b>{_t('Upload Progresses')}</b>:\n" + "\n".join(
+            shown
         )
 
     download_lines: List[str] = []
@@ -1482,20 +1511,47 @@ async def get_media_group_with_retry(
     message_id: int,
     max_attempts: int = 3,
     wait_second: int = 15,
+    node: Optional[TaskNode] = None,
 ):
     """
-    get_media_group_with_retry
+    get_media_group_with_retry with global FloodWait cooldown and stop support.
     """
+    flood_types = (
+        pyrogram.errors.FloodWait,
+        pyrogram.errors.FloodPremiumWait,
+    )
     for attempt in range(1, max_attempts + 1):
+        if node is not None and not await wait_for_cooldown(
+            node, sleep_func=sleep_with_stop
+        ):
+            return types.List()
+        if node is not None and getattr(node, "is_stop_transmission", False):
+            return types.List()
         try:
             return await client.get_media_group(chat_id, message_id)
+        except flood_types as wait_err:
+            raw_wait = getattr(wait_err, "value", None)
+            wait_val = 60 if raw_wait is None else max(int(raw_wait), 0)
+            record_flood_wait(wait_val)
+            logger.warning("Get Media Group[{}]: FlowWait {}", message_id, wait_val)
+            if attempt == max_attempts:
+                return types.List()
+            if node is not None:
+                if not await wait_for_cooldown(node, sleep_func=sleep_with_stop):
+                    return types.List()
+            else:
+                await asyncio.sleep(wait_val)
         except Exception as e:
             if attempt == max_attempts:
                 logger.error("Failed Get Media Group[{}]", message_id)
                 return types.List()
 
             logger.exception("Get Message[{}]: Error {}", message_id, e)
-            await asyncio.sleep(wait_second)
+            if node is not None:
+                if not await sleep_with_stop(wait_second, node):
+                    return types.List()
+            else:
+                await asyncio.sleep(wait_second)
     return types.List()
 
 
@@ -1561,9 +1617,11 @@ def extract_hashtags(
     seen: set = set()
     sources = (
         (
-            caption_override
-            if caption_override is not None
-            else (getattr(message, "caption", None) or ""),
+            (
+                caption_override
+                if caption_override is not None
+                else (getattr(message, "caption", None) or "")
+            ),
             getattr(message, "caption_entities", None) or (),
         ),
         (

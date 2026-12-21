@@ -217,12 +217,55 @@ class WebApiTestCase(unittest.TestCase):
     def test_paused_task_reports_paused_status_and_zero_speed(self):
         self._progress(50, 100, message_id=6, file_name="/downloads/d.mp4")
         self.client.post("/api/v1/control", json={"action": "pause"})
-        active = self.client.get("/api/v1/downloads?tab=active").get_json()
-        task = active["items"][0]
+        paused = self.client.get("/api/v1/downloads?tab=paused").get_json()
+        task = paused["items"][0]
         self.assertEqual(task["status"], "paused")
         self.assertEqual(task["speed_bps"], 0)
         summary = self.client.get("/api/v1/summary").get_json()
+        self.assertEqual(summary["active_count"], 0)
+        self.assertEqual(summary["paused_count"], 1)
         self.assertEqual(summary["speed_bps"], 0)
+
+    def test_active_and_paused_counts_do_not_overlap_and_retry_failed_is_async(self):
+        from module import task_store
+
+        self._progress(50, 100, message_id=10, file_name="/downloads/run.mp4")
+        self._progress(30, 100, message_id=11, file_name="/downloads/pause.mp4")
+        download_stat.mark_download_paused(
+            100, 11, paused_by="task", down_byte=30, total_size=100
+        )
+        task_store.mark_finished(100, 12, task_store.TASK_STATUS_FAILED, error="boom")
+
+        summary = self.client.get("/api/v1/summary").get_json()
+        self.assertEqual(summary["active_count"], 1)
+        self.assertEqual(summary["paused_count"], 1)
+        self.assertEqual(summary["failed_count"], 1)
+        self.assertEqual(summary["active_total_bytes"], 200)
+
+        retry_resp = self.client.post("/api/v1/downloads/retry-failed", json={})
+        self.assertEqual(retry_resp.status_code, 202)
+        payload = retry_resp.get_json()
+        self.assertIn("job_id", payload)
+        status_resp = self.client.get(
+            f"/api/v1/downloads/retry-failed/{payload['job_id']}"
+        )
+        self.assertEqual(status_resp.status_code, 200)
+        self.assertEqual(status_resp.get_json()["job_id"], payload["job_id"])
+
+        with mock.patch(
+            "module.web.service.resume_download_task",
+            side_effect=RuntimeError("no loop"),
+        ):
+            err_resp = self.client.post("/api/v1/downloads/100:11/resume", json={})
+            self.assertEqual(err_resp.status_code, 503)
+            self.assertEqual(err_resp.get_json()["error"], "not_ready")
+
+        with mock.patch(
+            "module.web.service.retry_download_task", side_effect=TimeoutError("slow")
+        ):
+            err_resp2 = self.client.post("/api/v1/downloads/100:12/retry", json={})
+            self.assertEqual(err_resp2.status_code, 504)
+            self.assertEqual(err_resp2.get_json()["error"], "timeout")
 
     def test_login_flow(self):
         self.flask_app.config.update(

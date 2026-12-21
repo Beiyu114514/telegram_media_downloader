@@ -1436,6 +1436,8 @@ def _register_listen_node(node: TaskNode):
                 ),
                 custom_filter=str(getattr(node, "download_filter", "") or ""),
             )
+            _bot.listen_forward_chat.pop(node.chat_id, None)
+            _bot.remove_task_node(node.task_id)
             scheduler.wake()
             return
         except Exception as exc:

@@ -23,7 +23,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { t } from '../i18n'
-import { getFilterPresets, testFilters } from '../api/client'
+import { ApiError, getFilterPresets, testFilters } from '../api/client'
 import { useConfigStore } from '../stores/config'
 import type { ConfigValues } from '../types/config'
 import type {
@@ -117,9 +117,11 @@ const whitelistKeywordsText = ref('')
 const whitelistDomainsText = ref('')
 const excludeExtsText = ref('')
 const filterPresets = ref<FilterPresetsResponse | null>(null)
+const presetsLoadError = ref('')
 const sampleText = ref('')
 const sampleFileName = ref('video.mp4')
 const sampleResult = ref<FilterTestResponse | null>(null)
+const sampleError = ref('')
 const testingFilter = ref(false)
 const baseline = ref('')
 
@@ -128,6 +130,28 @@ function splitLines(value: string): string[] {
     .split(/\r?\n/)
     .map((line) => line.trim())
     .filter((line) => line.length > 0)
+}
+
+function splitTokens(value: string): string[] {
+  return value
+    .split(/[\s,;]+/)
+    .map((item) => item.trim())
+    .filter(Boolean)
+}
+
+function inferSampleMediaType(fileName: string): string {
+  const lower = fileName.trim().toLowerCase()
+  const ext = lower.includes('.') ? lower.split('.').pop() || '' : ''
+  if (['mp4', 'mkv', 'mov', 'avi', 'webm', 'flv', 'm4v', 'ts', 'wmv', '3gp'].includes(ext)) {
+    return 'video'
+  }
+  if (['jpg', 'jpeg', 'png', 'webp', 'bmp', 'tiff', 'heic', 'heif', 'avif', 'svg'].includes(ext)) {
+    return 'photo'
+  }
+  if (['gif'].includes(ext)) return 'animation'
+  if (['mp3', 'flac', 'wav', 'aac', 'm4a', 'opus'].includes(ext)) return 'audio'
+  if (['ogg'].includes(ext)) return 'voice'
+  return 'document'
 }
 
 function buildPayload(): ConfigValues {
@@ -143,18 +167,19 @@ function buildPayload(): ConfigValues {
     ad_filter: {
       ...ad,
       enabled_packs: [...ad.enabled_packs],
-      blacklist_keywords: splitLines(filterText.value),
+      blacklist_keywords: [...(ad.blacklist_keywords || [])],
       blacklist_regex: splitLines(adRegexText.value),
       whitelist_keywords: splitLines(whitelistKeywordsText.value),
-      whitelist_domains: splitLines(whitelistDomainsText.value),
+      whitelist_domains: splitTokens(whitelistDomainsText.value).map((d) =>
+        d.toLowerCase(),
+      ),
     },
     default_media_filter: {
       ...mf,
       presets: [...mf.presets],
-      exclude_exts: excludeExtsText.value
-        .split(/[\s,;]+/)
-        .map((item) => item.trim().toLowerCase().replace(/^\./, ''))
-        .filter(Boolean),
+      exclude_exts: splitTokens(excludeExtsText.value).map((item) =>
+        item.toLowerCase().replace(/^\./, ''),
+      ),
     },
     dedup_enabled: form.dedup_enabled !== false,
     re_download_if_deleted: Boolean(form.re_download_if_deleted),
@@ -192,21 +217,28 @@ function applyFromConfig(): void {
   form.re_download_if_deleted = Boolean(values.re_download_if_deleted)
   adRegexText.value = (form.ad_filter.blacklist_regex || []).join('\n')
   whitelistKeywordsText.value = (form.ad_filter.whitelist_keywords || []).join('\n')
-  whitelistDomainsText.value = (form.ad_filter.whitelist_domains || []).join('\n')
+  whitelistDomainsText.value = (form.ad_filter.whitelist_domains || []).join(', ')
   excludeExtsText.value = (form.default_media_filter.exclude_exts || []).join(', ')
   baseline.value = serialize()
 }
 
 watch(config, applyFromConfig, { immediate: true })
 
-onMounted(() => {
-  resetConfigFeedback()
-  void loadConfig()
+function loadFilterPresets(): void {
+  presetsLoadError.value = ''
   void getFilterPresets()
     .then((res) => {
       filterPresets.value = res
     })
-    .catch(() => {})
+    .catch((err) => {
+      presetsLoadError.value = err instanceof ApiError ? err.message : t('error.load')
+    })
+}
+
+onMounted(() => {
+  resetConfigFeedback()
+  void loadConfig()
+  loadFilterPresets()
 })
 
 function toggleDefaultPreset(presetId: string, checked: boolean): void {
@@ -241,18 +273,25 @@ function setAdAction(action: string): void {
 
 async function runFilterTest(): Promise<void> {
   testingFilter.value = true
+  sampleError.value = ''
   try {
     const payload = buildPayload()
     sampleResult.value = await testFilters({
       sample: {
         text: sampleText.value,
         file_name: sampleFileName.value,
-        media_type: 'document',
+        media_type: inferSampleMediaType(sampleFileName.value),
         size_bytes: 1024 * 1024,
       },
       media_filter: payload.default_media_filter,
       ad_policy: payload.ad_filter,
     })
+  } catch (err) {
+    sampleResult.value = null
+    sampleError.value =
+      err instanceof ApiError
+        ? Object.values(err.fields || {})[0] || err.message
+        : t('error.generic')
   } finally {
     testingFilter.value = false
   }
@@ -364,7 +403,11 @@ const validationErrors = computed<Record<string, string>>(() => {
 })
 
 function fieldError(field: string): string {
-  return validationErrors.value[field] || configFieldErrors[field] || ''
+  if (validationErrors.value[field]) return validationErrors.value[field]
+  if (configFieldErrors[field]) return configFieldErrors[field]
+  const prefix = `${field}[`
+  const indexedKey = Object.keys(configFieldErrors).find((k) => k.startsWith(prefix))
+  return indexedKey ? configFieldErrors[indexedKey] : ''
 }
 
 const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
@@ -372,6 +415,7 @@ const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
   if (!base) {
     return { storage: false, download: false, filter: false, performance: false, readonly: false }
   }
+  const current = buildPayload()
   return {
     storage:
       form.save_path !== base.save_path ||
@@ -384,10 +428,17 @@ const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
       form.enable_download_txt !== base.enable_download_txt ||
       JSON.stringify(form.media_types) !== JSON.stringify(base.media_types),
     filter:
-      JSON.stringify(splitLines(filterText.value)) !==
+      JSON.stringify(current.filter_advertisement_list) !==
         JSON.stringify(base.filter_advertisement_list) ||
-      JSON.stringify(splitLines(replaceText.value)) !==
-        JSON.stringify(base.replace_advertisement_list),
+      JSON.stringify(current.replace_advertisement_list) !==
+        JSON.stringify(base.replace_advertisement_list) ||
+      JSON.stringify(current.ad_filter) !==
+        JSON.stringify(base.ad_filter ?? defaultAdFilter) ||
+      JSON.stringify(current.default_media_filter) !==
+        JSON.stringify(base.default_media_filter ?? defaultMediaFilter) ||
+      Boolean(current.dedup_enabled) !== Boolean(base.dedup_enabled ?? true) ||
+      Boolean(current.re_download_if_deleted) !==
+        Boolean(base.re_download_if_deleted ?? false),
     performance:
       form.max_download_task !== base.max_download_task ||
       form.max_concurrent_chats !== base.max_concurrent_chats,
@@ -765,6 +816,16 @@ async function submit(): Promise<void> {
 
         <!-- Layered Ad Filter & Built-in Media Filter -->
         <div v-if="form.ad_filter && form.default_media_filter" class="space-y-5 border-t pt-5">
+          <Alert v-if="presetsLoadError" variant="destructive">
+            <TriangleExclamationPoint class="size-4" />
+            <AlertDescription class="flex items-center justify-between gap-2">
+              <span>{{ presetsLoadError }}</span>
+              <Button variant="outline" size="xs" type="button" @click="loadFilterPresets">
+                {{ t('toolbar.refresh') }}
+              </Button>
+            </AlertDescription>
+          </Alert>
+
           <div class="grid gap-4 md:grid-cols-2">
             <div class="grid gap-2">
               <Label for="config-ad-mode">{{ t('config.ad_mode') }}</Label>
@@ -772,6 +833,7 @@ async function submit(): Promise<void> {
                 id="config-ad-mode"
                 :value="form.ad_filter.mode"
                 class="h-9 rounded-md border bg-background px-3 text-sm"
+                :aria-invalid="Boolean(fieldError('ad_filter.mode'))"
                 @change="setAdMode(($event.target as HTMLSelectElement).value)"
               >
                 <option value="balanced">balanced (≥4)</option>
@@ -779,6 +841,9 @@ async function submit(): Promise<void> {
                 <option value="strict">strict (≥2)</option>
                 <option value="off">off</option>
               </select>
+              <p v-if="fieldError('ad_filter.mode')" class="text-xs text-destructive">
+                {{ fieldError('ad_filter.mode') }}
+              </p>
             </div>
             <div class="grid gap-2">
               <Label for="config-ad-action">{{ t('config.ad_action') }}</Label>
@@ -786,11 +851,15 @@ async function submit(): Promise<void> {
                 id="config-ad-action"
                 :value="form.ad_filter.action"
                 class="h-9 rounded-md border bg-background px-3 text-sm"
+                :aria-invalid="Boolean(fieldError('ad_filter.action'))"
                 @change="setAdAction(($event.target as HTMLSelectElement).value)"
               >
                 <option value="skip">{{ t('config.ad_action_skip') }}</option>
                 <option value="strip">{{ t('config.ad_action_strip') }}</option>
               </select>
+              <p v-if="fieldError('ad_filter.action')" class="text-xs text-destructive">
+                {{ fieldError('ad_filter.action') }}
+              </p>
             </div>
           </div>
 
@@ -809,6 +878,9 @@ async function submit(): Promise<void> {
                 <span>{{ pack.id }}</span>
               </Label>
             </div>
+            <p v-if="fieldError('ad_filter.enabled_packs')" class="text-xs text-destructive">
+              {{ fieldError('ad_filter.enabled_packs') }}
+            </p>
           </div>
 
           <div v-if="filterPresets?.media_presets.length" class="grid gap-2">
@@ -826,6 +898,9 @@ async function submit(): Promise<void> {
                 <span>{{ preset.id }}</span>
               </Label>
             </div>
+            <p v-if="fieldError('media_filter.presets')" class="text-xs text-destructive">
+              {{ fieldError('media_filter.presets') }}
+            </p>
           </div>
 
           <div class="grid gap-4 md:grid-cols-2">
@@ -836,7 +911,11 @@ async function submit(): Promise<void> {
                 v-model="excludeExtsText"
                 class="font-mono text-xs"
                 placeholder="apk, exe, bat, url"
+                :aria-invalid="Boolean(fieldError('media_filter.exclude_exts'))"
               />
+              <p v-if="fieldError('media_filter.exclude_exts')" class="text-xs text-destructive">
+                {{ fieldError('media_filter.exclude_exts') }}
+              </p>
             </div>
             <div class="grid gap-2">
               <Label for="config-wl-domains">{{ t('config.whitelist_domains') }}</Label>
@@ -844,8 +923,12 @@ async function submit(): Promise<void> {
                 id="config-wl-domains"
                 v-model="whitelistDomainsText"
                 class="font-mono text-xs"
-                placeholder="github.com"
+                placeholder="github.com, arxiv.org"
+                :aria-invalid="Boolean(fieldError('ad_filter.whitelist_domains'))"
               />
+              <p v-if="fieldError('ad_filter.whitelist_domains')" class="text-xs text-destructive">
+                {{ fieldError('ad_filter.whitelist_domains') }}
+              </p>
             </div>
           </div>
 
@@ -858,7 +941,11 @@ async function submit(): Promise<void> {
                 class="min-h-[96px] font-mono text-xs"
                 rows="4"
                 spellcheck="false"
+                :aria-invalid="Boolean(fieldError('ad_filter.blacklist_regex'))"
               />
+              <p v-if="fieldError('ad_filter.blacklist_regex')" class="text-xs text-destructive">
+                {{ fieldError('ad_filter.blacklist_regex') }}
+              </p>
             </div>
             <div class="grid gap-2">
               <Label for="config-wl-kw">{{ t('config.whitelist_keywords') }}</Label>
@@ -868,7 +955,11 @@ async function submit(): Promise<void> {
                 class="min-h-[96px] font-mono text-xs"
                 rows="4"
                 spellcheck="false"
+                :aria-invalid="Boolean(fieldError('ad_filter.whitelist_keywords'))"
               />
+              <p v-if="fieldError('ad_filter.whitelist_keywords')" class="text-xs text-destructive">
+                {{ fieldError('ad_filter.whitelist_keywords') }}
+              </p>
             </div>
           </div>
 
@@ -905,13 +996,16 @@ async function submit(): Promise<void> {
                 v-model="sampleFileName"
                 class="font-mono text-xs"
                 placeholder="sample.mp4"
+                :aria-label="t('table.file')"
               />
               <Input
                 v-model="sampleText"
                 class="md:col-span-2 text-xs"
                 placeholder="Sample caption text..."
+                :aria-label="t('config.rule_sandbox')"
               />
             </div>
+            <p v-if="sampleError" class="text-xs text-destructive">{{ sampleError }}</p>
             <div v-if="sampleResult" class="flex flex-wrap gap-2 text-xs font-mono">
               <Badge :variant="sampleResult.media.allowed ? 'secondary' : 'destructive'">
                 media: {{ sampleResult.media.allowed ? `allow (${sampleResult.media.extension})` : sampleResult.media.reason }}

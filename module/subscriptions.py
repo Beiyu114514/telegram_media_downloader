@@ -68,10 +68,19 @@ def validate_schedule(raw: Any) -> tuple[dict[str, Any], dict[str, str]]:
 
     if stype == "interval":
         raw_minutes = raw.get("interval_minutes", 30)
-        if isinstance(raw_minutes, bool) or not isinstance(raw_minutes, int):
-            try:
+        if isinstance(raw_minutes, (bool, float)):
+            if not isinstance(raw_minutes, bool) and raw_minutes.is_integer():
                 raw_minutes = int(raw_minutes)
-            except (TypeError, ValueError):
+            else:
+                errors["schedule.interval_minutes"] = "must be an integer"
+                raw_minutes = 30
+        elif not isinstance(raw_minutes, int):
+            if (
+                isinstance(raw_minutes, str)
+                and raw_minutes.strip().lstrip("-").isdigit()
+            ):
+                raw_minutes = int(raw_minutes.strip())
+            else:
                 errors["schedule.interval_minutes"] = "must be an integer"
                 raw_minutes = 30
         if raw_minutes < 1 or raw_minutes > 10080:
@@ -83,7 +92,8 @@ def validate_schedule(raw: Any) -> tuple[dict[str, Any], dict[str, str]]:
         }, errors
 
     if stype == "daily":
-        raw_time = str(raw.get("time_of_day") or "03:00").strip()
+        raw_val = raw.get("time_of_day")
+        raw_time = "03:00" if raw_val is None else str(raw_val).strip()
         match = _TIME_OF_DAY_RE.match(raw_time)
         if not match:
             errors["schedule.time_of_day"] = "must match HH:MM (24-hour)"
@@ -104,8 +114,18 @@ def validate_schedule(raw: Any) -> tuple[dict[str, Any], dict[str, str]]:
         errors["schedule.expr"] = "cron expression is required"
     elif len(expr.split()) != 5:
         errors["schedule.expr"] = "must be a 5-field cron expression"
-    elif not croniter.is_valid(expr):
-        errors["schedule.expr"] = "invalid cron expression"
+    else:
+        try:
+            is_ok = croniter.is_valid(expr, strict=True)
+        except TypeError:
+            is_ok = croniter.is_valid(expr)
+        if not is_ok:
+            errors["schedule.expr"] = "invalid cron expression"
+        else:
+            try:
+                croniter(expr, datetime.now(ZoneInfo(tz_name))).get_next(datetime)
+            except Exception:
+                errors["schedule.expr"] = "cron expression yields no valid date"
     return {"type": "cron", "expr": expr, "timezone": tz_name}, errors
 
 
@@ -123,10 +143,19 @@ def compute_next_run(
     tz_name, _ = _validate_timezone(schedule.get("timezone") or "UTC")
     tz = ZoneInfo(tz_name)
     cron_expr = _schedule_to_cron(schedule)
-    if not cron_expr or not croniter.is_valid(cron_expr):
+    if not cron_expr:
+        return base_ts + 1800.0
+    try:
+        is_ok = croniter.is_valid(cron_expr, strict=True)
+    except TypeError:
+        is_ok = croniter.is_valid(cron_expr)
+    if not is_ok:
         return base_ts + 1800.0
     base_dt = datetime.fromtimestamp(base_ts, tz=tz)
-    next_dt = croniter(cron_expr, base_dt).get_next(datetime)
+    try:
+        next_dt = croniter(cron_expr, base_dt).get_next(datetime)
+    except Exception:
+        return base_ts + 1800.0
     if next_dt.tzinfo is None:
         next_dt = next_dt.replace(tzinfo=tz)
     return float(next_dt.astimezone(timezone.utc).timestamp())
@@ -290,21 +319,27 @@ def validate_subscription_payload(
         ).strip()[:120]
     if "chat_title" in payload or creating:
         out["chat_title"] = str(payload.get("chat_title") or "").strip()[:160]
-    if "has_protected_content" in payload or creating:
-        out["has_protected_content"] = bool(payload.get("has_protected_content", False))
-    if "enabled" in payload or creating:
-        out["enabled"] = bool(payload.get("enabled", True))
-    if "include_album" in payload or creating:
-        out["include_album"] = bool(payload.get("include_album", True))
-    if "re_download_if_deleted" in payload or creating:
-        out["re_download_if_deleted"] = bool(
-            payload.get("re_download_if_deleted", False)
-        )
+    for bool_field, default_bool in (
+        ("has_protected_content", False),
+        ("enabled", True),
+        ("include_album", True),
+        ("re_download_if_deleted", False),
+    ):
+        if bool_field in payload or creating:
+            raw_b = payload.get(bool_field, default_bool)
+            if not isinstance(raw_b, bool):
+                errors[bool_field] = "must be a boolean"
+            else:
+                out[bool_field] = raw_b
     if "hashtags" in payload or creating:
         out["hashtags"] = normalize_hashtags(payload.get("hashtags"))
     if "tag_mode" in payload or creating:
-        mode = str(payload.get("tag_mode") or "any").strip().lower()
-        out["tag_mode"] = "all" if mode == "all" else "any"
+        raw_mode = payload.get("tag_mode", "any")
+        mode = str("any" if raw_mode is None else raw_mode).strip().lower()
+        if mode not in ("any", "all"):
+            errors["tag_mode"] = "must be any or all"
+        else:
+            out["tag_mode"] = mode
     if "initial_sync" in payload or creating:
         init_mode = str(payload.get("initial_sync") or "new_only").strip().lower()
         if init_mode not in INITIAL_SYNC_MODES:
@@ -312,30 +347,50 @@ def validate_subscription_payload(
         else:
             out["initial_sync"] = init_mode
     if "initial_lookback" in payload or creating:
-        out["initial_lookback"] = str(payload.get("initial_lookback") or "").strip()[
-            :64
-        ]
+        lookback = str(payload.get("initial_lookback") or "").strip()[:64]
+        eff_init = out.get("initial_sync", payload.get("initial_sync", "new_only"))
+        if eff_init == "backfill_n" and lookback:
+            if not lookback.isdigit() or int(lookback) < 1:
+                errors["initial_lookback"] = "must be a positive integer"
+        elif eff_init == "since_date" and lookback:
+            from module.message_source import (  # pylint: disable=import-outside-toplevel
+                parse_date_to_epoch,
+            )
+
+            if parse_date_to_epoch(lookback) is None:
+                errors["initial_lookback"] = "invalid date format"
+        out["initial_lookback"] = lookback
 
     if "schedule" in payload or creating:
-        raw_sched = payload.get("schedule") or {
-            "type": "interval",
-            "interval_minutes": 30,
-            "timezone": "UTC",
-        }
+        if "schedule" in payload and payload["schedule"] is not None:
+            raw_sched = payload["schedule"]
+        else:
+            raw_sched = {
+                "type": "interval",
+                "interval_minutes": 30,
+                "timezone": "UTC",
+            }
         sched, sched_errors = validate_schedule(raw_sched)
         errors.update(sched_errors)
         out["schedule"] = sched
 
     if "filters" in payload or creating:
-        raw_filters = payload.get("filters") or {}
+        raw_filters = (
+            payload["filters"]
+            if "filters" in payload and payload["filters"] is not None
+            else {}
+        )
         if not isinstance(raw_filters, dict):
             errors["filters"] = "must be an object"
         else:
-            media_raw = raw_filters.get("media_filter") or raw_filters
-            media_norm, media_errs = validate_media_filter_policy(
-                media_raw if isinstance(media_raw, dict) else {}
-            )
-            errors.update(media_errs)
+            raw_mf = raw_filters.get("media_filter")
+            if raw_mf is not None and not isinstance(raw_mf, dict):
+                errors["filters.media_filter"] = "must be an object"
+                media_norm = MediaFilterPolicy().to_dict()
+            else:
+                media_raw = raw_mf if raw_mf is not None else raw_filters
+                media_norm, media_errs = validate_media_filter_policy(media_raw)
+                errors.update(media_errs)
             custom_raw = raw_filters.get("custom_filter") or raw_filters.get(
                 "download_filter", ""
             )
@@ -355,12 +410,11 @@ def validate_subscription_payload(
         out["ad_policy"] = ad_norm if ad_norm else AdFilterPolicy().to_dict()
 
     if "last_seen_message_id" in payload:
-        try:
-            out["last_seen_message_id"] = max(
-                int(payload["last_seen_message_id"] or 0), 0
-            )
-        except (TypeError, ValueError):
-            errors["last_seen_message_id"] = "must be an integer"
+        raw_last = payload["last_seen_message_id"]
+        if isinstance(raw_last, bool) or not isinstance(raw_last, int) or raw_last < 0:
+            errors["last_seen_message_id"] = "must be a non-negative integer"
+        else:
+            out["last_seen_message_id"] = raw_last
 
     return out, errors
 
@@ -513,10 +567,7 @@ def update_subscription(
     sub_id: str,
     updates: dict[str, Any],
 ) -> Optional[dict[str, Any]]:
-    """Apply validated partial updates to a subscription row."""
-    existing = get_subscription(sub_id)
-    if existing is None:
-        return None
+    """Apply validated partial updates to a subscription row atomically."""
     col_map: dict[str, tuple[str, Any]] = {
         "name": ("name", str),
         "kind": ("kind", str),
@@ -524,7 +575,10 @@ def update_subscription(
         "chat_title": ("chat_title", str),
         "source_topic_id": ("source_topic_id", int),
         "source_topic_title": ("source_topic_title", str),
-        "upload_telegram_chat_id": ("upload_telegram_chat_id", lambda v: v),
+        "upload_telegram_chat_id": (
+            "upload_telegram_chat_id",
+            lambda v: None if v is None or str(v).strip() == "" else str(v).strip(),
+        ),
         "target_topic_id": ("target_topic_id", int),
         "has_protected_content": ("has_protected_content", lambda v: 1 if v else 0),
         "enabled": ("enabled", lambda v: 1 if v else 0),
@@ -541,34 +595,42 @@ def update_subscription(
         "last_error": ("last_error", str),
         "consecutive_failures": ("consecutive_failures", int),
     }
-    sets: list[str] = ["updated_at = ?"]
-    params: list[Any] = [time.time()]
-    for key, val in updates.items():
-        if key in col_map:
-            col, conv = col_map[key]
-            sets.append(f"{col} = ?")
-            params.append(conv(val))
-        elif key == "hashtags":
-            sets.append("hashtags_json = ?")
-            params.append(json.dumps(val or [], ensure_ascii=False))
-        elif key == "schedule":
-            sets.append("schedule_json = ?")
-            params.append(json.dumps(val or {}, ensure_ascii=False))
-        elif key == "filters":
-            sets.append("filters_json = ?")
-            params.append(json.dumps(val or {}, ensure_ascii=False))
-        elif key == "ad_policy":
-            sets.append("ad_policy_json = ?")
-            params.append(json.dumps(val or {}, ensure_ascii=False))
-
-    if ("schedule" in updates or "enabled" in updates) and "next_run_at" not in updates:
-        merged_enabled = bool(updates.get("enabled", existing["enabled"]))
-        merged_sched = updates.get("schedule", existing["schedule"])
-        sets.append("next_run_at = ?")
-        params.append(compute_next_run(merged_sched) if merged_enabled else None)
-
-    params.append(sub_id)
     with state_db.get_db().transaction() as conn:
+        raw_existing = conn.execute(
+            "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
+        ).fetchone()
+        if raw_existing is None:
+            return None
+        existing = _sub_from_row(raw_existing)
+        sets: list[str] = ["updated_at = ?"]
+        params: list[Any] = [time.time()]
+        for key, val in updates.items():
+            if key in col_map:
+                col, conv = col_map[key]
+                sets.append(f"{col} = ?")
+                params.append(conv(val))
+            elif key == "hashtags":
+                sets.append("hashtags_json = ?")
+                params.append(json.dumps(val or [], ensure_ascii=False))
+            elif key == "schedule":
+                sets.append("schedule_json = ?")
+                params.append(json.dumps(val or {}, ensure_ascii=False))
+            elif key == "filters":
+                sets.append("filters_json = ?")
+                params.append(json.dumps(val or {}, ensure_ascii=False))
+            elif key == "ad_policy":
+                sets.append("ad_policy_json = ?")
+                params.append(json.dumps(val or {}, ensure_ascii=False))
+
+        if (
+            "schedule" in updates or "enabled" in updates
+        ) and "next_run_at" not in updates:
+            merged_enabled = bool(updates.get("enabled", existing["enabled"]))
+            merged_sched = updates.get("schedule", existing["schedule"])
+            sets.append("next_run_at = ?")
+            params.append(compute_next_run(merged_sched) if merged_enabled else None)
+
+        params.append(sub_id)
         conn.execute(f"UPDATE subscriptions SET {', '.join(sets)} WHERE id = ?", params)
         row = conn.execute(
             "SELECT * FROM subscriptions WHERE id = ?", (sub_id,)
@@ -678,29 +740,62 @@ def upsert_listen_subscription(
     has_protected_content: bool = False,
     custom_filter: str = "",
 ) -> dict[str, Any]:
-    """Create or update a persistent 1-minute forward subscription for Bot rules."""
-    existing_list = list_subscriptions(kinds=("forward",), chat_id=str(chat_id))
-    for existing in existing_list:
-        if str(existing["upload_telegram_chat_id"]) == str(upload_telegram_chat_id):
-            updated = update_subscription(
-                existing["id"],
-                {
-                    "enabled": True,
-                    "chat_title": chat_title or existing["chat_title"],
-                    "target_topic_id": int(target_topic_id or 0),
-                    "has_protected_content": bool(has_protected_content),
-                    "filters": {
-                        "media_filter": (existing.get("filters") or {}).get(
-                            "media_filter", MediaFilterPolicy().to_dict()
-                        ),
-                        "custom_filter": custom_filter or "",
-                        "dedup_enabled": True,
-                    },
-                    "next_run_at": time.time(),
-                },
+    """Create or update a persistent 1-minute forward/both subscription atomically."""
+    with state_db.get_db().transaction() as conn:
+        rows = conn.execute(
+            """
+            SELECT * FROM subscriptions
+            WHERE chat_id = ? AND kind IN ('forward', 'both')
+            ORDER BY created_at ASC
+            """,
+            (str(chat_id),),
+        ).fetchall()
+        matched: Optional[dict[str, Any]] = None
+        for row in rows:
+            sub = _sub_from_row(row)
+            if str(sub["upload_telegram_chat_id"]) == str(upload_telegram_chat_id):
+                matched = sub
+                break
+        if matched is not None:
+            raw_filters = matched.get("filters")
+            existing_filters: dict[str, Any] = (
+                raw_filters if isinstance(raw_filters, dict) else {}
             )
-            if updated is not None:
-                return updated
+            new_filters = {
+                "media_filter": existing_filters.get(
+                    "media_filter", MediaFilterPolicy().to_dict()
+                ),
+                "custom_filter": custom_filter or "",
+                "dedup_enabled": bool(existing_filters.get("dedup_enabled", True)),
+            }
+            now = time.time()
+            conn.execute(
+                """
+                UPDATE subscriptions
+                SET enabled = 1,
+                    chat_title = ?,
+                    target_topic_id = ?,
+                    has_protected_content = ?,
+                    filters_json = ?,
+                    next_run_at = ?,
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (
+                    chat_title or matched["chat_title"],
+                    int(target_topic_id or 0),
+                    1 if has_protected_content else 0,
+                    json.dumps(new_filters, ensure_ascii=False),
+                    now,
+                    now,
+                    matched["id"],
+                ),
+            )
+            updated_row = conn.execute(
+                "SELECT * FROM subscriptions WHERE id = ?", (matched["id"],)
+            ).fetchone()
+            if updated_row is not None:
+                return _sub_from_row(updated_row)
 
     return create_subscription(
         {

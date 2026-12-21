@@ -8,6 +8,7 @@ scoped ``file_unique_id`` deduplication state, and downloader tasks.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sqlite3
 import threading
@@ -210,6 +211,27 @@ _MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
 ]
 
 
+def _safe_int(raw: Any, default: int = 0) -> int:
+    """Convert a JSON scalar to int safely without aborting legacy import."""
+    if raw in (None, "") or isinstance(raw, bool):
+        return default
+    try:
+        return int(raw)
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def _safe_float(raw: Any, default: float = 0.0) -> float:
+    """Convert a JSON scalar to finite float safely."""
+    if raw in (None, "") or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+        return val if math.isfinite(val) else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
 def default_db_path() -> str:
     """Return the default SQLite state database location."""
     return os.path.join(os.path.abspath("."), "log", "tmd.db")
@@ -239,40 +261,41 @@ class StateDB:
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA synchronous=NORMAL")
-        conn.execute("PRAGMA busy_timeout=5000")
+        conn.execute("PRAGMA busy_timeout=10000")
         conn.execute("PRAGMA foreign_keys=ON")
         self._run_migrations_locked(conn)
         self._conn = conn
         return conn
 
     def _run_migrations_locked(self, conn: sqlite3.Connection) -> None:
-        """Apply unapplied schema migrations atomically."""
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS schema_migrations (
-                version INTEGER PRIMARY KEY,
-                applied_at REAL NOT NULL
-            )
-            """)
-        applied = {
-            int(row["version"])
-            for row in conn.execute("SELECT version FROM schema_migrations")
-        }
+        """Apply unapplied schema migrations atomically across processes."""
         now = time.time()
-        for version, statements in _MIGRATIONS:
-            if version in applied:
-                continue
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS schema_migrations (
+                    version INTEGER PRIMARY KEY,
+                    applied_at REAL NOT NULL
+                )
+                """)
+            applied = {
+                int(row["version"])
+                for row in conn.execute("SELECT version FROM schema_migrations")
+            }
+            for version, statements in _MIGRATIONS:
+                if version in applied:
+                    continue
                 for stmt in statements:
                     conn.execute(stmt)
                 conn.execute(
                     "INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?)",
                     (version, now),
                 )
-                conn.execute("COMMIT")
-            except Exception:
+            conn.execute("COMMIT")
+        except Exception:
+            if conn.in_transaction:
                 conn.execute("ROLLBACK")
-                raise
+            raise
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -290,7 +313,8 @@ class StateDB:
                 yield conn
                 conn.execute("COMMIT")
             except Exception:
-                conn.execute("ROLLBACK")
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
                 raise
 
     def close(self) -> None:
@@ -401,15 +425,15 @@ class StateDB:
                         str(record.get("source") or "config"),
                         str(record.get("file_name") or ""),
                         str(record.get("file_path") or ""),
-                        max(int(record.get("total_bytes") or 0), 0),
-                        max(int(record.get("downloaded_bytes") or 0), 0),
+                        max(_safe_int(record.get("total_bytes"), 0), 0),
+                        max(_safe_int(record.get("downloaded_bytes"), 0), 0),
                         str(record.get("error") or ""),
                         str(record.get("skip_reason") or ""),
-                        int(record.get("recovery_count") or 0),
-                        float(record.get("created_at") or now),
+                        max(_safe_int(record.get("recovery_count"), 0), 0),
+                        _safe_float(record.get("created_at"), now),
                         record.get("started_at"),
                         record.get("finished_at"),
-                        float(record.get("updated_at") or now),
+                        _safe_float(record.get("updated_at"), now),
                         node_json,
                     ),
                 )

@@ -212,6 +212,8 @@ class TaskNode:
         self.task_source: Optional[str] = None
         self.last_download_error: str = ""
         self.last_skip_reason: str = ""
+        self.download_errors: dict = {}
+        self.skip_reasons: dict = {}
         self._counted_message_ids: set = set()
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}

@@ -123,18 +123,20 @@ def _use_sqlite() -> bool:
 
 
 def _sqlite_db() -> state_db.StateDB:
-    """Return the active StateDB backing task_store."""
-    if _sqlite_path and state_db.get_db().path != _sqlite_path:
-        return state_db.configure_db(_sqlite_path)
+    """Return the active StateDB backing task_store without hijacking global state."""
     return state_db.get_db()
 
 
 def _coerce_id(raw: Any) -> Any:
-    """Restore integer IDs from SQLite TEXT columns when cleanly numeric."""
+    """Restore integer IDs from SQLite TEXT columns when cleanly ASCII numeric."""
     if raw is None or isinstance(raw, (int, float, bool)):
         return raw
     text = str(raw)
-    if text and (text.isdigit() or (text.startswith("-") and text[1:].isdigit())):
+    if (
+        text
+        and text.isascii()
+        and (text.isdigit() or (text.startswith("-") and text[1:].isdigit()))
+    ):
         try:
             return int(text)
         except ValueError:
@@ -192,8 +194,8 @@ def _record_from_row(row: Any) -> dict:
     }
 
 
-def _sqlite_upsert(record: dict) -> None:
-    """Insert or replace one task record in SQLite and trim old history."""
+def _sqlite_upsert(record: dict, *, trim_history: bool = False) -> None:
+    """Insert or replace one task record in SQLite, optionally trimming history."""
     node_json = json.dumps(
         record.get("node") if isinstance(record.get("node"), dict) else {},
         ensure_ascii=False,
@@ -247,7 +249,7 @@ def _sqlite_upsert(record: dict) -> None:
             """,
             (
                 str(record["key"]),
-                str(record.get("chat_id")),
+                "" if record.get("chat_id") is None else str(record.get("chat_id")),
                 (
                     None
                     if record.get("message_id") is None
@@ -281,20 +283,21 @@ def _sqlite_upsert(record: dict) -> None:
                 node_json,
             ),
         )
-        rows = conn.execute(
-            """
-            SELECT key FROM tasks
-            WHERE status IN ('completed', 'failed', 'skipped')
-            ORDER BY COALESCE(finished_at, updated_at) DESC
-            LIMIT -1 OFFSET ?
-            """,
-            (max(int(MAX_HISTORY_TASKS), 0),),
-        ).fetchall()
-        if rows:
-            conn.executemany(
-                "DELETE FROM tasks WHERE key = ?",
-                [(row["key"],) for row in rows],
-            )
+        if trim_history:
+            rows = conn.execute(
+                """
+                SELECT key FROM tasks
+                WHERE status IN ('completed', 'failed', 'skipped')
+                ORDER BY COALESCE(finished_at, updated_at) DESC
+                LIMIT -1 OFFSET ?
+                """,
+                (max(int(MAX_HISTORY_TASKS), 0),),
+            ).fetchall()
+            if rows:
+                conn.executemany(
+                    "DELETE FROM tasks WHERE key = ?",
+                    [(row["key"],) for row in rows],
+                )
 
 
 def _sqlite_get(key: str) -> Optional[dict]:
@@ -606,11 +609,35 @@ def mark_pending(
             task_id=task_id,
             config_key=config_key,
         )
-        if existing and existing.get("status") in UNFINISHED_STATUSES:
+        if existing and existing.get("status") in PROTECTED_RESUME_STATUSES:
             record["created_at"] = existing.get("created_at", record["created_at"])
             record["recovery_count"] = existing.get("recovery_count", 0)
             if not record.get("task_id") and existing.get("task_id"):
                 record["task_id"] = existing["task_id"]
+            for field in (
+                "file_name",
+                "file_path",
+                "file_unique_id",
+                "resume_path",
+                "media_group_id",
+            ):
+                if not record.get(field) and existing.get(field):
+                    record[field] = existing[field]
+            for num_field in ("total_bytes", "downloaded_bytes", "resume_bytes"):
+                existing_val = max(int(existing.get(num_field) or 0), 0)
+                if existing_val > max(int(record.get(num_field) or 0), 0):
+                    record[num_field] = existing_val
+            if record.get("ad_notice") is None and isinstance(
+                existing.get("ad_notice"), dict
+            ):
+                record["ad_notice"] = dict(existing["ad_notice"])
+            existing_node = existing.get("node")
+            if isinstance(existing_node, dict):
+                merged_node = dict(existing_node)
+                for nkey, nval in (record.get("node") or {}).items():
+                    if nval not in (None, ""):
+                        merged_node[nkey] = nval
+                record["node"] = merged_node
         if _use_sqlite():
             _sqlite_upsert(record)
         else:
@@ -755,7 +782,7 @@ def mark_finished(
         if skip_reason is not None:
             record["skip_reason"] = str(skip_reason)
         if _use_sqlite():
-            _sqlite_upsert(record)
+            _sqlite_upsert(record, trim_history=True)
         else:
             _persist_locked()
         return _copy(record)
@@ -806,24 +833,24 @@ def list_tasks(
     chat_id: Optional[Any] = None,
 ) -> List[dict]:
     """Return task records, optionally filtered."""
-    if _use_sqlite():
-        clauses: List[str] = []
-        params: List[Any] = []
-        if status is not None:
-            clauses.append("status = ?")
-            params.append(status)
-        if source is not None:
-            clauses.append("source = ?")
-            params.append(source)
-        if chat_id is not None:
-            clauses.append("chat_id = ?")
-            params.append(str(chat_id))
-        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        sql = f"SELECT * FROM tasks {where} ORDER BY updated_at ASC"
-        with _sqlite_db().connect() as conn:
-            rows = conn.execute(sql, params).fetchall()
-        return [_record_from_row(row) for row in rows]
     with _lock:
+        if _use_sqlite():
+            clauses: List[str] = []
+            params: List[Any] = []
+            if status is not None:
+                clauses.append("status = ?")
+                params.append(status)
+            if source is not None:
+                clauses.append("source = ?")
+                params.append(source)
+            if chat_id is not None:
+                clauses.append("chat_id = ?")
+                params.append(str(chat_id))
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            sql = f"SELECT * FROM tasks {where} ORDER BY updated_at ASC"
+            with _sqlite_db().connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+            return [_record_from_row(row) for row in rows]
         records = list(_load_locked().values())
     result = []
     for record in records:
@@ -844,6 +871,23 @@ def get_unfinished_tasks(
     chat_id: Optional[Any] = None,
 ) -> List[dict]:
     """Return pending/downloading tasks in creation order."""
+    with _lock:
+        if _use_sqlite():
+            clauses = ["status IN ('pending', 'downloading')"]
+            params: List[Any] = []
+            if source is not None:
+                clauses.append("source = ?")
+                params.append(source)
+            if chat_id is not None:
+                clauses.append("chat_id = ?")
+                params.append(str(chat_id))
+            sql = (
+                f"SELECT * FROM tasks WHERE {' AND '.join(clauses)} "
+                "ORDER BY created_at ASC, key ASC"
+            )
+            with _sqlite_db().connect() as conn:
+                rows = conn.execute(sql, params).fetchall()
+            return [_record_from_row(row) for row in rows]
     records = [
         record
         for record in list_tasks(source=source, chat_id=chat_id)
@@ -978,31 +1022,102 @@ def update_resume_progress(
     file_unique_id: str = "",
     ad_notice: Optional[dict] = None,
 ) -> None:
-    """Persist resumable ``.resume.part`` metadata during active transfers."""
+    """Persist resumable ``.resume.part`` metadata without rewriting full JSON."""
     now = time.time()
+    safe_bytes = max(int(resume_bytes or 0), 0)
+    safe_path = str(resume_path or "")
+    key = _task_key(chat_id, message_id)
+    if _use_sqlite():
+        assignments = [
+            "resume_path = ?",
+            "resume_bytes = ?",
+            "downloaded_bytes = MAX(downloaded_bytes, ?)",
+            "updated_at = ?",
+        ]
+        params: List[Any] = [safe_path, safe_bytes, safe_bytes, now]
+        if file_unique_id:
+            assignments.append("file_unique_id = ?")
+            params.append(str(file_unique_id))
+        if ad_notice is not None:
+            assignments.append("ad_notice_json = ?")
+            params.append(
+                json.dumps(ad_notice, ensure_ascii=False, default=str)
+                if isinstance(ad_notice, dict)
+                else ""
+            )
+        params.append(key)
+        sql = f"UPDATE tasks SET {', '.join(assignments)} WHERE key = ?"
+        with _sqlite_db().transaction() as conn:
+            conn.execute(sql, params)
+        return
     with _lock:
-        key = _task_key(chat_id, message_id)
-        if _use_sqlite():
-            record = _sqlite_get(key)
-        else:
-            tasks = _load_locked()
-            record = tasks.get(key)
+        tasks = _load_locked()
+        record = tasks.get(key)
         if record is None:
             return
-        record["resume_path"] = str(resume_path or "")
-        record["resume_bytes"] = max(int(resume_bytes or 0), 0)
+        record["resume_path"] = safe_path
+        record["resume_bytes"] = safe_bytes
         record["downloaded_bytes"] = max(
-            int(record.get("downloaded_bytes") or 0), record["resume_bytes"]
+            int(record.get("downloaded_bytes") or 0), safe_bytes
         )
         if file_unique_id:
             record["file_unique_id"] = str(file_unique_id)
         if ad_notice is not None:
             record["ad_notice"] = ad_notice
         record["updated_at"] = now
-        if _use_sqlite():
-            _sqlite_upsert(record)
+        _persist_locked()
+
+
+def get_live_snapshot_records() -> tuple[List[dict], List[dict]]:
+    """Return ``(active_records, light_other_rows)`` without parsing history JSON."""
+    if _use_sqlite():
+        with _sqlite_db().connect() as conn:
+            active_rows = conn.execute(
+                "SELECT * FROM tasks WHERE status IN ('pending', 'downloading')"
+            ).fetchall()
+            other_rows = conn.execute("""
+                SELECT key, status, downloaded_bytes, resume_bytes, updated_at
+                FROM tasks
+                WHERE status NOT IN ('pending', 'downloading')
+                """).fetchall()
+        return (
+            [_record_from_row(row) for row in active_rows],
+            [
+                {
+                    "key": str(row["key"]),
+                    "status": str(row["status"]),
+                    "downloaded_bytes": max(
+                        int(row["downloaded_bytes"] or 0),
+                        int(row["resume_bytes"] or 0),
+                    ),
+                    "updated_at": row["updated_at"],
+                }
+                for row in other_rows
+            ],
+        )
+    with _lock:
+        records = list(_load_locked().values())
+    active_recs: List[dict] = []
+    other_recs: List[dict] = []
+    for record in records:
+        if record.get("status") in UNFINISHED_STATUSES:
+            active_recs.append(_copy(record))
         else:
-            _persist_locked()
+            other_recs.append(
+                {
+                    "key": str(
+                        record.get("key")
+                        or _task_key(record.get("chat_id"), record.get("message_id"))
+                    ),
+                    "status": str(record.get("status") or ""),
+                    "downloaded_bytes": max(
+                        int(record.get("downloaded_bytes") or 0),
+                        int(record.get("resume_bytes") or 0),
+                    ),
+                    "updated_at": record.get("updated_at"),
+                }
+            )
+    return active_recs, other_recs
 
 
 def set_task_ad_notice(chat_id: Any, message_id: Any, ad_notice: dict) -> None:

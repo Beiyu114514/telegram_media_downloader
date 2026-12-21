@@ -343,7 +343,7 @@ async function clearFilter(): Promise<void> {
           <div v-else class="divide-y">
             <div
               v-for="rule in listenRules"
-              :key="rule.chat_id"
+              :key="rule.sub_id || rule.chat_id"
               class="flex items-start justify-between gap-3 px-5 py-3.5"
             >
               <div class="min-w-0 flex-1 space-y-1">
@@ -372,9 +372,9 @@ async function clearFilter(): Promise<void> {
                 size="icon-sm"
                 type="button"
                 class="text-destructive hover:bg-destructive/10 hover:text-destructive"
-                :disabled="!!botBusyIds[`listen:${rule.chat_id}`]"
+                :disabled="!!botBusyIds[`listen:${rule.sub_id || rule.chat_id}`]"
                 :aria-label="t('chats.action_stop')"
-                @click="triggerStopListenRule(rule.chat_id)"
+                @click="triggerStopListenRule(rule.sub_id || rule.chat_id)"
               >
                 <Square class="size-3.5" />
               </Button>

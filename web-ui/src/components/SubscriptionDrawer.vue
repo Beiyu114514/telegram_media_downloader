@@ -19,6 +19,7 @@ import {
 } from '../api/client'
 import { t } from '../i18n'
 import type {
+  AdAction,
   AdMode,
   FilterPresetsResponse,
   InitialSyncMode,
@@ -62,6 +63,7 @@ const form = reactive({
   presets: [] as string[],
   exclude_exts: '',
   ad_mode: 'balanced' as AdMode,
+  ad_action: 'skip' as AdAction,
   custom_filter: '',
   dedup_enabled: true,
   re_download_if_deleted: false,
@@ -101,6 +103,7 @@ watch(
       form.presets = [...(item.filters?.media_filter?.presets || [])]
       form.exclude_exts = (item.filters?.media_filter?.exclude_exts || []).join(', ')
       form.ad_mode = item.ad_policy?.mode || 'balanced'
+      form.ad_action = item.ad_policy?.action || 'skip'
       form.custom_filter = item.filters?.custom_filter || ''
       form.dedup_enabled = item.filters?.dedup_enabled !== false
       form.re_download_if_deleted = item.re_download_if_deleted
@@ -126,6 +129,7 @@ watch(
       form.presets = []
       form.exclude_exts = ''
       form.ad_mode = 'balanced'
+      form.ad_action = 'skip'
       form.custom_filter = ''
       form.dedup_enabled = true
       form.re_download_if_deleted = false
@@ -140,9 +144,10 @@ watch(
 
 function buildSchedule(): ScheduleSpec {
   if (form.schedule_type === 'interval') {
+    const rawMin = Number(form.interval_minutes)
     return {
       type: 'interval',
-      interval_minutes: Number(form.interval_minutes) || 30,
+      interval_minutes: Number.isFinite(rawMin) ? rawMin : 30,
       timezone: form.timezone.trim() || 'UTC',
     }
   }
@@ -160,13 +165,18 @@ function buildSchedule(): ScheduleSpec {
   }
 }
 
+let cronReqId = 0
+
 async function checkSchedule(): Promise<void> {
+  const reqId = ++cronReqId
   cronError.value = ''
   nextRuns.value = []
   try {
     const res = await validateCron(buildSchedule())
+    if (reqId !== cronReqId) return
     nextRuns.value = res.next_runs.map((run) => run.iso)
   } catch (err) {
+    if (reqId !== cronReqId) return
     cronError.value =
       err instanceof ApiError
         ? Object.values(err.fields || {})[0] || err.message
@@ -202,6 +212,9 @@ async function save(): Promise<void> {
   }
   errorMessage.value = ''
   saving.value = true
+  const targetId = props.editing?.id ?? null
+  const baseMedia = props.editing?.filters?.media_filter ?? {}
+  const baseAd = props.editing?.ad_policy ?? {}
   const payload: SubscriptionPayload = {
     name: form.name.trim() || form.chat_id.trim(),
     kind: form.kind,
@@ -216,7 +229,9 @@ async function save(): Promise<void> {
     include_album: form.include_album,
     schedule: buildSchedule(),
     filters: {
+      ...(props.editing?.filters ?? {}),
       media_filter: {
+        ...baseMedia,
         presets: form.presets,
         exclude_exts: parseList(form.exclude_exts),
       },
@@ -224,8 +239,9 @@ async function save(): Promise<void> {
       dedup_enabled: form.dedup_enabled,
     },
     ad_policy: {
+      ...baseAd,
       mode: form.ad_mode,
-      action: 'skip',
+      action: form.ad_action,
     },
     initial_sync: form.initial_sync,
     initial_lookback: form.initial_lookback.trim(),
@@ -234,14 +250,16 @@ async function save(): Promise<void> {
     run_now: props.editing ? undefined : form.run_now,
   }
   try {
-    if (props.editing) {
-      await updateSubscription(props.editing.id, payload)
+    if (targetId) {
+      await updateSubscription(targetId, payload)
     } else {
       await createSubscription(payload)
     }
+    if ((props.editing?.id ?? null) !== targetId || !props.open) return
     emit('saved')
     emit('close')
   } catch (err) {
+    if ((props.editing?.id ?? null) !== targetId) return
     errorMessage.value =
       err instanceof ApiError
         ? Object.values(err.fields || {})[0] || err.message
@@ -321,6 +339,7 @@ async function save(): Promise<void> {
         <div class="grid gap-3 sm:grid-cols-3">
           <select
             v-model="form.schedule_type"
+            :aria-label="t('sync.schedule')"
             class="h-9 rounded-md border bg-background px-3 text-sm"
           >
             <option value="cron">Cron (5-field)</option>
@@ -331,6 +350,7 @@ async function save(): Promise<void> {
           <Input
             v-if="form.schedule_type === 'cron'"
             v-model="form.cron_expr"
+            :aria-label="t('sync.schedule')"
             class="font-mono text-xs"
             placeholder="*/30 * * * *"
           />
@@ -340,16 +360,23 @@ async function save(): Promise<void> {
             type="number"
             min="1"
             max="10080"
+            :aria-label="t('sync.schedule')"
             class="font-mono"
           />
           <Input
             v-else
             v-model="form.time_of_day"
             type="time"
+            :aria-label="t('sync.schedule')"
             class="font-mono"
           />
 
-          <Input v-model="form.timezone" class="font-mono text-xs" placeholder="Asia/Shanghai" />
+          <Input
+            v-model="form.timezone"
+            :aria-label="t('sync.timezone')"
+            class="font-mono text-xs"
+            placeholder="Asia/Shanghai"
+          />
         </div>
 
         <p v-if="cronError" class="text-xs text-destructive">{{ cronError }}</p>
@@ -375,6 +402,17 @@ async function save(): Promise<void> {
             <option value="lenient">lenient (≥6)</option>
             <option value="strict">strict (≥2)</option>
             <option value="off">off</option>
+          </select>
+        </div>
+        <div class="grid gap-2">
+          <Label for="sub-ad-action">{{ t('config.ad_action') }}</Label>
+          <select
+            id="sub-ad-action"
+            v-model="form.ad_action"
+            class="h-9 rounded-md border bg-background px-3 text-sm"
+          >
+            <option value="skip">{{ t('config.ad_action_skip') }}</option>
+            <option value="strip">{{ t('config.ad_action_strip') }}</option>
           </select>
         </div>
       </div>
