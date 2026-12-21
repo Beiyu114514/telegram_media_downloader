@@ -1,5 +1,4 @@
 """send media group"""
-import logging
 import os
 import re
 from datetime import datetime
@@ -8,8 +7,6 @@ from typing import Callable, List, Optional, Union
 import pyrogram
 from pyrogram import raw, types, utils
 from pyrogram.file_id import FileType
-
-log = logging.getLogger(__name__)
 
 # pylint: disable = R0915, R0902, R0912
 async def cache_media(
@@ -110,7 +107,7 @@ async def cache_media(
                             thumb=await client.save_file(media_obj.thumb),
                             mime_type=client.guess_mime_type(media_obj.media)
                             or "video/mp4",
-                            nosound_video=True,
+                            nosound_video=bool(getattr(media_obj, "no_sound", False)),
                             attributes=[
                                 raw.types.DocumentAttributeVideo(
                                     supports_streaming=media_obj.supports_streaming
@@ -165,10 +162,10 @@ async def cache_media(
                         ),
                         thumb=await client.save_file(media_obj.thumb),
                         mime_type=client.guess_mime_type(
-                            getattr(media_obj.media, "name", "video.mp4")
+                            getattr(media_obj.media, "name", None) or "video.mp4"
                         )
                         or "video/mp4",
-                        nosound_video=True,
+                        nosound_video=bool(getattr(media_obj, "no_sound", False)),
                         attributes=[
                             raw.types.DocumentAttributeVideo(
                                 supports_streaming=media_obj.supports_streaming or None,
@@ -177,7 +174,8 @@ async def cache_media(
                                 h=media_obj.height,
                             ),
                             raw.types.DocumentAttributeFilename(
-                                file_name=getattr(media_obj.media, "name", "video.mp4")
+                                file_name=getattr(media_obj.media, "name", None)
+                                or "video.mp4"
                             ),
                         ],
                     ),
@@ -252,7 +250,7 @@ async def cache_media(
                     peer=await client.resolve_peer(chat_id),
                     media=raw.types.InputMediaUploadedDocument(
                         mime_type=client.guess_mime_type(
-                            getattr(media_obj.media, "name", "audio.mp3")
+                            getattr(media_obj.media, "name", None) or "audio.mp3"
                         )
                         or "audio/mpeg",
                         file=await client.save_file(
@@ -268,7 +266,8 @@ async def cache_media(
                                 title=media_obj.title,
                             ),
                             raw.types.DocumentAttributeFilename(
-                                file_name=getattr(media_obj.media, "name", "audio.mp3")
+                                file_name=getattr(media_obj.media, "name", None)
+                                or "audio.mp3"
                             ),
                         ],
                     ),
@@ -338,7 +337,7 @@ async def cache_media(
                     peer=await client.resolve_peer(chat_id),
                     media=raw.types.InputMediaUploadedDocument(
                         mime_type=client.guess_mime_type(
-                            getattr(media_obj.media, "name", "file.zip")
+                            getattr(media_obj.media, "name", None) or "file.zip"
                         )
                         or "application/zip",
                         file=await client.save_file(
@@ -349,7 +348,8 @@ async def cache_media(
                         thumb=await client.save_file(media_obj.thumb),
                         attributes=[
                             raw.types.DocumentAttributeFilename(
-                                file_name=getattr(media_obj.media, "name", "file.zip")
+                                file_name=getattr(media_obj.media, "name", None)
+                                or "file.zip"
                             )
                         ],
                     ),
@@ -363,20 +363,112 @@ async def cache_media(
                     file_reference=media.document.file_reference,
                 )
             )
+    elif isinstance(media_obj, types.InputMediaAnimation):
+        if isinstance(media_obj.media, str):
+            if os.path.isfile(media_obj.media):
+                media = await client.invoke(
+                    raw.functions.messages.UploadMedia(
+                        peer=await client.resolve_peer(chat_id),
+                        media=raw.types.InputMediaUploadedDocument(
+                            file=await client.save_file(
+                                media_obj.media,
+                                progress=progress,
+                                progress_args=progress_args,
+                            ),
+                            thumb=await client.save_file(media_obj.thumb),
+                            mime_type=client.guess_mime_type(media_obj.media)
+                            or "video/mp4",
+                            attributes=[
+                                raw.types.DocumentAttributeAnimated(),
+                                raw.types.DocumentAttributeVideo(
+                                    supports_streaming=True,
+                                    duration=media_obj.duration or 0,
+                                    w=media_obj.width or 0,
+                                    h=media_obj.height or 0,
+                                ),
+                                raw.types.DocumentAttributeFilename(
+                                    file_name=os.path.basename(media_obj.media)
+                                ),
+                            ],
+                        ),
+                    )
+                )
+                media = raw.types.InputMediaDocument(
+                    id=raw.types.InputDocument(
+                        id=media.document.id,
+                        access_hash=media.document.access_hash,
+                        file_reference=media.document.file_reference,
+                    )
+                )
+            elif re.match("^https?://", media_obj.media):
+                media = await client.invoke(
+                    raw.functions.messages.UploadMedia(
+                        peer=await client.resolve_peer(chat_id),
+                        media=raw.types.InputMediaDocumentExternal(url=media_obj.media),
+                    )
+                )
+                media = raw.types.InputMediaDocument(
+                    id=raw.types.InputDocument(
+                        id=media.document.id,
+                        access_hash=media.document.access_hash,
+                        file_reference=media.document.file_reference,
+                    )
+                )
+            else:
+                media = utils.get_input_media_from_file_id(
+                    media_obj.media, FileType.ANIMATION
+                )
+        else:
+            file_name = getattr(media_obj.media, "name", None) or "animation.mp4"
+            media = await client.invoke(
+                raw.functions.messages.UploadMedia(
+                    peer=await client.resolve_peer(chat_id),
+                    media=raw.types.InputMediaUploadedDocument(
+                        file=await client.save_file(
+                            media_obj.media,
+                            progress=progress,
+                            progress_args=progress_args,
+                        ),
+                        thumb=await client.save_file(media_obj.thumb),
+                        mime_type=client.guess_mime_type(file_name) or "video/mp4",
+                        attributes=[
+                            raw.types.DocumentAttributeAnimated(),
+                            raw.types.DocumentAttributeVideo(
+                                supports_streaming=True,
+                                duration=media_obj.duration or 0,
+                                w=media_obj.width or 0,
+                                h=media_obj.height or 0,
+                            ),
+                            raw.types.DocumentAttributeFilename(file_name=file_name),
+                        ],
+                    ),
+                )
+            )
+            media = raw.types.InputMediaDocument(
+                id=raw.types.InputDocument(
+                    id=media.document.id,
+                    access_hash=media.document.access_hash,
+                    file_reference=media.document.file_reference,
+                )
+            )
     else:
         raise ValueError(
             f"{media_obj.__class__.__name__}"
             " is not a supported type for send_media_group"
         )
 
+    caption_text = media_obj.caption if media_obj.caption is not None else ""
+    parsed = await utils.parse_text_entities(
+        client,
+        caption_text,
+        getattr(media_obj, "parse_mode", None),
+        getattr(media_obj, "caption_entities", None),
+    )
+
     return raw.types.InputSingleMedia(
         media=media,
         random_id=client.rnd_id(),
-        **await client.parser.parse(
-            media_obj.caption
-            if media_obj.caption and media_obj.caption != "None"
-            else ""
-        ),
+        **parsed,
     )
 
 
@@ -423,7 +515,7 @@ async def send_media_group_v2(
             schedule_date=utils.datetime_to_timestamp(schedule_date),
             invert_media=show_above_text,
         ),
-        sleep_threshold=60,
+        sleep_threshold=0,
     )
 
     return await utils.parse_messages(

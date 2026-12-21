@@ -7,7 +7,6 @@ const STORAGE_KEY = 'tmd-locale'
 const messages: Record<Locale, Record<string, string>> = {
   zh: {
     loading: '加载中…',
-    'app.title': 'Telegram Media Downloader',
     'login.subtitle': '请输入访问密码',
     'login.placeholder': '访问密码',
     'login.label': '访问密码',
@@ -76,6 +75,7 @@ const messages: Record<Locale, Record<string, string>> = {
     'error.generic': '请求失败，请稍后重试',
     'error.control': '操作失败，请稍后重试',
     'error.load': '加载失败，请稍后重试',
+    'error.remote_auth_required': '远程操作需要先在 config.yaml 中配置 web_login_secret 并登录',
     'error.dismiss': '关闭',
     'nav.downloads': '下载',
     'nav.settings': '配置',
@@ -134,7 +134,7 @@ const messages: Record<Locale, Record<string, string>> = {
     'config.err_save_path': '保存路径不能为空',
     'config.err_media_types': '至少选择一种媒体类型',
     'config.err_file_name_prefix': '至少选择一个文件名前缀',
-    'config.err_date_format': '日期格式不能为空，且不能包含 / 或 \\',
+    'config.err_date_format': '日期格式不能为空，且不能包含 /、\\ 或 ..',
     'config.err_max_download_task': '请输入 1-100 的整数',
     'config.err_max_concurrent_chats': '请输入 0-1000 的整数',
     'option.media_types.audio': '音频',
@@ -165,7 +165,6 @@ const messages: Record<Locale, Record<string, string>> = {
   },
   en: {
     loading: 'Loading…',
-    'app.title': 'Telegram Media Downloader',
     'login.subtitle': 'Enter your access password',
     'login.placeholder': 'Access password',
     'login.label': 'Access password',
@@ -234,6 +233,7 @@ const messages: Record<Locale, Record<string, string>> = {
     'error.generic': 'Request failed. Please try again.',
     'error.control': 'Action failed. Please try again.',
     'error.load': 'Failed to load. Please try again.',
+    'error.remote_auth_required': 'Configure web_login_secret in config.yaml and sign in to modify settings remotely.',
     'error.dismiss': 'Dismiss',
     'nav.downloads': 'Downloads',
     'nav.settings': 'Settings',
@@ -292,7 +292,7 @@ const messages: Record<Locale, Record<string, string>> = {
     'config.err_save_path': 'Save path is required',
     'config.err_media_types': 'Select at least one media type',
     'config.err_file_name_prefix': 'Select at least one file name prefix',
-    'config.err_date_format': 'Date format is required and cannot contain / or \\',
+    'config.err_date_format': 'Date format is required and cannot contain /, \\, or ..',
     'config.err_max_download_task': 'Enter an integer between 1 and 100',
     'config.err_max_concurrent_chats': 'Enter an integer between 0 and 1000',
     'option.media_types.audio': 'Audio',
@@ -337,6 +337,9 @@ function detectLocale(): Locale {
 }
 
 export const locale = ref<Locale>(detectLocale())
+if (typeof document !== 'undefined') {
+  document.documentElement.lang = locale.value === 'zh' ? 'zh-CN' : 'en'
+}
 
 export function t(key: string, params?: Record<string, string | number>): string {
   const table = messages[locale.value] ?? messages.en

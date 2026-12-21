@@ -25,7 +25,6 @@ import {
   SelectTrigger,
   SelectValue,
 } from '@/components/ui/select'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { t } from '../i18n'
 import { useDownloadStore } from '../stores/downloads'
 import EmptyState from './EmptyState.vue'
@@ -63,14 +62,28 @@ const loading = computed(() =>
 )
 
 watch(
-  () => [query.search, query.sort, query.order],
+  () => query.search,
   () => {
     query.page = 1
     if (query.tab === 'done') {
       if (searchTimer) clearTimeout(searchTimer)
       searchTimer = setTimeout(() => {
-        void loadDone()
+        if (query.tab === 'done') void loadDone()
       }, 250)
+    }
+  },
+)
+
+watch(
+  () => [query.sort, query.order],
+  () => {
+    query.page = 1
+    if (searchTimer) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
+    if (query.tab === 'done') {
+      void loadDone()
     }
   },
 )
@@ -81,6 +94,10 @@ onBeforeUnmount(() => {
 
 function onTabChange(value: unknown): void {
   if (value === 'active' || value === 'done') {
+    if (searchTimer) {
+      clearTimeout(searchTimer)
+      searchTimer = null
+    }
     setTab(value)
   }
 }
@@ -109,35 +126,49 @@ async function doRefresh(): Promise<void> {
 <template>
   <Card class="gap-0 overflow-hidden py-0">
     <div class="flex flex-wrap items-center justify-between gap-3 border-b px-6 py-4">
-      <Tabs
-        :model-value="query.tab"
-        class="w-fit"
-        @update:model-value="onTabChange"
+      <div
+        class="inline-flex w-fit items-center gap-1 rounded-lg bg-muted p-1 text-muted-foreground"
+        role="group"
+        :aria-label="`${t('tabs.active')} / ${t('tabs.done')}`"
       >
-        <TabsList>
-          <TabsTrigger value="active" class="gap-1.5">
-            <Download class="size-4" />
-            {{ t('tabs.active') }}
-            <Badge variant="secondary" class="ml-1 h-5 rounded-full px-1.5 font-mono text-[10px] tabular-nums">
-              {{ activeTotal }}
-            </Badge>
-          </TabsTrigger>
-          <TabsTrigger value="done" class="gap-1.5">
-            <CircleCheck class="size-4" />
-            {{ t('tabs.done') }}
-            <Badge variant="secondary" class="ml-1 h-5 rounded-full px-1.5 font-mono text-[10px] tabular-nums">
-              {{ doneTotal }}
-            </Badge>
-          </TabsTrigger>
-        </TabsList>
-      </Tabs>
+        <Button
+          :variant="query.tab === 'active' ? 'secondary' : 'ghost'"
+          size="sm"
+          class="gap-1.5"
+          :class="query.tab === 'active' ? 'bg-background text-foreground shadow-sm hover:bg-background' : ''"
+          type="button"
+          :aria-pressed="query.tab === 'active'"
+          @click="onTabChange('active')"
+        >
+          <Download class="size-4" />
+          {{ t('tabs.active') }}
+          <Badge variant="secondary" class="ml-1 h-5 rounded-full px-1.5 font-mono text-[10px] tabular-nums">
+            {{ activeTotal }}
+          </Badge>
+        </Button>
+        <Button
+          :variant="query.tab === 'done' ? 'secondary' : 'ghost'"
+          size="sm"
+          class="gap-1.5"
+          :class="query.tab === 'done' ? 'bg-background text-foreground shadow-sm hover:bg-background' : ''"
+          type="button"
+          :aria-pressed="query.tab === 'done'"
+          @click="onTabChange('done')"
+        >
+          <CircleCheck class="size-4" />
+          {{ t('tabs.done') }}
+          <Badge variant="secondary" class="ml-1 h-5 rounded-full px-1.5 font-mono text-[10px] tabular-nums">
+            {{ doneTotal }}
+          </Badge>
+        </Button>
+      </div>
 
       <div class="flex flex-wrap items-center gap-2">
         <div class="relative w-full sm:w-[330px]">
           <Search class="pointer-events-none absolute left-2.5 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
           <Input
             v-model="query.search"
-            type="search"
+            type="text"
             class="pr-8 pl-8"
             :placeholder="t('toolbar.search')"
             :aria-label="t('toolbar.search')"
@@ -191,6 +222,7 @@ async function doRefresh(): Promise<void> {
           variant="outline"
           size="icon"
           type="button"
+          :disabled="loading"
           :title="t('toolbar.refresh')"
           :aria-label="t('toolbar.refresh')"
           @click="doRefresh"
@@ -214,12 +246,16 @@ async function doRefresh(): Promise<void> {
             <span>{{ t('loading') }}</span>
           </div>
           <TaskTable v-else-if="done.items.length" :tasks="done.items" />
+          <Alert v-else-if="done.error" variant="destructive" class="m-4">
+            <TriangleExclamationPoint class="size-4" />
+            <AlertDescription>{{ t(done.error) }}</AlertDescription>
+          </Alert>
           <EmptyState v-else-if="query.search" kind="search" />
           <EmptyState v-else kind="done" />
 
-          <Alert v-if="done.error" variant="destructive" class="m-4">
+          <Alert v-if="done.error && done.items.length" variant="destructive" class="m-4">
             <TriangleExclamationPoint class="size-4" />
-            <AlertDescription>{{ done.error }}</AlertDescription>
+            <AlertDescription>{{ t(done.error) }}</AlertDescription>
           </Alert>
 
           <div v-if="done.totalPages > 1" class="flex flex-wrap items-center justify-between gap-3 border-t px-6 py-3">

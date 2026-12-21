@@ -31,15 +31,20 @@ _waited_cooldown: contextvars.ContextVar[float] = contextvars.ContextVar(
 )
 
 
+def _safe_float(raw: object, default: float = 0.0) -> float:
+    try:
+        value = float(raw or 0)
+    except (TypeError, ValueError):
+        return default
+    return value if math.isfinite(value) else default
+
+
 def record_flood_wait(seconds: float, now: Optional[float] = None) -> float:
     """Record a FloodWait and extend the global cooldown window."""
     # pylint: disable=global-statement
     global _cooldown_until
-    try:
-        value = max(float(seconds or 0), 0.0)
-    except (TypeError, ValueError):
-        value = 0.0
-    current = time.time() if now is None else float(now)
+    value = max(_safe_float(seconds, 0.0), 0.0)
+    current = time.monotonic() if now is None else _safe_float(now, time.monotonic())
     with _lock:
         _cooldown_until = max(_cooldown_until, current + value)
         return _cooldown_until
@@ -47,7 +52,7 @@ def record_flood_wait(seconds: float, now: Optional[float] = None) -> float:
 
 def get_cooldown_remaining(now: Optional[float] = None) -> float:
     """Seconds left in the current global FloodWait cooldown."""
-    current = time.time() if now is None else float(now)
+    current = time.monotonic() if now is None else _safe_float(now, time.monotonic())
     with _lock:
         return max(0.0, _cooldown_until - current)
 
@@ -76,7 +81,7 @@ async def sleep_with_stop(seconds: float, node=None) -> bool:
 
     Returns ``True`` when the full wait elapsed, ``False`` when stopped.
     """
-    remaining = max(float(seconds or 0), 0.0)
+    remaining = max(_safe_float(seconds, 0.0), 0.0)
     if remaining <= 0:
         return not _is_stopped(node)
     # Sleep in short slices so stop requests (pause/stop) are honored quickly.
@@ -96,11 +101,11 @@ async def wait_for_cooldown(node=None, sleep_func=None) -> bool:
     Returns ``True`` when the wait completed (or no wait was needed) and
     ``False`` when ``node`` was stopped while waiting.
     """
-    current = time.time()
+    current = time.monotonic()
     with _lock:
         cooldown_until = _cooldown_until
     remaining = cooldown_until - current
-    if remaining <= 0:
+    if not math.isfinite(remaining) or remaining <= 0:
         return not _is_stopped(node)
     if _waited_cooldown.get() == cooldown_until:
         # This context already waited out the same cooldown window.

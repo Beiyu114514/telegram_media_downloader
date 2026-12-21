@@ -67,6 +67,9 @@ class PolishTestCase(unittest.TestCase):
         app.chat_download_config = {123: ChatDownloadConfig()}
         node = TaskNode(123, config_key="missing")
         app.set_download_id(node, 1, DownloadStatus.SkipDownload)
+        self.assertEqual(app.chat_download_config[123].last_read_message_id, 0)
+        node_default = TaskNode(123)
+        app.set_download_id(node_default, 1, DownloadStatus.SkipDownload)
         self.assertEqual(app.chat_download_config[123].last_read_message_id, 1)
 
     def test_bot_misc_branches(self):

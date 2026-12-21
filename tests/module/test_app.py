@@ -61,15 +61,15 @@ class AppTestCase(unittest.TestCase):
             app.app_data["chat"][0]["ids_to_retry"],
         )
 
-    @mock.patch("__main__.__builtins__.open", new_callable=mock.mock_open)
-    @mock.patch("module.app.yaml", autospec=True)
-    def test_update_config(self, mock_yaml, mock_open):
+    @mock.patch("module.app._atomic_dump_yaml")
+    def test_update_config(self, mock_atomic_dump):
         app = Application("", "")
         app.config_file = "config_test.yaml"
         app.app_data_file = "data_test.yaml"
         app.config["chat"] = [{"chat_id": 123, "last_read_message_id": 0}]
         app.update_config()
-        mock_open.assert_called_with("data_test.yaml", "w", encoding="utf-8")
+        mock_atomic_dump.assert_any_call("config_test.yaml", app.config)
+        mock_atomic_dump.assert_any_call("data_test.yaml", app.app_data)
 
 
 class TopicAndProgressTestCase(unittest.TestCase):

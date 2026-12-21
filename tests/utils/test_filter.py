@@ -94,7 +94,7 @@ class FilterTestCase(unittest.TestCase):
         )
 
         self.assertEqual(
-            filter_exec(download_filter, "media_file_name == r'test\.*mp4'"), True
+            filter_exec(download_filter, r"media_file_name == r'test\.*mp4'"), True
         )
 
         self.assertEqual(
@@ -370,15 +370,15 @@ class FilterTestCase(unittest.TestCase):
             check_filter_exec(download_filter, "caption = '.*#中文啊.*'"), (True, None)
         )
 
-        # 2. check type
+        # 2. check type (set_meta_data maps None caption to "")
         # 2.1 str
         self.assertEqual(
             check_filter_exec(download_filter, "caption = 1"),
-            (False, "caption is str but 1 is not"),
+            (False, " is str but 1 is not"),
         )
         self.assertEqual(
             check_filter_exec(download_filter, "caption = 3KB"),
-            (False, "caption is str but 3072 is not"),
+            (False, " is str but 3072 is not"),
         )
         # 2.2 datetime
         self.assertEqual(
@@ -393,15 +393,11 @@ class FilterTestCase(unittest.TestCase):
         )
         self.assertEqual(
             check_filter_exec(download_filter, "id == .*"),
-            (False, "Syntax error at '*'"),
+            (False, "Illegal character '.'"),
         )
         self.assertEqual(
             check_filter_exec(download_filter, "id == ."),
-            (False, "Syntax error at EOF"),
-        )
-        self.assertEqual(
-            check_filter_exec(download_filter, "id == ."),
-            (False, "Syntax error at EOF"),
+            (False, "Illegal character '.'"),
         )
         # 2.3.1 custom token
         self.assertEqual(

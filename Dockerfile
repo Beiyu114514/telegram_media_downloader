@@ -7,11 +7,7 @@ RUN apk add --no-cache --virtual .build-deps gcc musl-dev
 
 # Install python deps
 COPY requirements.txt /app/
-RUN pip install --no-cache-dir \
-    --trusted-host pypi.org \
-    --trusted-host files.pythonhosted.org \
-    --trusted-host pypi.python.org \
-    -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt
 
 # Install rclone (runtime binary)
 RUN apk add --no-cache rclone
@@ -29,7 +25,12 @@ COPY --from=build /usr/local/lib/python3.11/site-packages /usr/local/lib/python3
 # Copy rclone to the path expected by the app (matches code default: ./rclone/rclone)
 COPY --from=build /usr/bin/rclone /app/rclone/rclone
 
-# Copy app source code
-COPY . /app
+# Copy app source code and run as non-root user
+RUN adduser -D -u 1000 tdl \
+    && mkdir -p /app/downloads /app/log /app/sessions
+COPY --chown=tdl:tdl . /app
+RUN chown -R tdl:tdl /app/rclone
+
+USER tdl
 
 CMD ["python", "media_downloader.py"]

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { nextTick, onMounted, ref } from 'vue'
 import {
   Download,
   Languages,
@@ -40,12 +40,14 @@ async function submit(): Promise<void> {
   if (signingIn.value) return
   if (!password.value) {
     loginError.value = 'login.no_password'
+    await nextTick()
     focusPassword()
     return
   }
   const ok = await login(password.value)
   if (!ok) {
     password.value = ''
+    await nextTick()
     focusPassword()
   }
 }
@@ -109,11 +111,13 @@ onMounted(() => {
                 class="pl-9"
                 :placeholder="t('login.placeholder')"
                 :disabled="signingIn"
+                :aria-invalid="Boolean(loginError) || undefined"
+                :aria-describedby="loginError ? 'login-error' : undefined"
               />
             </div>
           </div>
 
-          <Alert v-if="loginError" variant="destructive" class="py-2">
+          <Alert v-if="loginError" id="login-error" variant="destructive" class="py-2">
             <TriangleExclamationPoint class="size-4" />
             <AlertDescription class="text-sm">{{ t(loginError) }}</AlertDescription>
           </Alert>

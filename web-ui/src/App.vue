@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { onMounted } from 'vue'
-import { LoaderCircle, TriangleExclamationPoint, X } from '@lucide/vue'
+import { onMounted, onUnmounted } from 'vue'
+import { LoaderCircle, RefreshCw, TriangleExclamationPoint, X } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from '@/components/ui/card'
 import { t } from './i18n'
 import AppShell from './components/AppShell.vue'
 import LoginView from './components/LoginView.vue'
@@ -14,10 +15,15 @@ const {
   error,
   dismissError,
   bootstrap,
+  stopLive,
 } = useDownloadStore()
 
 onMounted(() => {
   void bootstrap()
+})
+
+onUnmounted(() => {
+  stopLive()
 })
 </script>
 
@@ -31,7 +37,25 @@ onMounted(() => {
       <p class="text-sm">{{ t('loading') }}</p>
     </div>
 
-    <template v-else-if="meta?.auth_required && !authenticated">
+    <div
+      v-else-if="!meta"
+      class="flex min-h-screen items-center justify-center px-4"
+    >
+      <Card class="w-full max-w-sm">
+        <CardHeader class="gap-1.5 text-center">
+          <CardTitle class="text-lg">Telegram Media Downloader</CardTitle>
+          <CardDescription>{{ error ? t(error) : t('error.generic') }}</CardDescription>
+        </CardHeader>
+        <CardContent class="flex justify-center">
+          <Button type="button" class="gap-1.5" @click="bootstrap">
+            <RefreshCw class="size-4" />
+            {{ t('config.retry') }}
+          </Button>
+        </CardContent>
+      </Card>
+    </div>
+
+    <template v-else-if="meta.auth_required && !authenticated">
       <LoginView />
     </template>
 
@@ -41,12 +65,12 @@ onMounted(() => {
 
     <transition name="toast">
       <div
-        v-if="error"
-        class="fixed bottom-4 left-1/2 z-50 flex max-w-[min(92vw,32rem)] -translate-x-1/2 items-center gap-2 rounded-lg border bg-background px-3 py-2 text-sm text-destructive shadow-lg"
+        v-if="error && meta"
+        class="fixed left-1/2 top-4 z-50 flex max-w-[min(92vw,32rem)] -translate-x-1/2 items-center gap-2 rounded-lg border bg-background px-3 py-2 text-sm text-destructive shadow-lg"
         role="alert"
       >
         <TriangleExclamationPoint class="size-4 shrink-0" />
-        <span class="min-w-0 flex-1">{{ error }}</span>
+        <span class="min-w-0 flex-1">{{ t(error) }}</span>
         <Button
           variant="ghost"
           size="icon-xs"
@@ -73,6 +97,6 @@ onMounted(() => {
 .toast-enter-from,
 .toast-leave-to {
   opacity: 0;
-  transform: translate(-50%, 8px);
+  transform: translate(-50%, -8px);
 }
 </style>

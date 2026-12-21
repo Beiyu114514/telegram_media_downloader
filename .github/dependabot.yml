@@ -1,11 +1,30 @@
 version: 2
 updates:
-- package-ecosystem: pip
-  directory: "/"
-  schedule:
-    interval: weekly
-    time: "12:00"
-    timezone: CET
-  open-pull-requests-limit: 10
-  reviewers:
-  - tangyoha
+  - package-ecosystem: pip
+    directory: "/"
+    schedule:
+      interval: weekly
+      time: "12:00"
+      timezone: CET
+    open-pull-requests-limit: 10
+  - package-ecosystem: npm
+    directory: "/web-ui"
+    schedule:
+      interval: weekly
+      time: "12:00"
+      timezone: CET
+    open-pull-requests-limit: 10
+  - package-ecosystem: github-actions
+    directory: "/"
+    schedule:
+      interval: weekly
+      time: "12:00"
+      timezone: CET
+    open-pull-requests-limit: 5
+  - package-ecosystem: docker
+    directory: "/"
+    schedule:
+      interval: weekly
+      time: "12:00"
+      timezone: CET
+    open-pull-requests-limit: 5

@@ -2,7 +2,6 @@ import { computed, reactive, ref } from 'vue'
 import * as api from '../api/client'
 import { ApiError } from '../api/client'
 import { createEventStream, type StreamHandle } from '../api/events'
-import { t } from '../i18n'
 import type {
   LiveSnapshot,
   Meta,
@@ -11,6 +10,7 @@ import type {
   TaskListResponse,
 } from '../types/download'
 import { matchesQuery, sortTasks } from '../utils/task'
+import { resetConfigState } from './config'
 
 export type ConnectionState =
   | 'idle'
@@ -65,8 +65,13 @@ export const done = reactive<DoneState>({
 })
 
 let stream: StreamHandle | null = null
-let pollTimer: ReturnType<typeof setInterval> | null = null
-let lastDoneCount = -1
+let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollingActive = false
+let lastDoneSignature = ''
+let sessionVersion = 0
+let doneRequestId = 0
+let doneController: AbortController | null = null
+let receivedSnapshot = false
 
 export const filteredActive = computed(() => {
   const filtered = activeTasks.value.filter((task) =>
@@ -76,16 +81,25 @@ export const filteredActive = computed(() => {
 })
 
 function stopPolling(): void {
+  pollingActive = false
   if (pollTimer !== null) {
-    clearInterval(pollTimer)
+    clearTimeout(pollTimer)
     pollTimer = null
   }
 }
 
 function startPolling(): void {
-  if (pollTimer !== null) return
+  if (pollingActive) return
+  pollingActive = true
+  const currentSession = sessionVersion
 
-  const poll = async () => {
+  const scheduleNext = () => {
+    if (!pollingActive || currentSession !== sessionVersion) return
+    pollTimer = setTimeout(() => void tick(), 2000)
+  }
+
+  const tick = async () => {
+    if (!pollingActive || currentSession !== sessionVersion) return
     try {
       const [nextSummary, list] = await Promise.all([
         api.getSummary(),
@@ -97,45 +111,46 @@ function startPolling(): void {
           order: 'desc',
         }),
       ])
+      if (!pollingActive || currentSession !== sessionVersion) return
       summary.value = nextSummary
       activeTasks.value = list.items
       if (connection.value !== 'connected') {
         connection.value = 'polling'
       }
+      const sig = `${nextSummary.completed_count}:${nextSummary.failed_count}:${nextSummary.skipped_count}`
+      if (lastDoneSignature && sig !== lastDoneSignature && query.tab === 'done') {
+        void loadDone()
+      }
+      lastDoneSignature = sig
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return
       // Keep polling; the next tick may recover.
     }
+    scheduleNext()
   }
 
-  void poll()
-  pollTimer = setInterval(() => void poll(), 2000)
+  void tick()
 }
 
 function handleSnapshot(snapshot: LiveSnapshot): void {
+  receivedSnapshot = true
   summary.value = snapshot.summary
   activeTasks.value = snapshot.tasks
   connection.value = 'connected'
 
-  const signature =
-    snapshot.summary.completed_count +
-    snapshot.summary.failed_count +
-    snapshot.summary.skipped_count
-  if (
-    lastDoneCount !== -1 &&
-    signature !== lastDoneCount &&
-    query.tab === 'done'
-  ) {
+  const signature = `${snapshot.summary.completed_count}:${snapshot.summary.failed_count}:${snapshot.summary.skipped_count}`
+  if (lastDoneSignature && signature !== lastDoneSignature && query.tab === 'done') {
     void loadDone()
   }
-  lastDoneCount = signature
+  lastDoneSignature = signature
 }
 
 function startLive(): void {
   stopPolling()
   if (stream) return
 
-  lastDoneCount = -1
+  receivedSnapshot = false
+  lastDoneSignature = ''
   connection.value = 'connecting'
   stream = createEventStream({
     onSnapshot: handleSnapshot,
@@ -153,34 +168,60 @@ function startLive(): void {
   })
 }
 
-function stopLive(): void {
+export function stopLive(): void {
   stream?.close()
   stream = null
   stopPolling()
   connection.value = 'idle'
 }
 
+function abortDoneRequest(): void {
+  if (doneController) {
+    doneController.abort()
+    doneController = null
+  }
+}
+
 function resetData(): void {
+  abortDoneRequest()
+  doneRequestId++
+  receivedSnapshot = false
   summary.value = null
   activeTasks.value = []
-  lastDoneCount = -1
+  lastDoneSignature = ''
   done.items = []
   done.total = 0
   done.totalPages = 1
   done.loading = false
   done.error = ''
   error.value = ''
+  loginError.value = ''
+  busyControl.value = false
+  query.tab = 'active'
+  query.search = ''
+  query.sort = 'updated_at'
+  query.order = 'desc'
+  query.page = 1
+  resetConfigState()
 }
 
-function messageForError(err: unknown, fallbackKey: string): string {
-  if (err instanceof ApiError && err.code === 'network_error') {
-    return t('login.network')
+function errorKeyFor(err: unknown, fallbackKey: string): string {
+  if (err instanceof ApiError) {
+    if (err.code === 'network_error') return 'login.network'
+    if (err.status === 403 && err.code === 'auth_required') {
+      return 'error.remote_auth_required'
+    }
   }
-  return t(fallbackKey)
+  return fallbackKey
 }
 
 api.setUnauthorizedHandler(() => {
-  if (!meta.value?.auth_required) return
+  sessionVersion++
+  if (meta.value) {
+    meta.value = { ...meta.value, auth_required: true, authenticated: false }
+  } else {
+    meta.value = { version: '—', auth_required: true, authenticated: false }
+  }
   authenticated.value = false
   stopLive()
   resetData()
@@ -188,6 +229,7 @@ api.setUnauthorizedHandler(() => {
 })
 
 async function enterApp(): Promise<void> {
+  const currentSession = sessionVersion
   error.value = ''
   startLive()
   try {
@@ -201,20 +243,25 @@ async function enterApp(): Promise<void> {
         order: 'desc',
       }),
     ])
-    if (!summary.value) summary.value = nextSummary
-    if (!activeTasks.value.length) activeTasks.value = list.items
+    if (currentSession !== sessionVersion) return
+    if (!receivedSnapshot) {
+      summary.value = nextSummary
+      activeTasks.value = list.items
+    }
   } catch {
     // SSE or polling will populate the state shortly.
   }
-  if (query.tab === 'done') {
+  if (currentSession === sessionVersion && query.tab === 'done') {
     void loadDone()
   }
 }
 
 export async function bootstrap(): Promise<void> {
+  const currentSession = ++sessionVersion
   error.value = ''
   try {
     const info = await api.getMeta()
+    if (currentSession !== sessionVersion) return
     meta.value = info
     authenticated.value = info.auth_required ? info.authenticated : true
     authChecked.value = true
@@ -222,8 +269,10 @@ export async function bootstrap(): Promise<void> {
       await enterApp()
     }
   } catch (err) {
+    if (currentSession !== sessionVersion) return
+    meta.value = null
     authChecked.value = true
-    error.value = messageForError(err, 'error.generic')
+    error.value = errorKeyFor(err, 'error.generic')
   }
 }
 
@@ -233,7 +282,11 @@ export async function login(password: string): Promise<boolean> {
   loginError.value = ''
   try {
     await api.login(password)
+    sessionVersion++
     authenticated.value = true
+    if (meta.value) {
+      meta.value = { ...meta.value, authenticated: true }
+    }
     await enterApp()
     return true
   } catch (err) {
@@ -253,12 +306,16 @@ export async function login(password: string): Promise<boolean> {
 }
 
 export async function logout(): Promise<void> {
+  sessionVersion++
   try {
     await api.logout()
   } catch {
     // Ignore logout network errors; clear local state anyway.
   }
   authenticated.value = false
+  if (meta.value) {
+    meta.value = { ...meta.value, authenticated: false }
+  }
   stopLive()
   resetData()
 }
@@ -267,7 +324,11 @@ function applyControlSummary(nextSummary: Summary): void {
   summary.value = nextSummary
   const paused = nextSummary.state === 'paused'
   activeTasks.value = activeTasks.value.map((task) => {
-    if (task.status === 'completed' || task.status === 'failed' || task.status === 'skipped') {
+    if (
+      task.status === 'completed' ||
+      task.status === 'failed' ||
+      task.status === 'skipped'
+    ) {
       return task
     }
     if (paused) {
@@ -282,14 +343,18 @@ function applyControlSummary(nextSummary: Summary): void {
 
 export async function toggleControl(): Promise<void> {
   if (busyControl.value || !summary.value) return
+  const currentSession = sessionVersion
   busyControl.value = true
   error.value = ''
   try {
     const action = summary.value.state === 'paused' ? 'resume' : 'pause'
-    applyControlSummary(await api.control(action))
+    const nextSummary = await api.control(action)
+    if (currentSession !== sessionVersion) return
+    applyControlSummary(nextSummary)
   } catch (err) {
+    if (currentSession !== sessionVersion) return
     if (!(err instanceof ApiError && err.status === 401)) {
-      error.value = messageForError(err, 'error.control')
+      error.value = errorKeyFor(err, 'error.control')
     }
   } finally {
     busyControl.value = false
@@ -298,6 +363,11 @@ export async function toggleControl(): Promise<void> {
 
 export async function loadDone(resetPage = false): Promise<void> {
   if (resetPage) query.page = 1
+  abortDoneRequest()
+  const reqId = ++doneRequestId
+  const currentSession = sessionVersion
+  const controller = new AbortController()
+  doneController = controller
   done.loading = true
   done.error = ''
   try {
@@ -308,17 +378,23 @@ export async function loadDone(resetPage = false): Promise<void> {
       page_size: query.pageSize,
       sort: query.sort,
       order: query.order,
+      signal: controller.signal,
     })
+    if (reqId !== doneRequestId || currentSession !== sessionVersion) return
     done.items = result.items
     done.total = result.total
     done.totalPages = result.total_pages
     query.page = result.page
   } catch (err) {
+    if (reqId !== doneRequestId || currentSession !== sessionVersion) return
     if (!(err instanceof ApiError && err.status === 401)) {
-      done.error = messageForError(err, 'error.load')
+      done.error = errorKeyFor(err, 'error.load')
     }
   } finally {
-    done.loading = false
+    if (reqId === doneRequestId) {
+      doneController = null
+      done.loading = false
+    }
   }
 }
 
@@ -332,6 +408,7 @@ export function setTab(tab: 'active' | 'done'): void {
 }
 
 export async function refresh(): Promise<void> {
+  const currentSession = sessionVersion
   error.value = ''
   if (query.tab === 'done') {
     await loadDone()
@@ -348,11 +425,13 @@ export async function refresh(): Promise<void> {
         order: 'desc',
       }),
     ])
+    if (currentSession !== sessionVersion) return
     summary.value = nextSummary
     activeTasks.value = list.items
   } catch (err) {
+    if (currentSession !== sessionVersion) return
     if (!(err instanceof ApiError && err.status === 401)) {
-      error.value = messageForError(err, 'error.load')
+      error.value = errorKeyFor(err, 'error.load')
     }
   }
 }
@@ -385,6 +464,7 @@ export function useDownloadStore() {
     bootstrap,
     login,
     logout,
+    stopLive,
     toggleControl,
     loadDone,
     setTab,

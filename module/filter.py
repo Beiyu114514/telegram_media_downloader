@@ -1,6 +1,7 @@
 """Filter for download"""
 
 import re
+import threading
 from datetime import datetime
 from typing import Any, Optional, Tuple
 
@@ -24,8 +25,7 @@ class BaseFilter:
         """
         self.names: dict = {}
         self.debug = debug
-        # Build the lexer and parser
-        # lex.lex(module=self)
+        self._exec_lock = threading.RLock()
         self.lexer = lex.lex(module=self)
         self.yacc = yacc.yacc(module=self)
 
@@ -34,10 +34,9 @@ class BaseFilter:
         self.names.clear()
 
     def exec(self, filter_str: str) -> Any:
-        """Exec filter str"""
-        # )  #
-        # return yacc.parse(filter_str, debug=self.debug)
-        return self.yacc.parse(filter_str, debug=self.debug)
+        """Exec filter str safely under lock."""
+        with self._exec_lock:
+            return self.yacc.parse(filter_str, lexer=self.lexer, debug=self.debug)
 
     def _output(self, output_str: str):
         """For print debug info"""
@@ -116,9 +115,8 @@ class BaseFilter:
         t.lexer.lineno += t.value.count("\n")
 
     def t_error(self, t):
-        """print error"""
-        print(f"Illegal character '{t.value[0]}'")
-        t.lexer.skip(1)
+        """Raise ValueError on illegal characters instead of skipping."""
+        raise ValueError(f"Illegal character '{t.value[0]}'")
 
     precedence = (
         ("left", "LOR", "OR"),
@@ -132,8 +130,11 @@ class BaseFilter:
 
     def p_statement_assign(self, p):
         'statement : NAME "=" expression'
-        return self.p_expression_eq(p)
-        # self.names[p[1]] = p[3]
+        try:
+            p[1] = self.names[p[1]]
+        except KeyError as e:
+            raise ValueError(f"Undefined name {p[1]}") from e
+        self.p_expression_eq(p)
 
     def p_statement_expr(self, p):
         "statement : expression"
@@ -158,6 +159,8 @@ class BaseFilter:
         elif p[2] == "*":
             p[0] = p[1] * p[3]
         elif p[2] == "/":
+            if p[3] == 0:
+                raise ValueError("Division by zero")
             p[0] = p[1] / p[3]
 
         self._output(f"binop {p[1]} {p[2]} {p[3]} = {p[0]}")
@@ -225,13 +228,19 @@ class BaseFilter:
             if not isinstance(p[1], str):
                 p[0] = False
                 return
-            p[0] = re.fullmatch(p[3].re_string, p[1], re.MULTILINE) is not None
+            try:
+                p[0] = re.fullmatch(p[3].re_string, p[1], re.MULTILINE) is not None
+            except re.error as exc:
+                raise ValueError(f"Invalid regex '{p[3].re_string}': {exc}") from exc
             self._output(f"{p[1]} {p[2]} {p[3].re_string} {p[0]}")
         elif isinstance(p[1], ReString):
             if not isinstance(p[3], str):
                 p[0] = False
                 return
-            p[0] = re.fullmatch(p[1].re_string, p[3], re.MULTILINE) is not None
+            try:
+                p[0] = re.fullmatch(p[1].re_string, p[3], re.MULTILINE) is not None
+            except re.error as exc:
+                raise ValueError(f"Invalid regex '{p[1].re_string}': {exc}") from exc
             self._output(f"{p[1]} {p[2]} {p[3].re_string} {p[0]}")
         else:
             p[0] = p[1] == p[3]
@@ -251,13 +260,19 @@ class BaseFilter:
             if not isinstance(p[1], str):
                 p[0] = False
                 return
-            p[0] = re.fullmatch(p[3].re_string, p[1], re.MULTILINE) is None
+            try:
+                p[0] = re.fullmatch(p[3].re_string, p[1], re.MULTILINE) is None
+            except re.error as exc:
+                raise ValueError(f"Invalid regex '{p[3].re_string}': {exc}") from exc
             self._output(f"{p[1]} {p[2]} {p[3].re_string} {p[0]}")
         elif isinstance(p[1], ReString):
             if not isinstance(p[3], str):
                 p[0] = False
                 return
-            p[0] = re.fullmatch(p[1].re_string, p[3], re.MULTILINE) is None
+            try:
+                p[0] = re.fullmatch(p[1].re_string, p[3], re.MULTILINE) is None
+            except re.error as exc:
+                raise ValueError(f"Invalid regex '{p[1].re_string}': {exc}") from exc
             self._output(f"{p[1]} {p[2]} {p[3].re_string} {p[0]}")
         else:
             p[0] = p[1] != p[3]
@@ -273,10 +288,6 @@ class BaseFilter:
 
     def p_expression_time(self, p):
         "expression : TIME"
-        p[0] = p[1]
-
-    def p_expression_byte(self, p):
-        "expression : BYTE"
         p[0] = p[1]
 
     def p_expression_name(self, p):

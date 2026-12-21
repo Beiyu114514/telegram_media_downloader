@@ -103,8 +103,13 @@ def cleanup_stale_temp_files() -> int:
     temp_dir = getattr(app, "temp_save_path", None)
     if not temp_dir or not os.path.isdir(temp_dir):
         return 0
-    if os.path.abspath(temp_dir) == os.path.abspath(app.save_path):
-        return 0
+    temp_abs = os.path.abspath(temp_dir)
+    save_abs = os.path.abspath(app.save_path)
+    try:
+        if temp_abs == save_abs or os.path.commonpath([temp_abs, save_abs]) == temp_abs:
+            return 0
+    except ValueError:
+        pass
 
     removed = 0
     for root, dirs, files in os.walk(temp_dir, topdown=False):
@@ -144,7 +149,7 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
 
     """
     download_size = os.path.getsize(download_path)
-    if media_size == download_size:
+    if media_size == download_size or (media_size <= 0 and download_size > 0):
         logger.success(f"{_t('Successfully downloaded')} - {ui_file_name}")
     else:
         logger.warning(
@@ -188,6 +193,8 @@ def _move_to_download_path(temp_download_path: str, download_path: str):
         os.replace(temp_download_path, download_path)
         return
     except OSError as exc:
+        if exc.errno not in (None, errno.EXDEV):
+            raise
         logger.debug(f"Atomic move failed ({exc}), falling back to copy+replace")
 
     part_path = f"{download_path}.part"
@@ -344,8 +351,10 @@ def _can_download(_type: str, file_formats: dict, file_format: Optional[str]) ->
         True if the file format can be downloaded else False.
     """
     if _type in ["audio", "document", "video"]:
-        allowed_formats: list = file_formats[_type]
-        if not file_format in allowed_formats and allowed_formats[0] != "all":
+        allowed_formats: list = file_formats.get(_type) or []
+        if file_format not in allowed_formats and (
+            not allowed_formats or allowed_formats[0] != "all"
+        ):
             return False
     return True
 
@@ -392,8 +401,8 @@ async def _get_media_meta(
         file_name, file_format
     """
     if _type in ["audio", "document", "video"]:
-        # pylint: disable = C0301
-        file_format: Optional[str] = media_obj.mime_type.split("/")[-1]  # type: ignore
+        mime_type = getattr(media_obj, "mime_type", None) or ""
+        file_format: Optional[str] = mime_type.split("/")[-1] if mime_type else None
     else:
         file_format = None
 
@@ -409,15 +418,17 @@ async def _get_media_meta(
         datetime_dir_name = "0"
 
     if _type in ["voice", "video_note"]:
-        # pylint: disable = C0209
-        file_format = media_obj.mime_type.split("/")[-1]  # type: ignore
+        mime_type = getattr(media_obj, "mime_type", None) or ""
+        file_format = mime_type.split("/")[-1] if mime_type else "bin"
         file_save_path = app.get_file_save_path(
             _type, dirname, datetime_dir_name, topic_title
         )
+        media_date = getattr(media_obj, "date", None) or message.date
+        date_tag = media_date.isoformat() if media_date else "0"
         file_name = "{} - {}_{}.{}".format(
             message.id,
             _type,
-            media_obj.date.isoformat(),  # type: ignore
+            date_tag,
             file_format,
         )
         file_name = validate_title(file_name)
@@ -431,25 +442,28 @@ async def _get_media_meta(
         file_name_suffix = ".unknown"
         if not file_name:
             file_name_suffix = get_extension(
-                media_obj.file_id, getattr(media_obj, "mime_type", "")
+                media_obj.file_id, getattr(media_obj, "mime_type", "") or ""
             )
         else:
-            # file_name = file_name.split(".")[0]
             _, file_name_without_suffix = os.path.split(os.path.normpath(file_name))
             file_name, file_name_suffix = os.path.splitext(file_name_without_suffix)
             if not file_name_suffix:
                 file_name_suffix = get_extension(
-                    media_obj.file_id, getattr(media_obj, "mime_type", "")
+                    media_obj.file_id, getattr(media_obj, "mime_type", "") or ""
                 )
 
+        if file_name_suffix:
+            file_name_suffix = validate_title(file_name_suffix)
+
         if caption:
-            caption = validate_title(caption)
             app.set_caption_name(chat_id, message.media_group_id, caption)
             app.set_caption_entities(
                 chat_id, message.media_group_id, message.caption_entities
             )
+            caption = validate_title(caption)
         else:
-            caption = app.get_caption_name(chat_id, message.media_group_id)
+            raw_cached = app.get_caption_name(chat_id, message.media_group_id)
+            caption = validate_title(raw_cached) if raw_cached else raw_cached
 
         if not file_name and message.photo:
             file_name = f"{message.photo.file_unique_id}"
@@ -476,8 +490,9 @@ async def add_download_task(
     if message.empty:
         return False
     caption = message.caption
-    if caption and app.is_match_advertisement(validate_title(caption)):
+    if caption and app.is_match_advertisement(caption):
         node.download_status[message.id] = DownloadStatus.SkipDownload
+        node.last_skip_reason = "advertisement"
         mark_download_finished(
             node.chat_id,
             message.id,
@@ -515,7 +530,6 @@ async def save_msg_to_file(
         "msg", dirname, datetime_dir_name, topic_title
     )
     file_name = os.path.join(
-        app.temp_save_path,
         file_save_path,
         f"{app.get_file_name(message.id, None, None)}.txt",
     )
@@ -553,17 +567,23 @@ async def download_task(
 
     file_size = os.path.getsize(file_name) if file_name else 0
     stat_file_name = file_name or ""
+    stat_file_path = file_name or ""
     if stat_file_name and app.hide_file_name:
         stat_file_name = f"****{os.path.splitext(stat_file_name)[-1]}"
+        stat_file_path = stat_file_name
 
-    stored_file_name = os.path.basename(file_name) if file_name else ""
+    stored_file_name = (
+        stat_file_name
+        if app.hide_file_name and file_name
+        else (os.path.basename(file_name) if file_name else "")
+    )
     if download_status is DownloadStatus.SuccessDownload:
         mark_download_finished(
             node.chat_id,
             message.id,
             TASK_STATUS_COMPLETED,
             file_name=stat_file_name,
-            file_path=file_name or "",
+            file_path=stat_file_path,
             total_size=file_size,
             task_id=node.task_id,
         )
@@ -723,7 +743,7 @@ async def download_media(
                 _type,
                 getattr(node, "topic_title", None),
             )
-            media_size = getattr(_media, "file_size", 0)
+            media_size = getattr(_media, "file_size", 0) or 0
 
             ui_file_name = file_name
             if app.hide_file_name:
@@ -785,14 +805,16 @@ async def download_media(
                     task_start_time,
                     node,
                     client,
-                    file_name,
+                    ui_file_name if app.hide_file_name else file_name,
                 ),
             )
 
             if temp_download_path and isinstance(temp_download_path, str):
                 _check_download_finish(media_size, temp_download_path, ui_file_name)
                 await asyncio.sleep(0.5)
-                _move_to_download_path(temp_download_path, file_name)
+                await asyncio.get_running_loop().run_in_executor(
+                    None, _move_to_download_path, temp_download_path, file_name
+                )
                 if backup_path and os.path.exists(backup_path):
                     try:
                         os.remove(backup_path)
@@ -857,9 +879,10 @@ async def download_media(
                 message = await _safe_fetch_message(client, message, node, flood_state)
                 if message is None:
                     break
-        except TypeError:
+        except (TypeError, TimeoutError) as timeout_err:
             last_attempt = _check_timeout(retry, message.id)
             node.last_download_error = "timeout"
+            logger.debug(f"Message[{message.id}]: timeout/retry error: {timeout_err!r}")
             if last_attempt:
                 logger.error(
                     f"Message[{message.id}]: "
@@ -1010,9 +1033,15 @@ def _is_config_managed_record(record: dict) -> bool:
     record_key = _record_config_key(record)
     if record_key in app.chat_download_config:
         return True
+    str_record_key = str(record_key)
     for key, cfg in app.chat_download_config.items():
-        if str(key) == str(record_key):
+        if str(key) == str_record_key:
             return True
+    # Duplicate chat entries ("<chat_id>#<N>") must match strictly by config_key
+    # so removed duplicates fall back to orphan recovery instead of stranding.
+    if "#" in str_record_key:
+        return False
+    for cfg in app.chat_download_config.values():
         if str(getattr(cfg, "chat_id", None)) == str(record.get("chat_id")):
             return True
     return False
@@ -1414,6 +1443,7 @@ async def _download_single_chat(
     except Exception as e:
         logger.warning(f"Download {chat_id} error: {e}")
     finally:
+        chat_download_config.total_task = node.total_task
         chat_download_config.need_check = True
 
 
@@ -1484,6 +1514,7 @@ def main():
     """Main function of the downloader."""
     _install_signal_handlers()
     tasks = []
+    scan_task = None
     client = HookClient(
         "media_downloader",
         api_id=app.api_id,
@@ -1503,15 +1534,15 @@ def main():
         app.loop.run_until_complete(start_server(client))
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))
 
-        app.loop.create_task(download_all_chat(client))
-        for _ in range(app.max_download_task):
-            task = app.loop.create_task(worker(client))
-            tasks.append(task)
-
         try:
             app.loop.run_until_complete(recover_orphaned_tasks(client))
         except Exception as recover_err:
             logger.warning(f"Recover pending tasks failed: {recover_err}")
+
+        scan_task = app.loop.create_task(download_all_chat(client))
+        for _ in range(app.max_download_task):
+            task = app.loop.create_task(worker(client))
+            tasks.append(task)
 
         if app.bot_token:
             app.loop.run_until_complete(
@@ -1524,17 +1555,35 @@ def main():
         logger.exception("{}", e)
     finally:
         app.is_running = False
-        if app.bot_token:
-            app.loop.run_until_complete(stop_download_bot())
-        app.loop.run_until_complete(stop_server(client))
-        for task in tasks:
+        pending = [t for t in ([scan_task] + tasks) if t is not None]
+        for task in pending:
             task.cancel()
+        if pending:
+            try:
+                app.loop.run_until_complete(
+                    asyncio.gather(*pending, return_exceptions=True)
+                )
+            except Exception as exc:
+                logger.warning(f"Error awaiting cancelled tasks: {exc}")
+        if app.bot_token:
+            try:
+                app.loop.run_until_complete(stop_download_bot())
+            except Exception as exc:
+                logger.warning(f"Failed to stop download bot cleanly: {exc}")
+        try:
+            app.loop.run_until_complete(stop_server(client))
+        except Exception as exc:
+            logger.warning(f"Failed to stop Telegram client cleanly: {exc}")
         logger.info(_t("Stopped!"))
         logger.info(f"{_t('update config')}......")
         try:
             app.update_config()
         except Exception as exc:
             logger.warning(f"Failed to update config during shutdown: {exc}")
+        try:
+            app.executor.shutdown(wait=False)
+        except Exception:
+            pass
         logger.success(
             f"{_t('Updated last read message_id to config file')},"
             f"{_t('total download')} {app.total_download_task}, "

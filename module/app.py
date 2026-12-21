@@ -3,9 +3,11 @@
 import asyncio
 import functools
 import os
+import tempfile
 import threading
 import time
 from asyncio import Lock
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -21,7 +23,30 @@ from module.language import Language, set_language
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
+def _atomic_dump_yaml(path: str, data) -> None:
+    """Atomically write YAML to path via sibling temp file, fsync, and replace."""
+    target_dir = os.path.dirname(os.path.abspath(path)) or "."
+    os.makedirs(target_dir, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(
+        prefix=".tmd_yaml_", suffix=".tmp", dir=target_dir
+    )
+    yaml_dumper = yaml.YAML()
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as yaml_file:
+            yaml_dumper.dump(data, yaml_file)
+            yaml_file.flush()
+            os.fsync(yaml_file.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
+        raise
+
+
 _yaml = yaml.YAML()
+_MAX_CAPTION_CACHE_PER_CHAT = 500
 # pylint: disable = R0902
 
 
@@ -297,7 +322,7 @@ class LimitCall:
         This function does not return anything.
         """
         while True:
-            now = time.time()
+            now = time.monotonic()
             time_span = now - self.last_call_time
             if node.is_stop_transmission:
                 break
@@ -306,7 +331,9 @@ class LimitCall:
                 self.limit_call_times = 0
                 self.last_call_time = now
 
-            if self.limit_call_times + 1 <= self.max_limit_call_times:
+            if self.max_limit_call_times <= 0 or (
+                self.limit_call_times + 1 <= self.max_limit_call_times
+            ):
                 self.limit_call_times += 1
                 break
 
@@ -353,6 +380,12 @@ def get_config(config, key, default=None, val_type=str, verbose=True):
          the `default` value is returned.
     """
     val = config.get(key, default)
+    if val_type is int and isinstance(val, bool):
+        if verbose:
+            logger.warning(f"{key} is not int")
+        return default
+    if val_type is yaml.comments.CommentedSeq and isinstance(val, list):
+        return val
     if isinstance(val, val_type):
         return val
 
@@ -533,9 +566,13 @@ class Application:
 
         # TODO: add check if expression exist syntax error
 
-        self.max_download_task = _config.get(
-            "max_download_task", self.max_download_task
-        )
+        max_download_task = _config.get("max_download_task", self.max_download_task)
+        if isinstance(max_download_task, int) and not isinstance(
+            max_download_task, bool
+        ):
+            self.max_download_task = max(1, max_download_task)
+        else:
+            logger.warning("max_download_task is not int")
 
         max_concurrent_chats = _config.get(
             "max_concurrent_chats", self.max_concurrent_chats
@@ -549,24 +586,33 @@ class Application:
 
         self.max_concurrent_transmissions = self.max_download_task * 5
 
-        self.max_concurrent_transmissions = _config.get(
+        raw_transmissions = _config.get(
             "max_concurrent_transmissions", self.max_concurrent_transmissions
         )
+        if (
+            isinstance(raw_transmissions, int)
+            and not isinstance(raw_transmissions, bool)
+            and raw_transmissions >= 1
+        ):
+            self.max_concurrent_transmissions = raw_transmissions
 
         language = _config.get("language", "EN")
-
-        try:
-            self.language = Language[language.upper()]
-        except KeyError:
-            pass
+        if isinstance(language, str):
+            try:
+                self.language = Language[language.upper()]
+            except KeyError:
+                pass
 
         self.after_upload_telegram_delete = _config.get(
             "after_upload_telegram_delete", self.after_upload_telegram_delete
         )
 
-        self.web_login_secret = str(
-            _config.get("web_login_secret", self.web_login_secret)
-        )
+        raw_web_secret = _config.get("web_login_secret", self.web_login_secret)
+        if raw_web_secret is None:
+            self.web_login_secret = ""
+        else:
+            secret_text = str(raw_web_secret)
+            self.web_login_secret = secret_text if secret_text.strip() else ""
         self.debug_web = _config.get("debug_web", self.debug_web)
         self.log_level = _config.get("log_level", self.log_level)
 
@@ -620,11 +666,12 @@ class Application:
             self.date_format = "%Y_%m"
 
         forward_limit = _config.get("forward_limit", None)
-        if forward_limit:
+        if forward_limit is not None and not isinstance(forward_limit, bool):
             try:
-                forward_limit = int(forward_limit)
-                self.forward_limit_call.max_limit_call_times = forward_limit
-            except ValueError:
+                parsed_limit = int(forward_limit)
+                if parsed_limit >= 1:
+                    self.forward_limit_call.max_limit_call_times = parsed_limit
+            except (TypeError, ValueError):
                 pass
 
         if _config.get("chat"):
@@ -796,13 +843,22 @@ class Application:
         res: str = self.save_path
         for prefix in self.file_path_prefix:
             if prefix == "chat_title":
-                res = os.path.join(res, chat_title)
+                safe_chat_title = validate_title(str(chat_title))
+                res = os.path.join(res, safe_chat_title)
                 if topic_title:
                     res = os.path.join(res, validate_title(str(topic_title)))
             elif prefix == "media_datetime":
-                res = os.path.join(res, media_datetime)
+                res = os.path.join(res, validate_title(str(media_datetime)))
             elif prefix == "media_type":
-                res = os.path.join(res, media_type)
+                res = os.path.join(res, validate_title(str(media_type)))
+        base_abs = os.path.abspath(self.save_path)
+        res_abs = os.path.abspath(res)
+        try:
+            if os.path.commonpath([base_abs, res_abs]) != base_abs:
+                logger.warning(f"Prevented path traversal in get_file_save_path: {res}")
+                return self.save_path
+        except ValueError:
+            return self.save_path
         return res
 
     def get_file_name(
@@ -899,12 +955,36 @@ class Application:
     # pylint: disable = R0912
     def _update_config_locked(self, immediate: bool = True):
         """Update config while holding ``config_lock``."""
-        # TODO: fix this not exist chat
-        if not self.app_data.get("chat") and self.config.get("chat"):
-            self.app_data["chat"] = [
-                {"chat_id": i} for i in range(0, len(self.config["chat"]))
+        chat_entries = self.config.setdefault("chat", [])
+
+        # Build key -> index maps matching assign_config's chat_id#N scheme.
+        config_index_by_key: dict = {}
+        ordered_keys: list = []
+        key_counter: dict = {}
+        for pos, entry in enumerate(chat_entries):
+            if isinstance(entry, dict) and "chat_id" in entry:
+                base_id = entry["chat_id"]
+                count = key_counter.get(base_id, 0)
+                key_counter[base_id] = count + 1
+                cfg_key = base_id if count == 0 else f"{base_id}#{count}"
+                config_index_by_key[cfg_key] = pos
+                ordered_keys.append(cfg_key)
+
+        app_chat_entries = self.app_data.get("chat")
+        if not app_chat_entries and chat_entries:
+            app_chat_entries = [
+                {"chat_id": cfg_key} for cfg_key in ordered_keys
             ]
-        idx = 0
+            self.app_data["chat"] = app_chat_entries
+        elif app_chat_entries is None:
+            app_chat_entries = []
+            self.app_data["chat"] = app_chat_entries
+
+        data_index_by_key: dict = {}
+        for pos, entry in enumerate(app_chat_entries):
+            if isinstance(entry, dict) and "chat_id" in entry:
+                data_index_by_key[entry["chat_id"]] = pos
+
         # pylint: disable = R1733
         for key, value in list(self.chat_download_config.items()):
             # pylint: disable = W0201
@@ -929,22 +1009,21 @@ class Application:
 
             self.chat_download_config[key].ids_to_retry = list(unfinished_ids)
 
-            if idx >= len(self.app_data["chat"]):
-                self.app_data["chat"].append({})
-
-            if value.finish_task:
-                self.config["chat"][idx]["last_read_message_id"] = (
+            cfg_idx = config_index_by_key.get(key)
+            if value.finish_task and cfg_idx is not None:
+                chat_entries[cfg_idx]["last_read_message_id"] = (
                     value.last_read_message_id + 1
                 )
 
-            self.app_data["chat"][idx]["chat_id"] = key
-            self.app_data["chat"][idx]["ids_to_retry"] = value.ids_to_retry
-            idx += 1
-
-        self._progress_last_save_time = time.time()
-        self._progress_last_finish_count = sum(
-            value.finish_task for value in self.chat_download_config.values()
-        )
+            data_idx = data_index_by_key.get(key)
+            if data_idx is None:
+                app_chat_entries.append(
+                    {"chat_id": key, "ids_to_retry": value.ids_to_retry}
+                )
+                data_index_by_key[key] = len(app_chat_entries) - 1
+            else:
+                app_chat_entries[data_idx]["chat_id"] = key
+                app_chat_entries[data_idx]["ids_to_retry"] = value.ids_to_retry
 
         self.config["save_path"] = self.save_path
         self.config["file_path_prefix"] = self.file_path_prefix
@@ -962,20 +1041,17 @@ class Application:
             self.config.pop("last_read_message_id")
 
         self.config["language"] = self.language.name
-        # for it in self.downloaded_ids:
-        #    self.already_download_ids_set.add(it)
-
-        # self.app_data["already_download_ids"] = list(self.already_download_ids_set)
         self.config["filter_advertisement_list"] = self.filter_advertisement_list
         self.config["replace_advertisement_list"] = self.replace_advertisement_list
         self.config["group_add_advertisement"] = self.group_add_advertisement
 
         if immediate:
-            yaml_dumper = yaml.YAML()
-            with open(self.config_file, "w", encoding="utf-8") as yaml_file:
-                yaml_dumper.dump(self.config, yaml_file)
-            with open(self.app_data_file, "w", encoding="utf-8") as yaml_file:
-                yaml_dumper.dump(self.app_data, yaml_file)
+            _atomic_dump_yaml(self.config_file, self.config)
+            _atomic_dump_yaml(self.app_data_file, self.app_data)
+            self._progress_last_save_time = time.time()
+            self._progress_last_finish_count = sum(
+                value.finish_task for value in self.chat_download_config.values()
+            )
 
     def set_language(self, language: Language):
         """Set Language"""
@@ -1041,10 +1117,14 @@ class Application:
         if not media_group_id:
             return
 
-        if chat_id in self.caption_name_dict:
-            self.caption_name_dict[chat_id][media_group_id] = caption
-        else:
-            self.caption_name_dict[chat_id] = {media_group_id: caption}
+        chat_cache = self.caption_name_dict.get(chat_id)
+        if not isinstance(chat_cache, OrderedDict):
+            chat_cache = OrderedDict(chat_cache or {})
+            self.caption_name_dict[chat_id] = chat_cache
+        chat_cache[media_group_id] = caption
+        chat_cache.move_to_end(media_group_id)
+        while len(chat_cache) > _MAX_CAPTION_CACHE_PER_CHAT:
+            chat_cache.popitem(last=False)
 
     def get_caption_name(
         self, chat_id: Union[int, str], media_group_id: Optional[str]
@@ -1075,10 +1155,14 @@ class Application:
         if not media_group_id:
             return
 
-        if chat_id in self.caption_entities_dict:
-            self.caption_entities_dict[chat_id][media_group_id] = caption_entities
-        else:
-            self.caption_entities_dict[chat_id] = {media_group_id: caption_entities}
+        chat_cache = self.caption_entities_dict.get(chat_id)
+        if not isinstance(chat_cache, OrderedDict):
+            chat_cache = OrderedDict(chat_cache or {})
+            self.caption_entities_dict[chat_id] = chat_cache
+        chat_cache[media_group_id] = caption_entities
+        chat_cache.move_to_end(media_group_id)
+        while len(chat_cache) > _MAX_CAPTION_CACHE_PER_CHAT:
+            chat_cache.popitem(last=False)
 
     def get_caption_entities(
         self, chat_id: Union[int, str], media_group_id: Optional[str]
@@ -1102,9 +1186,12 @@ class Application:
         if download_status is DownloadStatus.SuccessDownload:
             self.total_download_task += 1
 
-        config_key = getattr(node, "config_key", None) or node.chat_id
+        if getattr(node, "task_source", None) == "bot":
+            return
+        raw_config_key = getattr(node, "config_key", None)
+        config_key = node.chat_id if raw_config_key is None else raw_config_key
         if config_key not in self.chat_download_config:
-            if node.chat_id in self.chat_download_config:
+            if raw_config_key is None and node.chat_id in self.chat_download_config:
                 config_key = node.chat_id
             else:
                 return

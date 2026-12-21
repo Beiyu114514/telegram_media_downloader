@@ -15,6 +15,10 @@ downloads/
 log/
 sessions/
 temp/
+config.yaml
+data.yaml
+*.session
+*.session-journal
 tests/
 Makefile
 media_downloader.spec
@@ -31,4 +35,4 @@ dev-requirements.txt
 gen_filter_cache.py
 screenshot/
 
-web-ui/node_modules/
+web-ui/

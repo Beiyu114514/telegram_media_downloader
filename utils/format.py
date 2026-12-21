@@ -54,8 +54,7 @@ def format_byte(size: float, dot=2):
         human_size = str(round(size / math.pow(1024, 12), dot)) + "CB"
     else:
         raise ValueError(
-            f'format_byte() takes number than or equal to 0, " \
-            " but less than 0 given. {size}'
+            f"format_byte() takes a number greater than or equal to 0, got {size}"
         )
     return human_size
 
@@ -117,8 +116,8 @@ def get_date_time(text: str, fmt: str) -> SearchDateTimeResult:
                 res.value = datetime.strptime(
                     time_str.replace("/", "-").replace(".", "-").strip(), format_list[i]
                 ).strftime(fmt)
-            except Exception:
-                break
+            except ValueError:
+                continue
             if search_res.start() != 0:
                 res.left_str = search_text[0 : search_res.start()]
             if search_res.end() + 1 <= len(search_text):
@@ -149,17 +148,28 @@ def replace_date_time(text: str, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
 
     if not text:
         return text
-    res_str = ""
-    res = get_date_time(text, fmt)
-    if not res.match:
-        return text
-    if res.left_str:
-        res_str += replace_date_time(res.left_str)
-    res_str += res.value
-    if res.right_str:
-        res_str += replace_date_time(res.right_str)
 
-    return res_str
+    date_patterns = [
+        (r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}\s+\d{1,2}:\d{1,2}:\d{1,2}", "%Y-%m-%d %H:%M:%S"),
+        (r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}\s+\d{1,2}:\d{1,2}", "%Y-%m-%d %H:%M"),
+        (r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}", "%Y-%m-%d"),
+        (r"\d{4}[-/\.]\d{1,2}", "%Y-%m"),
+    ]
+    combined = "|".join(f"(?P<dt_{idx}>{pat})" for idx, (pat, _) in enumerate(date_patterns))
+
+    def _replace(match: re.Match) -> str:
+        group_name = match.lastgroup
+        if not group_name:
+            return match.group(0)
+        idx = int(group_name.split("_", 1)[1])
+        raw = match.group(0)
+        normalized = re.sub(r"\s+", " ", raw.replace("/", "-").replace(".", "-")).strip()
+        try:
+            return datetime.strptime(normalized, date_patterns[idx][1]).strftime(fmt)
+        except ValueError:
+            return raw
+
+    return re.sub(combined, _replace, text)
 
 
 _BYTE_UNIT = ["B", "KB", "MB", "GB", "TB"]
@@ -211,49 +221,67 @@ def truncate_filename(path: str, limit: int = 230) -> str:
     """
     p, f = os.path.split(os.path.normpath(path))
     f, e = os.path.splitext(f)
-    f_max = limit - len(e.encode("utf-8"))
+    if limit <= 0:
+        return os.path.join(p, "")
+    e_bytes = e.encode("utf-8")
+    if len(e_bytes) >= limit:
+        e_trunc = e_bytes[:limit].decode("utf-8", errors="ignore")
+        return os.path.join(p, e_trunc)
+    f_max = max(limit - len(e_bytes), 0)
     f = unicodedata.normalize("NFC", f)
-    f_trunc = f.encode()[:f_max].decode("utf-8", errors="ignore")
+    f_trunc = f.encode("utf-8")[:f_max].decode("utf-8", errors="ignore")
     return os.path.join(p, f_trunc + e)
+
+
+_TELEGRAM_HOSTS = {"t.me", "telegram.me", "telegram.dog"}
 
 
 def extract_info_from_link(link: str) -> Link:
     """Extract info from link"""
+    if not isinstance(link, str):
+        return Link()
     if link in ("me", "self"):
         return Link(group_id=link)
 
     try:
         u = urlparse(link)
+        host = (u.hostname or "").lower()
+        if u.scheme not in ("http", "https") or host not in _TELEGRAM_HOSTS:
+            return Link()
         paths = [p for p in u.path.split("/") if p]
         query = parse_qs(u.query)
     except ValueError:
         return Link()
 
     result = Link()
-
-    if "comment" in query:
-        result.group_id = paths[0]
-        result.comment_id = int(query["comment"][0])
-    elif len(paths) == 1 and paths[0] != "c":
-        result.group_id = paths[0]
-    elif len(paths) == 2:
-        if paths[0] == "c":
-            result.group_id = int(f"-100{paths[1]}")
-        else:
+    try:
+        if "comment" in query:
+            if not paths or not query["comment"]:
+                return Link()
             result.group_id = paths[0]
-            result.post_id = int(paths[1])
-    elif len(paths) == 3:
-        if paths[0] == "c":
-            result.group_id = int(f"-100{paths[1]}")
-            result.post_id = int(paths[2])
-        else:
+            result.comment_id = int(query["comment"][0])
+        elif len(paths) == 1 and paths[0] != "c":
             result.group_id = paths[0]
-            result.topic_id = int(paths[1])
-            result.post_id = int(paths[2])
-    elif len(paths) == 4 and paths[0] == "c":
-        result.group_id = int(f"-100{paths[1]}")
-        result.topic_id = int(paths[2])
-        result.post_id = int(paths[3])
+        elif len(paths) == 2:
+            if paths[0] == "c":
+                result.group_id = int(f"-100{paths[1]}")
+            else:
+                result.group_id = paths[0]
+                result.post_id = int(paths[1])
+        elif len(paths) == 3:
+            if paths[0] == "c":
+                result.group_id = int(f"-100{paths[1]}")
+                result.post_id = int(paths[2])
+            else:
+                result.group_id = paths[0]
+                result.topic_id = int(paths[1])
+                result.post_id = int(paths[2])
+        elif len(paths) == 4 and paths[0] == "c":
+            result.group_id = int(f"-100{paths[1]}")
+            result.topic_id = int(paths[2])
+            result.post_id = int(paths[3])
+    except ValueError:
+        return Link()
 
     return result
 
@@ -270,6 +298,9 @@ def validate_title(title: str) -> str:
 
     r_str = r"[/\\:*?\"<>|\n]"  # '/ \ : * ? " < > |'
     new_title = re.sub(r_str, "_", title)
+    new_title = new_title.replace("\r", "_").replace("\x00", "")
+    if new_title in (".", ".."):
+        return "_"
     return new_title
 
 
@@ -280,7 +311,9 @@ def create_progress_bar(progress, total_bars=10):
     progress_bar = create_progress_bar(progress)
     print(f'Progress: [{progress_bar}] ({progress}%)')
     """
-    completed_bars = int(progress * total_bars / 100)
+    total_bars = max(int(total_bars), 0)
+    clamped = max(0.0, min(100.0, float(progress)))
+    completed_bars = int(clamped * total_bars / 100)
     remaining_bars = total_bars - completed_bars
     progress_bar = "█" * completed_bars + "░" * remaining_bars
     return progress_bar

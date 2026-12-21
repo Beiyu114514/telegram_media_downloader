@@ -116,19 +116,23 @@ const mediaOptions = computed(() => {
   }))
 })
 
-const pathPrefixOptions = computed(() =>
-  (config.value?.options.file_path_prefix ?? []).map((value) => ({
+const pathPrefixOptions = computed(() => {
+  const configured = config.value?.options.file_path_prefix ?? []
+  const extra = form.file_path_prefix.filter((value) => !configured.includes(value))
+  return [...configured, ...extra].map((value) => ({
     value,
     label: t(`option.file_path_prefix.${value}`),
-  })),
-)
+  }))
+})
 
-const namePrefixOptions = computed(() =>
-  (config.value?.options.file_name_prefix ?? []).map((value) => ({
+const namePrefixOptions = computed(() => {
+  const configured = config.value?.options.file_name_prefix ?? []
+  const extra = form.file_name_prefix.filter((value) => !configured.includes(value))
+  return [...configured, ...extra].map((value) => ({
     value,
     label: t(`option.file_name_prefix.${value}`),
-  })),
-)
+  }))
+})
 
 const secretRows = computed(() => {
   const secrets = config.value?.secrets
@@ -250,6 +254,9 @@ function resetForm(): void {
 }
 
 async function reload(): Promise<void> {
+  if (dirty.value && typeof window !== 'undefined' && !window.confirm(t('config.unsaved'))) {
+    return
+  }
   resetConfigFeedback()
   await loadConfig()
 }
@@ -282,9 +289,9 @@ async function submit(): Promise<void> {
       </Button>
     </div>
 
-    <Alert v-if="configError" variant="destructive">
+    <Alert v-if="configError && config" variant="destructive">
       <TriangleExclamationPoint class="size-4" />
-      <AlertDescription>{{ configError }}</AlertDescription>
+      <AlertDescription>{{ t(configError) }}</AlertDescription>
     </Alert>
 
     <Alert
@@ -310,7 +317,7 @@ async function submit(): Promise<void> {
       class="items-center justify-center gap-3 py-12 text-muted-foreground"
     >
       <TriangleExclamationPoint class="size-5" />
-      <span class="text-sm">{{ t('config.load_error') }}</span>
+      <span class="text-sm">{{ configError ? t(configError) : t('config.load_error') }}</span>
       <Button size="sm" type="button" @click="loadConfig">
         {{ t('config.retry') }}
       </Button>
@@ -652,7 +659,7 @@ async function submit(): Promise<void> {
             class="flex items-center gap-1.5 text-emerald-600 dark:text-emerald-400"
           >
             <CircleCheck class="size-4" />
-            {{ t('config.saved') }}
+            {{ restartRequired ? t('config.restart_notice') : t('config.saved') }}
           </span>
         </div>
         <div class="flex items-center justify-end gap-2">

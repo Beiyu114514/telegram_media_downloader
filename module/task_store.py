@@ -156,13 +156,19 @@ def _load_locked() -> Dict[str, dict]:
                         tasks[str(key)] = dict(value)
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning(f"Failed to load task store {path}: {exc}")
+            try:
+                backup_path = f"{path}.corrupt.{int(time.time())}"
+                os.replace(path, backup_path)
+                logger.warning(f"Backed up corrupt task store to {backup_path}")
+            except OSError:
+                pass
     _tasks = tasks
     _loaded_path = path
     return _tasks
 
 
-def _atomic_write_locked() -> None:
-    """Atomically write the full task map to disk."""
+def _atomic_write_locked() -> bool:
+    """Atomically write the full task map to disk. Returns True on success."""
     tasks = _tasks or {}
     path = get_task_file()
     directory = os.path.dirname(os.path.abspath(path))
@@ -189,8 +195,19 @@ def _atomic_write_locked() -> None:
             os.fsync(tmp_file.fileno())
         os.replace(tmp_path, path)
         tmp_path = None
+        if hasattr(os, "O_DIRECTORY"):
+            try:
+                dir_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+        return True
     except Exception as exc:  # pragma: no cover - defensive
         logger.warning(f"Failed to persist task store {path}: {exc}")
+        return False
     finally:
         if tmp_path and os.path.exists(tmp_path):
             try:
@@ -236,7 +253,9 @@ def _persist_locked() -> None:
 def _flush_batch_locked(state: _BatchState) -> None:
     """Trim history and write all pending task-store changes."""
     _trim_history_locked()
-    _atomic_write_locked()
+    ok = _atomic_write_locked()
+    if ok is False:
+        return
     state.dirty = False
     state.pending_ops = 0
     state.last_flush = time.monotonic()
@@ -244,12 +263,12 @@ def _flush_batch_locked(state: _BatchState) -> None:
 
 @contextmanager
 def batch(max_ops: int = BATCH_MAX_OPS, max_interval: float = BATCH_MAX_INTERVAL):
-    """Coalesce task-store writes while many tasks are queued at once.
-
-    The in-memory state stays immediately consistent; full JSON rewrites are
-    flushed periodically and once more when the block exits (including on
-    exceptions).
-    """
+    """Coalesce task-store writes while many tasks are queued at once."""
+    outer = _batch_state.get()
+    if outer is not None:
+        # Reuse active outer batch state so nested blocks do not clobber it.
+        yield outer
+        return
     state = _BatchState(max_ops=max(1, max_ops), max_interval=max(max_interval, 0.0))
     token = _batch_state.set(state)
     try:
@@ -328,10 +347,13 @@ def mark_pending(
     """Persist a task in the pending queue before it is downloaded."""
     with _lock:
         tasks = _load_locked()
-        key = _task_key(chat_id, message_id)
+        resolved_chat_id = (
+            getattr(node, "chat_id", None) if chat_id is None else chat_id
+        )
+        key = _task_key(resolved_chat_id, message_id)
         existing = tasks.get(key)
         record = _build_record(
-            chat_id,
+            resolved_chat_id,
             message_id,
             node=node,
             status=TASK_STATUS_PENDING,
@@ -362,11 +384,14 @@ def mark_downloading(
     now = time.time()
     with _lock:
         tasks = _load_locked()
-        key = _task_key(chat_id, message_id)
+        resolved_chat_id = (
+            getattr(node, "chat_id", None) if chat_id is None else chat_id
+        )
+        key = _task_key(resolved_chat_id, message_id)
         record = tasks.get(key)
         if record is None:
             record = _build_record(
-                chat_id,
+                resolved_chat_id,
                 message_id,
                 node=node,
                 status=TASK_STATUS_DOWNLOADING,
@@ -412,11 +437,14 @@ def mark_finished(
     now = time.time()
     with _lock:
         tasks = _load_locked()
-        key = _task_key(chat_id, message_id)
+        resolved_chat_id = (
+            getattr(node, "chat_id", None) if chat_id is None else chat_id
+        )
+        key = _task_key(resolved_chat_id, message_id)
         record = tasks.get(key)
         if record is None:
             record = _build_record(
-                chat_id,
+                resolved_chat_id,
                 message_id,
                 node=node,
                 status=status,

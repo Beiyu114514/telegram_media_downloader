@@ -1,7 +1,7 @@
 """Rewrite pyrogram.get_chat_history"""
 
 from datetime import datetime
-from typing import AsyncGenerator, Optional, Union
+from typing import AsyncGenerator, Union
 
 import pyrogram
 from loguru import logger
@@ -49,7 +49,7 @@ async def get_chunk_v2(
                 min_id=0,
                 hash=0,
             ),
-            sleep_threshold=60,
+            sleep_threshold=0,
         ),
         replies=0,
     )
@@ -71,13 +71,19 @@ async def get_chat_history_v2(
     offset_date: datetime = utils.zero_datetime(),
     reverse: bool = False,
     node=None,
-) -> Optional[AsyncGenerator["types.Message", None]]:
+) -> AsyncGenerator["types.Message", None]:
     """Get messages from a chat history."""
     current = 0
     total = limit or (1 << 31) - 1
-    limit = min(100, total)
+    first_chunk = True
 
     while True:
+        chunk_limit = min(100, total - current)
+        if chunk_limit <= 0:
+            return
+        chunk_offset = offset if first_chunk else 0
+        first_chunk = False
+
         flood_attempts = 0
         chunk_flood_total = 0.0
         while True:
@@ -87,8 +93,8 @@ async def get_chat_history_v2(
                 messages = await get_chunk_v2(
                     client=self,
                     chat_id=chat_id,
-                    limit=limit,
-                    offset=offset,
+                    limit=chunk_limit,
+                    offset=chunk_offset,
                     max_id=max_id + 1 if max_id else 0,
                     from_message_id=offset_id,
                     from_date=offset_date,
@@ -109,18 +115,30 @@ async def get_chat_history_v2(
                 logger.warning(
                     f"get_chat_history FloodWait {wait_val}s for chat {chat_id}, waiting"
                 )
-                # The next iteration waits for the global cooldown before
-                # retrying, honoring stop requests.
 
         if not messages:
-            break_count = offset_id - 1
-            async for message in self.get_chat_history(chat_id):
-                if break_count:
-                    break_count -= 1
-                    continue
-                if len(messages) >= limit + 1:
-                    break
-                messages.append(message)
+            # Avoid scanning an entire chat or looping on reverse=True end-of-history.
+            if reverse or max_id or offset_id <= 0:
+                return
+            if not await wait_for_cooldown(node, sleep_func=sleep_with_stop):
+                return
+            break_count = max(offset_id - 1, 0)
+            fallback_count = 0
+            try:
+                async for message in self.get_chat_history(chat_id):
+                    if node and getattr(node, "is_stop_transmission", False):
+                        return
+                    if break_count > 0:
+                        break_count -= 1
+                        continue
+                    messages.append(message)
+                    fallback_count += 1
+                    if fallback_count >= chunk_limit + 1:
+                        break
+            except _FLOOD_ERROR_TYPES as wait_err:
+                wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
+                record_flood_wait(wait_val)
+                raise
             if not messages:
                 return
 

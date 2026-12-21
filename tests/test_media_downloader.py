@@ -126,10 +126,6 @@ def rest_app(conf: dict):
     flood_wait.clear_cooldown()
 
 
-def mock_manage_duplicate_file(file_path: str) -> str:
-    return file_path
-
-
 def raise_keyboard_interrupt():
     raise KeyboardInterrupt
 

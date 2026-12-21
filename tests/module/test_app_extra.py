@@ -80,7 +80,7 @@ class TaskNodeTestCase(unittest.TestCase):
 
         node = TaskNode(1)
         limit = LimitCall(max_limit_call_times=1, last_call_time=0)
-        with mock.patch.object(app_module.time, "time", return_value=100):
+        with mock.patch.object(app_module.time, "monotonic", return_value=100):
             _run(limit.wait(node))
         self.assertEqual(limit.limit_call_times, 1)
         self.assertEqual(limit.last_call_time, 100)
@@ -92,7 +92,7 @@ class TaskNodeTestCase(unittest.TestCase):
             node.is_stop_transmission = True
 
         with mock.patch.object(
-            app_module.time, "time", return_value=101
+            app_module.time, "monotonic", return_value=101
         ), mock.patch.object(app_module.asyncio, "sleep", new=fake_sleep):
             _run(limit.wait(node))
 

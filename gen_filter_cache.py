@@ -1,3 +1,9 @@
 from module.filter import Filter
 
-Filter()
+
+def main():
+    Filter()
+
+
+if __name__ == "__main__":
+    main()

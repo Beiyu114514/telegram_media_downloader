@@ -1,47 +1,69 @@
-"""Web UI for media downloader.
+"""Flask web server bootstrap for the REST API, SSE stream and Vue SPA."""
 
-Serves the built Vue SPA plus the JSON/SSE API under /api/v1.
-"""
-
-import hashlib
 import logging
 import os
+import secrets
 import threading
 
 from flask import Flask, jsonify, make_response, request
+from loguru import logger
+from werkzeug.exceptions import NotFound
 
 from module.app import Application
 from module.web import api, events
-from module.web.auth import AUTH_REQUIRED_KEY, LOGIN_SECRET_KEY
-from module.web.auth import login_manager as _login_manager
+from module.web.auth import (
+    AUTH_REQUIRED_KEY,
+    LOGIN_SECRET_KEY,
+    WEB_HOST_KEY,
+    is_allowed_host,
+    is_loopback_host,
+    login_manager as _login_manager,
+    revoke_all_sessions,
+)
 
-log = logging.getLogger("werkzeug")
-log.setLevel(logging.ERROR)
+# Keep Werkzeug warnings/errors visible while suppressing noisy access logs.
+logging.getLogger("werkzeug").setLevel(logging.WARNING)
 
 _STATIC_FOLDER = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "static"
 )
+_init_lock = threading.Lock()
+_server_started = False
 
 _flask_app = Flask(__name__, static_folder=_STATIC_FOLDER, static_url_path="/static")
-_flask_app.secret_key = "tdl"
+_flask_app.secret_key = secrets.token_bytes(32)
 _flask_app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 _flask_app.config["SESSION_COOKIE_HTTPONLY"] = True
+_flask_app.config["MAX_CONTENT_LENGTH"] = 1 * 1024 * 1024  # 1 MiB
 _flask_app.config[AUTH_REQUIRED_KEY] = False
 _flask_app.config[LOGIN_SECRET_KEY] = ""
+_flask_app.config[WEB_HOST_KEY] = "127.0.0.1"
 
 _login_manager.init_app(_flask_app)
 _flask_app.register_blueprint(api.api_bp)
 _flask_app.register_blueprint(events.events_bp)
 
 
+@_flask_app.before_request
+def _check_host_header():
+    if _flask_app.config.get("TESTING"):
+        return None
+    if not is_allowed_host():
+        return jsonify({"error": "invalid_host", "message": "host header rejected"}), 400
+    return None
+
+
+@_flask_app.after_request
+def _apply_security_headers(response):
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    return response
+
+
 @_login_manager.unauthorized_handler
 def unauthorized():
-    """Return JSON 401 for API calls instead of an HTML redirect."""
-    if request.path.startswith("/api/"):
-        return (
-            jsonify({"error": "unauthorized", "message": "authentication required"}),
-            401,
-        )
+    """Return JSON 401 instead of an HTML redirect."""
     return jsonify({"error": "unauthorized", "message": "authentication required"}), 401
 
 
@@ -49,7 +71,8 @@ def _serve_index():
     """Serve the built SPA entry HTML."""
     try:
         response = make_response(_flask_app.send_static_file("ui/index.html"))
-    except Exception:  # pylint: disable=broad-except
+    except (NotFound, OSError) as exc:
+        logger.warning(f"Web UI entry file unavailable: {exc}")
         return (
             jsonify(
                 {
@@ -76,33 +99,70 @@ def get_flask_app() -> Flask:
 
 
 def run_web_server(app: Application):
-    """Run the Flask development server."""
-    get_flask_app().run(
-        app.web_host,
-        app.web_port,
-        debug=app.debug_web,
+    """Run the web server (preferring waitress in non-debug mode when installed)."""
+    flask_app = get_flask_app()
+    host = app.web_host
+    port = app.web_port
+    debug = bool(app.debug_web)
+
+    if debug and not is_loopback_host(host):
+        logger.warning(
+            f"Refusing to enable Flask interactive debugger on non-loopback host {host}; disabling debug mode."
+        )
+        debug = False
+
+    if not debug:
+        try:
+            waitress = __import__("waitress")
+        except ImportError:
+            logger.warning(
+                "waitress is not installed; falling back to Flask threaded dev server."
+            )
+        else:
+            waitress.serve(flask_app, host=host, port=port, threads=16)
+            return
+
+    flask_app.run(
+        host,
+        port,
+        debug=debug,
         use_reloader=False,
         threaded=True,
     )
 
 
-# pylint: disable = W0603
 def init_web(app: Application):
-    """Configure auth and start the web server thread."""
-    login_secret = app.web_login_secret or ""
-    _flask_app.secret_key = hashlib.sha256(
-        (login_secret or "telegram-media-downloader").encode("utf-8")
-    ).hexdigest()
-    _flask_app.config["TMD_APPLICATION"] = app
-    _flask_app.config[AUTH_REQUIRED_KEY] = bool(login_secret)
-    _flask_app.config[LOGIN_SECRET_KEY] = login_secret
-    _flask_app.config["LOGIN_DISABLED"] = not bool(login_secret)
+    """Configure auth and start the web server thread once."""
+    global _server_started  # pylint: disable=global-statement
+    raw_secret = app.web_login_secret
+    login_secret = raw_secret if isinstance(raw_secret, str) and raw_secret.strip() else ""
 
-    if app.debug_web:
-        threading.Thread(target=run_web_server, args=(app,)).start()
-    else:
-        threading.Thread(
-            target=run_web_server,
-            daemon=True,
-            args=(app,),
-        ).start()
+    with _init_lock:
+        old_secret = _flask_app.config.get(LOGIN_SECRET_KEY, "")
+        if login_secret != old_secret:
+            revoke_all_sessions()
+        _flask_app.secret_key = secrets.token_bytes(32)
+        _flask_app.config["TMD_APPLICATION"] = app
+        _flask_app.config[AUTH_REQUIRED_KEY] = bool(login_secret)
+        _flask_app.config[LOGIN_SECRET_KEY] = login_secret
+        _flask_app.config["LOGIN_DISABLED"] = not bool(login_secret)
+        _flask_app.config[WEB_HOST_KEY] = str(getattr(app, "web_host", "127.0.0.1"))
+        _flask_app.config["SESSION_COOKIE_SECURE"] = bool(
+            getattr(app, "web_cookie_secure", False)
+        )
+
+        if not login_secret and not is_loopback_host(_flask_app.config[WEB_HOST_KEY]):
+            logger.error(
+                f"web_login_secret is empty while web_host={_flask_app.config[WEB_HOST_KEY]}; "
+                "remote access will be blocked until web_login_secret is configured."
+            )
+
+        if _server_started:
+            return
+        _server_started = True
+
+    threading.Thread(
+        target=run_web_server,
+        daemon=True,
+        args=(app,),
+    ).start()

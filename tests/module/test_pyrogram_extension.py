@@ -1177,9 +1177,17 @@ class StatusAndUtilityTestCase(unittest.TestCase):
     def test_check_user_permission(self):
         client = mock.Mock()
         client.get_chat_member = mock.AsyncMock(
-            return_value=SimpleNamespace(permissions=None)
+            return_value=SimpleNamespace(
+                status=pe.enums.ChatMemberStatus.MEMBER, permissions=None
+            )
         )
         self.assertTrue(_run(pe.check_user_permission(client, 1, 2)))
+        client.get_chat_member = mock.AsyncMock(
+            return_value=SimpleNamespace(
+                status=pe.enums.ChatMemberStatus.BANNED, permissions=None
+            )
+        )
+        self.assertFalse(_run(pe.check_user_permission(client, 1, 2)))
         client.get_chat_member = mock.AsyncMock(
             return_value=SimpleNamespace(
                 permissions=SimpleNamespace(can_send_media_messages=True)

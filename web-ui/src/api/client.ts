@@ -25,6 +25,7 @@ export class ApiError extends Error {
 }
 
 let unauthorizedHandler: (() => void) | null = null
+const DEFAULT_TIMEOUT_MS = 15_000
 
 export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler
@@ -36,28 +37,51 @@ interface ErrorPayload {
   fields?: Record<string, string>
 }
 
+function isPlainRecord(value: unknown): value is Record<string, string> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value)
+}
+
 async function readError(response: Response): Promise<ErrorPayload> {
   try {
     const data = (await response.json()) as {
-      error?: string
-      message?: string
-      fields?: Record<string, string>
+      error?: unknown
+      message?: unknown
+      fields?: unknown
     }
     return {
-      code: data.error || 'request_failed',
-      message: data.message || response.statusText,
-      fields: data.fields,
+      code: typeof data.error === 'string' && data.error ? data.error : 'request_failed',
+      message:
+        typeof data.message === 'string' && data.message
+          ? data.message
+          : response.statusText,
+      fields: isPlainRecord(data.fields) ? data.fields : undefined,
     }
   } catch {
     return { code: 'request_failed', message: response.statusText }
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+async function request<T>(
+  path: string,
+  init: RequestInit = {},
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+): Promise<T> {
   const headers = new Headers(init.headers)
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }
+
+  const controller = new AbortController()
+  const externalSignal = init.signal
+  const onExternalAbort = () => controller.abort()
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort()
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true })
+    }
+  }
+  const timeoutTimer = setTimeout(() => controller.abort(), timeoutMs)
 
   let response: Response
   try {
@@ -65,9 +89,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       credentials: 'same-origin',
       ...init,
       headers,
+      signal: controller.signal,
     })
   } catch {
     throw new ApiError(0, 'network_error', 'network error')
+  } finally {
+    clearTimeout(timeoutTimer)
+    if (externalSignal) {
+      externalSignal.removeEventListener('abort', onExternalAbort)
+    }
   }
 
   if (response.status === 401) {
@@ -83,7 +113,11 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     throw new ApiError(response.status, info.code, info.message, info.fields)
   }
 
-  return (await response.json()) as T
+  try {
+    return (await response.json()) as T
+  } catch {
+    throw new ApiError(response.status, 'invalid_response', 'invalid JSON response')
+  }
 }
 
 export interface DownloadQuery {
@@ -93,6 +127,7 @@ export interface DownloadQuery {
   page_size?: number
   sort?: string
   order?: 'asc' | 'desc'
+  signal?: AbortSignal
 }
 
 export function getMeta(): Promise<Meta> {
@@ -126,7 +161,9 @@ export function getDownloads(params: DownloadQuery): Promise<TaskListResponse> {
   if (params.sort) search.set('sort', params.sort)
   if (params.order) search.set('order', params.order)
   const query = search.toString()
-  return request<TaskListResponse>(`/api/v1/downloads${query ? `?${query}` : ''}`)
+  return request<TaskListResponse>(`/api/v1/downloads${query ? `?${query}` : ''}`, {
+    signal: params.signal,
+  })
 }
 
 export function control(action: 'pause' | 'resume'): Promise<Summary> {

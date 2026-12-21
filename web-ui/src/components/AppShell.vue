@@ -12,7 +12,6 @@ import {
 } from '@lucide/vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { locale, t, toggleLocale } from '../i18n'
 import { useDownloadStore, type ConnectionState } from '../stores/downloads'
 import { useUiStore } from '../stores/ui'
@@ -45,7 +44,7 @@ const connectionLabel = computed(() => t(CONNECTION_KEYS[connection.value]))
 const connectionDotClass = computed(() => {
   if (connection.value === 'connected') return 'bg-emerald-500'
   if (connection.value === 'polling') return 'bg-amber-500'
-  return 'animate-pulse bg-muted-foreground'
+  return 'animate-pulse motion-reduce:animate-none bg-muted-foreground'
 })
 
 const view = ref<'downloads' | 'settings'>(
@@ -59,14 +58,8 @@ function setView(next: 'downloads' | 'settings'): void {
   if (typeof window !== 'undefined') {
     const hash = next === 'settings' ? '#/settings' : '#/'
     if (window.location.hash !== hash) {
-      window.history.replaceState(null, '', hash)
+      window.location.hash = hash
     }
-  }
-}
-
-function onViewChange(value: unknown): void {
-  if (value === 'downloads' || value === 'settings') {
-    setView(value)
   }
 }
 
@@ -171,36 +164,43 @@ onBeforeUnmount(() => {
     </header>
 
     <main class="mx-auto flex w-full max-w-6xl flex-1 flex-col gap-6 px-4 py-6 sm:px-6">
-      <Tabs
-        :model-value="view"
-        class="w-fit"
-        @update:model-value="onViewChange"
+      <nav
+        class="inline-flex w-fit items-center gap-1 rounded-lg bg-muted p-1 text-muted-foreground"
+        :aria-label="`${t('nav.downloads')} / ${t('nav.settings')}`"
       >
-        <TabsList aria-label="Main navigation">
-          <TabsTrigger
-            value="downloads"
-            class="gap-1.5"
-            :aria-current="view === 'downloads' ? 'page' : undefined"
-          >
-            <Download class="size-4" />
-            {{ t('nav.downloads') }}
-          </TabsTrigger>
-          <TabsTrigger
-            value="settings"
-            class="gap-1.5"
-            :aria-current="view === 'settings' ? 'page' : undefined"
-          >
-            <Settings class="size-4" />
-            {{ t('nav.settings') }}
-          </TabsTrigger>
-        </TabsList>
-      </Tabs>
+        <Button
+          :variant="view === 'downloads' ? 'secondary' : 'ghost'"
+          size="sm"
+          class="gap-1.5"
+          :class="view === 'downloads' ? 'bg-background text-foreground shadow-sm hover:bg-background' : ''"
+          type="button"
+          :aria-current="view === 'downloads' ? 'page' : undefined"
+          @click="setView('downloads')"
+        >
+          <Download class="size-4" />
+          {{ t('nav.downloads') }}
+        </Button>
+        <Button
+          :variant="view === 'settings' ? 'secondary' : 'ghost'"
+          size="sm"
+          class="gap-1.5"
+          :class="view === 'settings' ? 'bg-background text-foreground shadow-sm hover:bg-background' : ''"
+          type="button"
+          :aria-current="view === 'settings' ? 'page' : undefined"
+          @click="setView('settings')"
+        >
+          <Settings class="size-4" />
+          {{ t('nav.settings') }}
+        </Button>
+      </nav>
 
       <template v-if="view === 'downloads'">
         <SummaryBar />
         <DownloadBoard />
       </template>
-      <ConfigPanel v-else />
+      <KeepAlive v-else>
+        <ConfigPanel />
+      </KeepAlive>
 
       <footer class="flex justify-center gap-1.5 py-2 text-xs text-muted-foreground">
         <span>{{ t('footer') }}</span>

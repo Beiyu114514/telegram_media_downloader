@@ -30,6 +30,9 @@ class _FakeProcess:
     async def wait(self):
         return self.returncode
 
+    async def communicate(self):
+        return b"", None
+
 
 def _run(coro):
     return asyncio.run(coro)
@@ -59,31 +62,37 @@ class CloudDriveTestCase(unittest.TestCase):
         CloudDrive.init_upload_adapter(config)
         self.assertIsNotNone(config.aligo)
 
-    def test_rclone_mkdir_invokes_popen(self):
+    def test_rclone_mkdir_invokes_exec(self):
         config = CloudDriveConfig(rclone_path="rclone")
-        with mock.patch("module.cloud_drive.Popen") as popen:
-            popen.return_value.__enter__.return_value = mock.Mock()
-            CloudDrive.rclone_mkdir(config, "/remote")
-            popen.assert_called_once()
-            self.assertIn("mkdir", popen.call_args[0][0])
+        proc = _FakeProcess([])
+        with mock.patch(
+            "module.cloud_drive.asyncio.create_subprocess_exec",
+            new=mock.AsyncMock(return_value=proc),
+        ) as exec_mock:
+            ok = _run(CloudDrive.rclone_mkdir(config, "/remote"))
+            self.assertTrue(ok)
+            exec_mock.assert_awaited_once()
+            self.assertEqual(exec_mock.call_args[0][:3], ("rclone", "mkdir", "/remote/"))
 
     def test_aligo_mkdir(self):
         aligo = mock.Mock()
         aligo.get_folder_by_path.return_value = None
+        aligo.create_folder.return_value = {"file_id": "new_id"}
         config = CloudDriveConfig(upload_adapter="aligo")
         config.aligo = aligo
-        CloudDrive.aligo_mkdir(config, "/remote")
+        folder_id = CloudDrive.aligo_mkdir(config, "/remote")
+        self.assertEqual(folder_id, "new_id")
         aligo.create_folder.assert_called_once_with(
-            name="/remote", check_name_mode="refuse"
+            name="remote", check_name_mode="refuse"
         )
 
         aligo.reset_mock()
         aligo.get_folder_by_path.return_value = {"file_id": "1"}
-        CloudDrive.aligo_mkdir(config, "/remote")
+        self.assertEqual(CloudDrive.aligo_mkdir(config, "/remote"), "1")
         aligo.create_folder.assert_not_called()
 
         config.aligo = None
-        CloudDrive.aligo_mkdir(config, "/remote")
+        self.assertIsNone(CloudDrive.aligo_mkdir(config, "/remote"))
 
     def test_zip_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -93,6 +102,7 @@ class CloudDriveTestCase(unittest.TestCase):
             zip_path = CloudDrive.zip_file(file_path)
             self.assertTrue(os.path.exists(zip_path))
             self.assertTrue(zip_path.endswith(".zip"))
+            self.assertNotEqual(zip_path, file_path)
 
     def test_rclone_upload_file_success_and_delete(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -107,14 +117,14 @@ class CloudDriveTestCase(unittest.TestCase):
             )
             proc = _FakeProcess([b"Transferred: 1 / 1, 100%, 0 B/s, ETA 0s\n"])
             with mock.patch.object(
-                CloudDrive, "rclone_mkdir"
+                CloudDrive, "rclone_mkdir", new=mock.AsyncMock(return_value=True)
             ) as mkdir_mock, mock.patch(
-                "module.cloud_drive.asyncio.create_subprocess_shell",
+                "module.cloud_drive.asyncio.create_subprocess_exec",
                 new=mock.AsyncMock(return_value=proc),
             ):
                 result = _run(CloudDrive.rclone_upload_file(config, tmp, local_file))
             self.assertTrue(result)
-            mkdir_mock.assert_called_once()
+            mkdir_mock.assert_awaited_once()
             self.assertEqual(config.total_upload_success_file_count, 1)
             self.assertFalse(os.path.exists(local_file))
 
@@ -139,8 +149,10 @@ class CloudDriveTestCase(unittest.TestCase):
             async def callback(*args):
                 calls.append(args)
 
-            with mock.patch.object(CloudDrive, "rclone_mkdir"), mock.patch(
-                "module.cloud_drive.asyncio.create_subprocess_shell",
+            with mock.patch.object(
+                CloudDrive, "rclone_mkdir", new=mock.AsyncMock(return_value=True)
+            ), mock.patch(
+                "module.cloud_drive.asyncio.create_subprocess_exec",
                 new=mock.AsyncMock(return_value=proc),
             ):
                 result = _run(
@@ -160,7 +172,7 @@ class CloudDriveTestCase(unittest.TestCase):
     def test_rclone_upload_file_error_returns_false(self):
         config = CloudDriveConfig(enable_upload_file=True)
         with mock.patch.object(
-            CloudDrive, "rclone_mkdir", side_effect=RuntimeError("boom")
+            CloudDrive, "rclone_mkdir", new=mock.AsyncMock(side_effect=RuntimeError("boom"))
         ):
             result = _run(CloudDrive.rclone_upload_file(config, "", "missing.mp4"))
         self.assertFalse(result)
@@ -188,7 +200,7 @@ class CloudDriveTestCase(unittest.TestCase):
             self.assertTrue(result)
             self.assertEqual(config.total_upload_success_file_count, 1)
             self.assertFalse(os.path.exists(local_file))
-            self.assertEqual(config.dir_cache["/remote//"], "folder")
+            self.assertEqual(config.dir_cache["/remote/"], "folder")
 
     def test_aligo_upload_file_zip(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -207,8 +219,7 @@ class CloudDriveTestCase(unittest.TestCase):
             result = CloudDrive.aligo_upload_file(config, tmp, local_file)
             self.assertTrue(result)
             self.assertTrue(os.path.exists(local_file))
-            zip_path = os.path.splitext(local_file)[0] + ".zip"
-            self.assertFalse(os.path.exists(zip_path))
+            self.assertEqual(len([n for n in os.listdir(tmp) if n.endswith(".zip")]), 0)
 
     def test_aligo_upload_file_exception(self):
         config = CloudDriveConfig(upload_adapter="aligo")

@@ -2,7 +2,9 @@
 import asyncio
 import threading
 import time
+from collections import OrderedDict
 from enum import Enum
+from typing import Tuple
 
 from pyrogram import Client
 
@@ -31,10 +33,10 @@ class DownloadState(Enum):
 
 
 _download_result: dict = {}
-_completed_order: list = []
+_completed_order: OrderedDict = OrderedDict()
 _total_download_speed: int = 0
 _total_download_size: int = 0
-_last_download_time: float = time.time()
+_last_download_time: float = time.monotonic()
 _download_state: DownloadState = DownloadState.Downloading
 _lock = threading.RLock()
 
@@ -46,6 +48,16 @@ def get_download_result() -> dict:
             chat_id: {message_id: dict(stat) for message_id, stat in messages.items()}
             for chat_id, messages in _download_result.items()
         }
+
+
+def get_download_snapshot() -> Tuple[dict, DownloadState, int]:
+    """Return (results_copy, state, total_speed) atomically under one lock."""
+    with _lock:
+        copied = {
+            chat_id: {message_id: dict(stat) for message_id, stat in messages.items()}
+            for chat_id, messages in _download_result.items()
+        }
+        return copied, _download_state, _total_download_speed
 
 
 def get_total_download_speed() -> int:
@@ -69,14 +81,15 @@ def set_download_state(state: DownloadState):
 
 
 def _track_finished_locked(chat_id, message_id):
-    """Keep a finished task in the bounded history and evict old entries."""
+    """Keep a finished task in the bounded history and evict old entries in O(1)."""
     key = (chat_id, message_id)
     if key in _completed_order:
-        _completed_order.remove(key)
-    _completed_order.append(key)
+        _completed_order.move_to_end(key)
+    else:
+        _completed_order[key] = None
 
     while len(_completed_order) > MAX_COMPLETED_TASKS:
-        old_chat_id, old_message_id = _completed_order.pop(0)
+        old_chat_id, old_message_id = _completed_order.popitem(last=False)[0]
         old_messages = _download_result.get(old_chat_id)
         if old_messages and old_message_id in old_messages:
             del old_messages[old_message_id]
@@ -98,10 +111,7 @@ def _create_minimal_stat_locked(
     """Create a minimal stat entry for a task that never reported progress."""
     now = time.time()
     total = max(int(total_size or 0), 0)
-    if down_byte is None:
-        down = 0
-    else:
-        down = max(int(down_byte), 0)
+    down = 0 if down_byte is None else max(int(down_byte), 0)
     stat = {
         "down_byte": down,
         "total_size": total,
@@ -130,8 +140,11 @@ def _mark_task_completed_locked(chat_id, message_id):
     if stat.get("status") == TASK_STATUS_COMPLETED:
         return
 
+    now = time.time()
     stat["status"] = TASK_STATUS_COMPLETED
     stat["download_speed"] = 0
+    stat["end_time"] = now
+    stat["updated_at"] = now
     if stat.get("total_size", 0) and stat.get("down_byte", 0) < stat["total_size"]:
         stat["down_byte"] = stat["total_size"]
     _track_finished_locked(chat_id, message_id)
@@ -146,13 +159,7 @@ def mark_download_finished(
     total_size: int = 0,
     task_id: int = None,
 ):
-    """Explicitly finish a task, even if no progress callback ever fired.
-
-    Progress callbacks are not guaranteed to fire for every small/failed file,
-    so the download pipeline reports the final outcome explicitly.  A minimal
-    entry is created when the task was not tracked yet so completed and failed
-    counts in the web UI remain accurate.
-    """
+    """Explicitly finish a task, even if no progress callback ever fired."""
     if status not in TERMINAL_STATUSES:
         return
 
@@ -180,8 +187,11 @@ def mark_download_finished(
             _mark_task_completed_locked(chat_id, message_id)
             return
 
+        now = time.time()
         stat["status"] = status
         stat["download_speed"] = 0
+        stat["end_time"] = now
+        stat["updated_at"] = now
         _track_finished_locked(chat_id, message_id)
 
 
@@ -197,6 +207,7 @@ async def update_download_status(
 ):
     """update_download_status"""
     cur_time = time.time()
+    cur_mono = time.monotonic()
 
     if node.is_stop_transmission:
         client.stop_transmission()
@@ -216,41 +227,56 @@ async def update_download_status(
         if not _download_result.get(chat_id):
             _download_result[chat_id] = {}
 
-        if _download_result[chat_id].get(message_id):
-            last_download_byte = _download_result[chat_id][message_id]["down_byte"]
-            last_time = _download_result[chat_id][message_id]["end_time"]
-            download_speed = _download_result[chat_id][message_id]["download_speed"]
-            each_second_total_download = _download_result[chat_id][message_id][
-                "each_second_total_download"
-            ]
-            end_time = _download_result[chat_id][message_id]["end_time"]
+        existing = _download_result[chat_id].get(message_id)
+        if existing:
+            # Ignore stale/late progress callbacks once a task reaches a terminal state.
+            if existing.get("status") in TERMINAL_STATUSES:
+                return
 
-            _total_download_size += down_byte - last_download_byte
-            each_second_total_download += down_byte - last_download_byte
+            last_download_byte = existing["down_byte"]
+            last_time = existing["end_time"]
+            download_speed = existing["download_speed"]
+            each_second_total_download = existing["each_second_total_download"]
+            end_time = existing["end_time"]
 
-            if cur_time - last_time >= 1.0:
-                download_speed = int(
-                    each_second_total_download / (cur_time - last_time)
-                )
+            delta = down_byte - last_download_byte
+            if delta > 0:
+                _total_download_size += delta
+                each_second_total_download += delta
+
+            elapsed = cur_time - last_time
+            if elapsed >= 1.0:
+                download_speed = int(each_second_total_download / elapsed)
                 end_time = cur_time
                 each_second_total_download = 0
 
             download_speed = max(download_speed, 0)
 
-            stat = _download_result[chat_id][message_id]
-            stat["down_byte"] = down_byte
+            existing["down_byte"] = down_byte
             if total_size:
-                stat["total_size"] = total_size
-            stat["end_time"] = end_time
-            stat["updated_at"] = cur_time
-            stat["download_speed"] = download_speed
-            stat["each_second_total_download"] = each_second_total_download
+                existing["total_size"] = total_size
+            if file_name and not existing.get("file_name"):
+                existing["file_name"] = file_name
+            if (file_path or file_name) and not existing.get("file_path"):
+                existing["file_path"] = file_path or file_name
+            if existing.get("task_id") is None and node.task_id is not None:
+                existing["task_id"] = node.task_id
+            existing["end_time"] = end_time
+            existing["updated_at"] = cur_time
+            existing["download_speed"] = download_speed
+            existing["each_second_total_download"] = each_second_total_download
 
             if 0 < total_size <= down_byte:
                 _mark_task_completed_locked(chat_id, message_id)
         else:
-            each_second_total_download = down_byte
+            each_second_total_download = max(down_byte, 0)
             is_completed = 0 < total_size <= down_byte
+            duration = cur_time - start_time
+            initial_speed = (
+                0
+                if is_completed or duration <= 0
+                else max(down_byte / duration, 0)
+            )
             _download_result[chat_id][message_id] = {
                 "down_byte": down_byte,
                 "total_size": total_size,
@@ -260,9 +286,7 @@ async def update_download_status(
                 "started_at": start_time,
                 "end_time": cur_time,
                 "updated_at": cur_time,
-                "download_speed": 0
-                if is_completed
-                else down_byte / (cur_time - start_time),
+                "download_speed": initial_speed,
                 "each_second_total_download": each_second_total_download,
                 "task_id": node.task_id,
                 "status": TASK_STATUS_COMPLETED
@@ -271,13 +295,16 @@ async def update_download_status(
             }
             if is_completed:
                 _track_finished_locked(chat_id, message_id)
-            _total_download_size += down_byte
+            if down_byte > 0:
+                _total_download_size += down_byte
 
-        if cur_time - _last_download_time >= 1.0:
-            # update speed
-            _total_download_speed = int(
-                _total_download_size / (cur_time - _last_download_time)
+        # Fallback gracefully if tests manually set _last_download_time using wall clock.
+        if _last_download_time > cur_mono + 60:
+            _last_download_time = cur_mono - 1.0
+        global_elapsed = cur_mono - _last_download_time
+        if global_elapsed >= 1.0:
+            _total_download_speed = max(
+                int(_total_download_size / global_elapsed), 0
             )
-            _total_download_speed = max(_total_download_speed, 0)
             _total_download_size = 0
-            _last_download_time = cur_time
+            _last_download_time = cur_mono

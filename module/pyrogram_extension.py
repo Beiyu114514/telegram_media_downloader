@@ -51,7 +51,7 @@ from utils.meta_data import MetaData
 
 _mimetypes = MimeTypes()
 _mimetypes.readfp(StringIO(mime_types))
-_download_cache = Cache(1024 * 1024 * 1024)
+_download_cache = Cache(100_000)
 
 
 def reset_download_cache():
@@ -239,46 +239,60 @@ async def download_thumbnail(
                     expected file size.
     """
     thumbnail_file = None
-    if message.video.thumbs:
+    if message and getattr(message, "video", None) and message.video.thumbs:
         message = await fetch_message(client, message)
-        thumbnail = message.video.thumbs[0] if message.video.thumbs else None
+        if not message or not getattr(message, "video", None) or not message.video.thumbs:
+            return None
+        thumbnail = message.video.thumbs[0]
+        thumb_dir = os.path.join(temp_path, "thumbnail")
+        os.makedirs(thumb_dir, exist_ok=True)
         unique_name = os.path.join(
-            temp_path,
-            "thumbnail",
+            thumb_dir,
             f"thumb-{int(time.time())}-{secrets.token_hex(8)}.jpg",
         )
 
         max_attempts = 3
         for attempt in range(1, max_attempts + 1):
             try:
+                if not thumbnail:
+                    raise ValueError("Missing thumbnail reference")
                 thumbnail_file = await client.download_media(
                     thumbnail, file_name=unique_name
                 )
+                if not thumbnail_file or not os.path.exists(thumbnail_file):
+                    raise ValueError("Thumbnail download returned no file")
 
                 if os.path.getsize(thumbnail_file) == thumbnail.file_size:
                     break
 
+                actual_size = os.path.getsize(thumbnail_file)
+                try:
+                    os.remove(thumbnail_file)
+                except OSError:
+                    pass
                 raise ValueError(
-                    f"Thumbnail file size is {os.path.getsize(thumbnail_file)}"
+                    f"Thumbnail file size is {actual_size}"
                     f" bytes, actual {thumbnail.file_size}: {thumbnail_file}"
                 )
 
             except Exception as e:
+                thumbnail_file = None
                 if attempt == max_attempts:
                     logger.exception(
                         f"Failed to download thumbnail after {max_attempts}"
                         f" attempts: {e}"
                     )
                 else:
-                    message = await fetch_message(client, message)
                     logger.warning(
                         f"Attempt {attempt} to download thumbnail failed: {e}"
                     )
-                    # Wait 2 seconds before retrying
                     await asyncio.sleep(2)
-
-                thumbnail = None
-                thumbnail_file = None
+                    refetched = await fetch_message(client, message)
+                    if refetched and getattr(refetched, "video", None) and refetched.video.thumbs:
+                        message = refetched
+                        thumbnail = refetched.video.thumbs[0]
+                    else:
+                        thumbnail = None
     return thumbnail_file
 
 
@@ -302,6 +316,7 @@ async def upload_telegram_chat(
         if download_status is DownloadStatus.SuccessDownload or (
             download_status is DownloadStatus.SkipDownload and not message.media
         ):
+            uploaded = False
             try:
                 await upload_telegram_chat_message(
                     client,
@@ -311,11 +326,15 @@ async def upload_telegram_chat(
                     message,
                     file_name,
                 )
+                uploaded = True
             except Exception as e:
                 logger.exception(f"Upload file {file_name} error: {e}")
             finally:
-                if file_name and app.after_upload_telegram_delete:
-                    os.remove(file_name)
+                if uploaded and file_name and app.after_upload_telegram_delete:
+                    try:
+                        os.remove(file_name)
+                    except FileNotFoundError:
+                        pass
 
             # forward text
             # FIXME: fix upload text
@@ -502,14 +521,12 @@ async def _upload_signal_message(
         if node.reply_to_message:
             await node.reply_to_message.reply_video_note(
                 file_name,
-                caption=caption,
                 message_thread_id=node.topic_id,
             )
         else:
             await upload_user.send_video_note(
                 upload_telegram_chat_id,
                 file_name,
-                caption=caption,
                 progress=update_upload_stat,
                 progress_args=(
                     message.id,
@@ -523,13 +540,16 @@ async def _upload_signal_message(
     elif message.text:
         if node.reply_to_message:
             await node.reply_to_message.reply(
-                message.text if text is None else text, message_thread_id=node.topic_id
+                message.text if text is None else text,
+                message_thread_id=node.topic_id,
+                parse_mode=enums.ParseMode.HTML if text is not None else None,
             )
         else:
             await upload_user.send_message(
                 upload_telegram_chat_id,
                 message.text if text is None else text,
                 message_thread_id=node.topic_id,
+                parse_mode=enums.ParseMode.HTML if text is not None else None,
             )
 
 
@@ -569,19 +589,19 @@ def truncate_caption(
             right = mid - 1
 
     truncated_text = text[:left]
+    utf16_limit = get_utf16_length(truncated_text)
 
-    # If there are entities, need to adjust entity list
+    # If there are entities, adjust offsets/lengths using UTF-16 code units.
     if entities:
         truncated_entities = []
         for entity in entities:
-            if entity.offset >= left:
+            if entity.offset >= utf16_limit:
                 continue
-            if entity.offset + entity.length <= left:
+            if entity.offset + entity.length <= utf16_limit:
                 truncated_entities.append(entity)
             else:
-                # For entities that cross the truncation point, adjust length
                 new_entity = deepcopy(entity)
-                new_entity.length = left - entity.offset
+                new_entity.length = utf16_limit - entity.offset
                 truncated_entities.append(new_entity)
         return truncated_text, truncated_entities
 
@@ -594,36 +614,34 @@ async def process_caption(
     upload_telegram_chat_id,
     caption: str,
     caption_entities: Optional[List[pyrogram.types.MessageEntity]],
+    max_length: Optional[int] = None,
 ):
     """
-    Process message caption: Use plain text without formatting for ad filtering and synchronously update caption_entities.
-    After removing matched ad text, remove or adjust corresponding MessageEntity objects.
-
-    Args:
-        client: Pyrogram client instance
-        app: Application object containing replace_advertisement_list property
-            caption: Original caption text
-            caption_entities: List of MessageEntity objects
-
-        Returns:
-        str: Cleaned caption
+    Process message caption or text: remove ads, append escaped per-chat ad,
+    and truncate using UTF-16 Telegram limits.
     """
     if not caption:
         return None
 
     update_caption = caption
-    if caption and caption_entities:
+    if caption_entities:
         update_caption = pyrogram.parser.Parser.unparse(caption, caption_entities, True)
 
     for ad_text in app.replace_advertisement_list:
-        update_caption = update_caption.replace(ad_text, "")
+        if ad_text:
+            update_caption = update_caption.replace(ad_text, "")
 
     advertisement = app.group_add_advertisement.get(upload_telegram_chat_id, "")
+    escaped_ad = html.escape(advertisement) if advertisement else ""
 
     ad_length = get_utf16_length(f"\n{advertisement}" if advertisement else "")
 
-    max_caption_length = 4096 if client.me and client.me.is_premium else 1024
-    available_length = max_caption_length - ad_length
+    is_premium = bool(getattr(getattr(client, "me", None), "is_premium", False))
+    if max_length is None:
+        max_caption_length = 2048 if is_premium else 1024
+    else:
+        max_caption_length = max_length
+    available_length = max(0, max_caption_length - ad_length)
 
     try:
         new_caption, new_entities = await convect_caption_entities(
@@ -638,8 +656,8 @@ async def process_caption(
         new_caption, new_entities, available_length
     )
 
-    if advertisement:
-        truncated_caption += f"\n{advertisement}"
+    if escaped_ad:
+        truncated_caption += f"\n{escaped_ad}"
 
     try:
         if truncated_entities:
@@ -661,7 +679,7 @@ def convert_message_entity(
     # This happens in case of UpdateShortSentMessage inside send_message() where entities are parsed from the input
     if isinstance(entity, pyrogram.raw.types.InputMessageEntityMentionName):
         entity_type = enums.MessageEntityType.TEXT_MENTION
-        user_id = entity.user_id.user_id
+        user_id = getattr(getattr(entity, "user_id", None), "user_id", None)
     else:
         entity_type = enums.MessageEntityType(entity.__class__)
         user_id = getattr(entity, "user_id", None)
@@ -671,7 +689,7 @@ def convert_message_entity(
         offset=entity.offset,
         length=entity.length,
         url=getattr(entity, "url", None),
-        user=types.User(id=user_id),
+        user=types.User(id=user_id) if user_id is not None else None,
         language=getattr(entity, "language", None),
         custom_emoji_id=getattr(entity, "document_id", None),
         expandable=getattr(entity, "collapsed", None),
@@ -686,20 +704,23 @@ def convert_entities(
     if not entities:
         return []
 
-    try:
-        return [convert_message_entity(None, entity) for entity in entities]
-    except Exception as e:
-        logger.warning(f"Failed to convert entities: {e}")
-        return []
+    converted = []
+    for entity in entities:
+        try:
+            item = convert_message_entity(None, entity)
+            if item is not None:
+                converted.append(item)
+        except Exception as e:
+            logger.warning(f"Failed to convert entity {type(entity).__name__}: {e}")
+    return converted
 
 
 async def convect_caption_entities(client, text):
     # Convert back to entities format
     try:
-        return (await client.parser.parse(text, None)).values()
+        return (await client.parser.parse(text, enums.ParseMode.HTML)).values()
     except Exception as e:
-        print(f"Error parsing markdown: {e}")
-        # If parsing fails, return cleaned text without entities
+        logger.warning(f"Error parsing HTML caption: {e}")
         return text, None
 
 
@@ -739,7 +760,12 @@ async def _upload_telegram_chat_message(
     # proc only text
     if not message.media and message.text:
         new_text = await process_caption(
-            client, app, node.upload_telegram_chat_id, message.text, message.entities
+            client,
+            app,
+            node.upload_telegram_chat_id,
+            message.text,
+            message.entities,
+            max_length=4096,
         )
 
     if message.caption and message.media_group_id:
@@ -753,8 +779,11 @@ async def _upload_telegram_chat_message(
             if node.reply_to_message:
                 if message.text:
                     await node.reply_to_message.reply(
-                        message.text,
+                        new_text if new_text is not None else message.text,
                         message_thread_id=node.topic_id,
+                        parse_mode=enums.ParseMode.HTML
+                        if new_text is not None
+                        else None,
                     )
                 elif message.photo:
                     await node.reply_to_message.reply_photo(
@@ -824,32 +853,46 @@ async def forward_multi_media(
 ):
     """Forward multi media by cache"""
     media_obj = get_media_obj(
-        message, file_name, caption
-    )  # , parse_mode=enums.ParseMode.HTML)
+        message, file_name, caption, parse_mode=enums.ParseMode.HTML
+    )
+    if media_obj is None:
+        return ForwardStatus.SkipForward
     if not node.has_protected_content:
-        media = getattr(message, message.media.value)
+        if not message.media:
+            return ForwardStatus.SkipForward
+        media = getattr(message, message.media.value, None)
         if not media:
             return ForwardStatus.SkipForward
-        media_obj.media = media.file_id if media else ""
+        media_obj.media = media.file_id
 
-    need_upload = False
+    need_fetch = False
     async with node.media_group_ids_lock:
         if not node.media_group_ids.get(message.media_group_id):
             node.media_group_ids[message.media_group_id] = {}
+            need_fetch = True
 
-        if not node.media_group_ids[message.media_group_id]:
-            media_group = await get_media_group_with_retry(
-                client, node.chat_id, message.id, 5
-            )
-            if not media_group:
-                logger.error("Get Media Group Error! message id: {}", message.id)
-                return ForwardStatus.FailedForward
+    if need_fetch:
+        media_group = await get_media_group_with_retry(
+            client, node.chat_id, message.id, 5
+        )
+        if not media_group:
+            logger.error("Get Media Group Error! message id: {}", message.id)
+            async with node.media_group_ids_lock:
+                node.media_group_ids.pop(message.media_group_id, None)
+            return ForwardStatus.FailedForward
+        async with node.media_group_ids_lock:
+            group_map = node.media_group_ids.setdefault(message.media_group_id, {})
+            if not group_map:
+                for it in media_group:
+                    group_map[it.id] = None
+                    node.upload_status[it.id] = None
 
-            for it in media_group:
-                node.media_group_ids[message.media_group_id][it.id] = None
-                node.upload_status[message.id] = None
-
-        if not node.media_group_ids[message.media_group_id][message.id]:
+    need_upload = False
+    async with node.media_group_ids_lock:
+        group_map = node.media_group_ids.get(message.media_group_id, {})
+        if message.id not in group_map:
+            return ForwardStatus.SkipForward
+        if not group_map.get(message.id):
             node.upload_status[message.id] = UploadStatus.Uploading
             need_upload = True
 
@@ -886,17 +929,22 @@ async def forward_multi_media(
             logger.exception(f"{e}")
         finally:
             if file_name and message.video and media_obj.thumb:
-                os.remove(str(media_obj.thumb))
+                try:
+                    os.remove(str(media_obj.thumb))
+                except FileNotFoundError:
+                    pass
 
         async with node.media_group_ids_lock:
             if not _media:
                 node.upload_status[message.id] = UploadStatus.FailedUpload
-                return ForwardStatus.FailedForward
+            else:
+                node.media_group_ids.setdefault(message.media_group_id, {})[
+                    message.id
+                ] = _media
+                node.upload_status[message.id] = UploadStatus.SuccessUpload
 
-            node.media_group_ids[message.media_group_id][message.id] = _media
-            node.upload_status[message.id] = UploadStatus.SuccessUpload
-
-    return await proc_cache_forward(client, node, message, bool(file_name), app)
+    res = await proc_cache_forward(client, node, message, bool(file_name), app)
+    return ForwardStatus.FailedForward if need_upload and not _media else res
 
 
 async def proc_cache_forward(
@@ -968,6 +1016,9 @@ async def proc_cache_forward(
         message_thread_id = node.reply_to_message.message_thread_id
         business_connection_id = node.reply_to_message.business_connection_id
         upload_telegram_chat_id = node.reply_to_message.chat.id
+    if not multi_media:
+        return ForwardStatus.SkipForward
+
     if not await send_media_group_v2(
         client,
         upload_telegram_chat_id,  # type: ignore
@@ -997,8 +1048,13 @@ def record_download_status(func):
             return DownloadStatus.Downloading, None
 
         _download_cache[(node.chat_id, message.id)] = DownloadStatus.Downloading
-
-        status, file_name = await func(client, message, media_types, file_formats, node)
+        try:
+            status, file_name = await func(
+                client, message, media_types, file_formats, node
+            )
+        except BaseException:
+            _download_cache[(node.chat_id, message.id)] = DownloadStatus.FailedDownload
+            raise
 
         _download_cache[(node.chat_id, message.id)] = status
 
@@ -1102,14 +1158,19 @@ async def _report_bot_status(
             if value.transferred == value.total:
                 continue
 
-            temp_file_name = truncate_filename(os.path.basename(value.file_name), 10)
+            try:
+                pct_val = int(float(str(value.percentage).replace("%", "").strip()))
+            except (TypeError, ValueError):
+                pct_val = 0
+            temp_file_name = truncate_filename(
+                os.path.basename(value.file_name), 10
+            ).replace("`", "'")
             upload_msg_detail_str += (
                 f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
                 f" │   ├─ 📁 : {temp_file_name}\n"
                 f" │   ├─ 📏 : {value.total}\n"
                 f" │   ├─ ⏫ : {value.speed}\n"
-                f" │   └─ 📊 : ["
-                f'{create_progress_bar(int(value.percentage.split("%")[0]))}]'
+                f" │   └─ 📊 : [{create_progress_bar(pct_val)}]"
                 f" ({value.percentage})%\n"
             )
 
@@ -1124,8 +1185,12 @@ async def _report_bot_status(
 
                 temp_file_name = truncate_filename(
                     os.path.basename(value["file_name"]), 10
+                ).replace("`", "'")
+                progress = (
+                    int(value["down_byte"] / value["total_size"] * 100)
+                    if value.get("total_size", 0) > 0
+                    else 0
                 )
-                progress = int(value["down_byte"] / value["total_size"] * 100)
                 download_result_str += (
                     f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
                     f" │   ├─ 📁 : {temp_file_name}\n"
@@ -1145,8 +1210,14 @@ async def _report_bot_status(
             if value.total_size == value.upload_size:
                 continue
 
-            temp_file_name = truncate_filename(os.path.basename(value.file_name), 10)
-            progress = int(value.upload_size / value.total_size * 100)
+            temp_file_name = truncate_filename(
+                os.path.basename(value.file_name), 10
+            ).replace("`", "'")
+            progress = (
+                int(value.upload_size / value.total_size * 100)
+                if value.total_size > 0
+                else 0
+            )
             upload_result_str += (
                 f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
                 f" │   ├─ 📁 : {temp_file_name}\n"
@@ -1240,16 +1311,18 @@ async def retry(func: Callable, args: tuple = (), max_attempts=3, wait_second=15
     if it succeeds within the maximum number of attempts, otherwise None.
     """
 
-    for _ in range(1, max_attempts + 1):
+    for attempt in range(1, max_attempts + 1):
         try:
             return await func(*args)
         except pyrogram.errors.exceptions.flood_420.FloodWait as wait_err:
             record_flood_wait(wait_err.value)
             logger.warning("bad call retry: FlowWait {}", wait_err.value)
-            await asyncio.sleep(wait_err.value)
+            if attempt < max_attempts:
+                await asyncio.sleep(wait_err.value)
         except Exception as e:
             logger.exception("Error: {}", e)
-            await asyncio.sleep(wait_second)
+            if attempt < max_attempts:
+                await asyncio.sleep(wait_second)
 
     logger.error("Failed after {} attempts", max_attempts)
     return None
@@ -1294,12 +1367,24 @@ async def check_user_permission(
     """
     try:
         member = await client.get_chat_member(chat_id, user_id)
-        return member and (
-            not member.permissions or member.permissions.can_send_media_messages
-        )
-    except Exception:
-        # logger.exception(e)
-        pass
+        if not member:
+            return False
+        status = getattr(member, "status", None)
+        if status in (
+            enums.ChatMemberStatus.BANNED,
+            enums.ChatMemberStatus.LEFT,
+        ):
+            return False
+        if status in (
+            enums.ChatMemberStatus.OWNER,
+            enums.ChatMemberStatus.ADMINISTRATOR,
+        ):
+            return True
+        if member.permissions is not None:
+            return bool(member.permissions.can_send_media_messages)
+        return status is enums.ChatMemberStatus.MEMBER
+    except Exception as exc:
+        logger.debug(f"check_user_permission failed for {user_id} in {chat_id}: {exc}")
 
     return False
 
@@ -1316,12 +1401,11 @@ def set_meta_data(
         meta_data.message_caption = getattr(message, "caption", None) or ""
     meta_data.message_id = getattr(message, "id", None)
 
-    from_user = getattr(message, "from_user")
+    from_user = getattr(message, "from_user", None)
     meta_data.sender_id = from_user.id if from_user else 0
     meta_data.sender_name = (from_user.username if from_user else "") or ""
-    meta_data.reply_to_message_id = getattr(
-        message, "reply_to_message_id", 1
-    )  # 1 for General
+    reply_msg_id = getattr(message, "reply_to_message_id", None)
+    meta_data.reply_to_message_id = 1 if reply_msg_id is None else reply_msg_id  # 1 for General
 
     meta_data.message_thread_id = getattr(message, "message_thread_id", 1)
     # media
@@ -1347,8 +1431,9 @@ async def parse_link(client: pyrogram.Client, link_str: str):
     link = extract_info_from_link(link_str)
     if link.comment_id:
         chat = await client.get_chat(link.group_id)
-        if chat:
+        if chat and getattr(chat, "linked_chat", None):
             return chat.linked_chat.id, link.comment_id, link.topic_id
+        return None, None, link.topic_id
 
     return link.group_id, link.post_id, link.topic_id
 
@@ -1408,17 +1493,15 @@ async def update_upload_stat(
 
     if node.upload_stat_dict.get(message_id):
         upload_stat = node.upload_stat_dict[message_id]
-
-        if cur_time - upload_stat.last_stat_time >= 1.0:
-            upload_stat.upload_speed = max(
-                int(
-                    (upload_size - upload_stat.upload_size)
-                    / (cur_time - upload_stat.last_stat_time)
-                ),
-                0,
+        elapsed = cur_time - upload_stat.last_stat_time
+        if elapsed >= 1.0 or (total_size > 0 and upload_size >= total_size):
+            upload_stat.upload_speed = (
+                max(int((upload_size - upload_stat.upload_size) / elapsed), 0)
+                if elapsed > 0
+                else 0
             )
             upload_stat.last_stat_time = cur_time
-            upload_stat.upload_size = upload_size
+        upload_stat.upload_size = upload_size
 
         node.upload_stat_dict[message_id] = upload_stat
     else:
@@ -1522,7 +1605,7 @@ class HookClient(pyrogram.Client):
                 logger.warning(f"Takeout session {self.takeout_id} initiated")
 
             await self.invoke(pyrogram.raw.functions.updates.GetState())
-        except (Exception, KeyboardInterrupt):
+        except BaseException:
             await self.disconnect()
             raise
         else:
@@ -1592,4 +1675,6 @@ async def forward_messages(
             caption_entities=caption_entities,
         )
 
+    if not is_iterable and not forwarded_messages:
+        raise RuntimeError(f"Failed to forward message {message_ids} from {from_chat_id}")
     return types.List(forwarded_messages) if is_iterable else forwarded_messages[0]

@@ -54,9 +54,9 @@ class TestUpdates(unittest.TestCase):
         mock_response = MagicMock()
         mock_response.text = json.dumps(
             {
-                "name": "v0.0.0 2022-03-02",
-                "tag_name": "v0.0.0",
-                "html_url": "https://github.com/tangyoha/telegram_media_downloader/releases/tag/v0.0.0",
+                "name": "v99.0.0 2022-03-02",
+                "tag_name": "v99.0.0",
+                "html_url": "https://github.com/tangyoha/telegram_media_downloader/releases/tag/v99.0.0",
             }
         )
         mock_get.return_value = mock_response
@@ -72,11 +72,11 @@ class TestUpdates(unittest.TestCase):
         result = get_latest_release(proxy_config)
 
         # Check the result
-        self.assertEqual(result["name"], "v0.0.0 2022-03-02")
-        self.assertEqual(result["tag_name"], "v0.0.0")
+        self.assertEqual(result["name"], "v99.0.0 2022-03-02")
+        self.assertEqual(result["tag_name"], "v99.0.0")
         self.assertEqual(
             result["html_url"],
-            "https://github.com/tangyoha/telegram_media_downloader/releases/tag/v0.0.0",
+            "https://github.com/tangyoha/telegram_media_downloader/releases/tag/v99.0.0",
         )
 
     @patch("requests.get")

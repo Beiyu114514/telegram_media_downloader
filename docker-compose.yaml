@@ -1,5 +1,3 @@
-version: "3.3"
-
 services:
   telegram_media_downloader:
     image: tangyoha/telegram_media_downloader:latest
@@ -15,7 +13,7 @@ services:
       - "./downloads/:/app/downloads/"
 
       # Rclone
-      - "$HOME/.config/rclone/:$HOME/.config/rclone/"
+      - "$HOME/.config/rclone/:/home/tdl/.config/rclone/"
 
       # The following is what you don't need to edit
       - "./config.yaml:/app/config.yaml"

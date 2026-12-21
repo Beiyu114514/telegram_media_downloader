@@ -48,7 +48,7 @@ class CacheMediaTestCase(unittest.TestCase):
     def _assert_common(self, result, client):
         self.assertIsInstance(result, raw.types.InputSingleMedia)
         self.assertEqual(result.random_id, 42)
-        client.parser.parse.assert_awaited_once_with("cap")
+        client.parser.parse.assert_awaited_once_with("cap", None)
         client.parser.parse.reset_mock()
 
     def test_photo_branches(self):
@@ -270,7 +270,7 @@ class CacheMediaTestCase(unittest.TestCase):
             )
         )
         self.assertEqual(result.random_id, 42)
-        client.parser.parse.assert_awaited_once_with("")
+        client.parser.parse.assert_awaited_once_with("None", None)
 
         with self.assertRaises(ValueError):
             _run(smg.cache_media(client, 1, object()))

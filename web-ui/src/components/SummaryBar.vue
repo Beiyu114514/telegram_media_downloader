@@ -37,7 +37,7 @@ const activeNote = computed(() => {
 </script>
 
 <template>
-  <section class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4" aria-live="polite">
+  <section class="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
     <Card>
       <CardHeader class="gap-1">
         <CardDescription class="flex items-center gap-2">
@@ -91,7 +91,7 @@ const activeNote = computed(() => {
           {{ t('summary.progress') }}
         </CardDescription>
         <CardTitle class="text-2xl font-semibold tabular-nums">
-          {{ formatPercent(activeProgress) }}
+          {{ summary ? formatPercent(activeProgress) : '—' }}
         </CardTitle>
       </CardHeader>
       <CardContent class="flex flex-col gap-2">

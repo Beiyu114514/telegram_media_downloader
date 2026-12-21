@@ -10,7 +10,7 @@ import os
 import threading
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 import utils
 
@@ -60,6 +60,8 @@ _FIELD_ATTRS = {
     "replace_advertisement_list": "replace_advertisement_list",
 }
 
+_SAFE_STRFTIME_DIRECTIVES = set("YymdHMSbBaAjUWwVG%")
+_MISSING = object()
 _config_lock = threading.RLock()
 
 
@@ -91,17 +93,21 @@ def _runtime_info(application) -> dict:
     """Read-only runtime information that needs a restart or file edit."""
     language = getattr(getattr(application, "language", None), "name", None)
     cloud_drive = getattr(application, "cloud_drive_config", None)
+    raw_port = getattr(application, "web_port", 0) or 0
+    try:
+        web_port = int(raw_port)
+    except (TypeError, ValueError):
+        web_port = 0
     return {
         "version": utils.__version__,
         "web_host": str(getattr(application, "web_host", "")),
-        "web_port": int(getattr(application, "web_port", 0) or 0),
+        "web_port": web_port,
         "language": str(language or getattr(application, "language", "")),
         "upload_drive_enabled": bool(getattr(cloud_drive, "enable_upload_file", False)),
     }
 
 
-def build_config(application) -> dict:
-    """Build the GET/PATCH response payload from live application state."""
+def _build_config_unlocked(application) -> dict:
     values = {
         "save_path": str(getattr(application, "save_path", "") or ""),
         "media_types": _as_list(getattr(application, "media_types", None)),
@@ -144,6 +150,21 @@ def build_config(application) -> dict:
     }
 
 
+def build_config(application) -> dict:
+    """Build the GET/PATCH response payload from live application state."""
+    app_lock = getattr(application, "config_lock", None)
+    with app_lock if app_lock is not None else nullcontext():
+        return _build_config_unlocked(application)
+
+
+def _is_valid_utf8(text: str) -> bool:
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 def _validate_string(
     field: str,
     value,
@@ -168,10 +189,82 @@ def _validate_string(
     if "\x00" in cleaned:
         errors[field] = "must not contain null bytes"
         return None
+    if not _is_valid_utf8(cleaned):
+        errors[field] = "must be valid UTF-8 text"
+        return None
     if not allow_newlines and ("\n" in cleaned or "\r" in cleaned):
         errors[field] = "must not contain newlines"
         return None
     return cleaned
+
+
+def _validate_save_path(value: str, errors: Dict[str, str]) -> Optional[str]:
+    """Reject traversal segments, existing files, and sensitive app dirs."""
+    parts = [p for p in value.replace("\\", "/").split("/") if p]
+    if ".." in parts:
+        errors["save_path"] = "must not contain '..' path segments"
+        return None
+    if os.path.exists(value) and not os.path.isdir(value):
+        errors["save_path"] = "must not point to an existing file"
+        return None
+
+    app_root = os.path.realpath(
+        os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    )
+    resolved = os.path.realpath(value)
+    forbidden = [
+        app_root,
+        os.path.join(app_root, "sessions"),
+        os.path.join(app_root, "module"),
+        os.path.join(app_root, "utils"),
+    ]
+    for target in forbidden:
+        try:
+            if resolved == target or (
+                target != app_root and os.path.commonpath([resolved, target]) == target
+            ):
+                errors["save_path"] = (
+                    "must not point to a sensitive application directory"
+                )
+                return None
+        except ValueError:
+            continue
+    return value
+
+
+def _validate_date_format(value: str, errors: Dict[str, str]) -> Optional[str]:
+    """Validate date_format against path separators and unsafe strftime directives."""
+    if "/" in value or "\\" in value or ".." in value:
+        errors["date_format"] = "must not contain path separators"
+        return None
+    # Disallow dangling '%' and non-allowlisted directives (no width modifiers).
+    idx = 0
+    while idx < len(value):
+        if value[idx] == "%":
+            if idx + 1 >= len(value) or value[idx + 1] not in _SAFE_STRFTIME_DIRECTIVES:
+                errors["date_format"] = "contains unsupported date format directive"
+                return None
+            idx += 2
+        else:
+            idx += 1
+    try:
+        rendered = datetime.now().strftime(value)
+    except (ValueError, TypeError):
+        errors["date_format"] = "is not a valid date format"
+        return None
+    if (
+        not rendered
+        or rendered in (".", "..")
+        or "/" in rendered
+        or "\\" in rendered
+        or ".." in rendered
+        or "\x00" in rendered
+        or "\n" in rendered
+        or "\r" in rendered
+    ):
+        errors["date_format"] = "must not render path separators or control characters"
+        return None
+    return value
 
 
 def _validate_bool(field: str, value, errors: Dict[str, str]) -> Optional[bool]:
@@ -220,6 +313,7 @@ def _validate_string_list(
         return None
 
     result: List[str] = []
+    seen: Set[str] = set()
     for item in value:
         if not isinstance(item, str):
             errors[field] = "must contain only strings"
@@ -230,15 +324,22 @@ def _validate_string_list(
                 continue
             errors[field] = "must not contain empty strings"
             return None
+        if "\x00" in cleaned:
+            errors[field] = "must not contain null bytes"
+            return None
+        if not _is_valid_utf8(cleaned):
+            errors[field] = "must contain valid UTF-8 strings"
+            return None
         if len(cleaned) > max_length:
             errors[field] = f"items must be at most {max_length} characters"
             return None
         if allowed is not None and cleaned not in allowed:
             errors[field] = f"unsupported value: {cleaned}"
             return None
-        if cleaned in result:
+        if cleaned in seen:
             errors[field] = f"duplicate value: {cleaned}"
             return None
+        seen.add(cleaned)
         result.append(cleaned)
 
     if len(result) < min_items:
@@ -264,7 +365,9 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
     if "save_path" in values:
         save_path_value = _validate_string("save_path", values["save_path"], errors)
         if save_path_value is not None:
-            normalized["save_path"] = save_path_value
+            safe_path = _validate_save_path(save_path_value, errors)
+            if safe_path is not None:
+                normalized["save_path"] = safe_path
 
     if "media_types" in values:
         media_types_value = _validate_string_list(
@@ -330,15 +433,9 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
             max_length=100,
         )
         if date_value is not None:
-            if "/" in date_value or "\\" in date_value or ".." in date_value:
-                errors["date_format"] = "must not contain path separators"
-            else:
-                try:
-                    datetime.now().strftime(date_value)
-                except (ValueError, TypeError):
-                    errors["date_format"] = "is not a valid date format"
-                else:
-                    normalized["date_format"] = date_value
+            valid_date = _validate_date_format(date_value, errors)
+            if valid_date is not None:
+                normalized["date_format"] = valid_date
 
     if "max_download_task" in values:
         max_download_value = _validate_int(
@@ -381,16 +478,22 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
     return normalized, errors
 
 
-def _apply_normalized(
-    application,
-    normalized: dict,
-    old_attributes: dict,
-    old_config_entries: dict,
-    config_dict,
-) -> None:
-    """Apply validated values and persist them, rolling back on failure."""
+def _apply_normalized(application, normalized: dict) -> dict:
+    """Capture snapshot, apply validated values, and persist under config_lock."""
     app_lock = getattr(application, "config_lock", None)
     with app_lock if app_lock is not None else nullcontext():
+        config_dict = getattr(application, "config", None)
+        old_values = _build_config_unlocked(application)["values"]
+        old_attributes = {}
+        old_config_entries = {}
+        for key in normalized:
+            attr = _FIELD_ATTRS[key]
+            old_attributes[key] = copy.deepcopy(getattr(application, attr, None))
+            if isinstance(config_dict, dict):
+                old_config_entries[key] = (
+                    copy.deepcopy(config_dict[key]) if key in config_dict else _MISSING
+                )
+
         old_temp_save_path = getattr(application, "temp_save_path", None)
         try:
             for key, value in normalized.items():
@@ -410,8 +513,8 @@ def _apply_normalized(
                 attr = _FIELD_ATTRS[key]
                 setattr(application, attr, old_attributes[key])
                 if isinstance(config_dict, dict):
-                    old_entry = old_config_entries.get(key)
-                    if old_entry is None:
+                    old_entry = old_config_entries.get(key, _MISSING)
+                    if old_entry is _MISSING:
                         config_dict.pop(key, None)
                     else:
                         config_dict[key] = old_entry
@@ -419,17 +522,29 @@ def _apply_normalized(
                 application.temp_save_path = old_temp_save_path
             raise
 
+        restart_required = any(
+            key in RESTART_FIELDS and value != old_values.get(key)
+            for key, value in normalized.items()
+        )
+        payload = _build_config_unlocked(application)
+        payload["restart_required"] = restart_required
+        return payload
 
-def _run_application_update(application, func: Callable[[], None]):
+
+def _run_application_update(application, func: Callable[[], Any]):
     """Run an update on the application's event loop when it is active."""
     loop = getattr(application, "loop", None)
     if loop is not None and loop.is_running():
 
         async def _coro():
-            func()
+            return func()
 
         future = asyncio.run_coroutine_threadsafe(_coro(), loop)
-        return future.result(timeout=30)
+        try:
+            return future.result(timeout=30)
+        except TimeoutError:
+            future.cancel()
+            raise
     return func()
 
 
@@ -448,32 +563,7 @@ def update_config(application, values: dict) -> dict:
         return payload
 
     with _config_lock:
-        old_values = build_config(application)["values"]
-        old_attributes = {}
-        old_config_entries = {}
-        config_dict = getattr(application, "config", None)
-
-        for key in normalized:
-            attr = _FIELD_ATTRS[key]
-            old_attributes[key] = copy.deepcopy(getattr(application, attr, None))
-            if isinstance(config_dict, dict):
-                old_config_entries[key] = copy.deepcopy(config_dict.get(key))
-
-        _run_application_update(
+        return _run_application_update(
             application,
-            lambda: _apply_normalized(
-                application,
-                normalized,
-                old_attributes,
-                old_config_entries,
-                config_dict,
-            ),
+            lambda: _apply_normalized(application, normalized),
         )
-
-        restart_required = any(
-            key in RESTART_FIELDS and value != old_values.get(key)
-            for key, value in normalized.items()
-        )
-        payload = build_config(application)
-        payload["restart_required"] = restart_required
-        return payload

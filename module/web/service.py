@@ -1,15 +1,14 @@
 """Read-only service layer that turns download internals into API DTOs."""
 
+import math
 import os
 import time
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import utils
 from module.download_stat import (
     DownloadState,
-    get_download_result,
-    get_download_state,
-    get_total_download_speed,
+    get_download_snapshot,
 )
 
 STATUS_DOWNLOADING = "downloading"
@@ -34,17 +33,19 @@ SORT_FIELDS = {
 }
 
 
-def _is_paused() -> bool:
-    """Whether the global downloader is currently paused."""
-    return get_download_state() is DownloadState.StopDownload
+def _snapshot() -> Tuple[dict, bool, int]:
+    raw, state, total_speed = get_download_snapshot()
+    return raw, state is DownloadState.StopDownload, total_speed
 
 
 def _as_int(value: object, default: int = 0) -> int:
-    """Coerce a value to int without raising on unexpected input."""
+    """Coerce a value to int without raising on unexpected or non-finite input."""
     if isinstance(value, bool):
         return int(value)
-    if isinstance(value, (int, float)):
-        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return int(value) if math.isfinite(value) else default
     if isinstance(value, str):
         try:
             return int(value)
@@ -61,7 +62,19 @@ def _message_id_value(message_id):
         return str(message_id)
 
 
-def _build_task(chat_id, message_id, stat: dict, paused: bool) -> dict:
+def _numeric_sort_key(value) -> float:
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value) if math.isfinite(value) else 0.0
+    return 0.0
+
+
+def _build_task(
+    chat_id,
+    message_id,
+    stat: dict,
+    paused: bool,
+    hide_file_name: bool = False,
+) -> dict:
     """Convert one internal download stat into a stable Task DTO."""
     total_bytes = max(_as_int(stat.get("total_size")), 0)
     downloaded_bytes = max(_as_int(stat.get("down_byte")), 0)
@@ -73,7 +86,6 @@ def _build_task(chat_id, message_id, stat: dict, paused: bool) -> dict:
         elif paused:
             status = STATUS_PAUSED
     elif status == STATUS_COMPLETED and total_bytes <= 0:
-        # Completed tasks reported explicitly without a known size.
         status = STATUS_COMPLETED
 
     if status == STATUS_COMPLETED:
@@ -109,13 +121,18 @@ def _build_task(chat_id, message_id, stat: dict, paused: bool) -> dict:
     raw_path = str(
         stat.get("file_path") or stat.get("save_path") or stat.get("file_name") or ""
     )
-    save_path = raw_path.replace("\\", "/")
+    save_path = "" if hide_file_name else raw_path.replace("\\", "/")
     raw_display_name = str(stat.get("file_name") or raw_path)
     display_name = os.path.basename(raw_display_name.replace("\\", "/"))
-    if not display_name:
+    if not display_name and not hide_file_name:
         display_name = os.path.basename(save_path)
-    started_at = stat.get("started_at", stat.get("start_time"))
-    updated_at = stat.get("updated_at", stat.get("end_time"))
+
+    started_at = stat.get("started_at")
+    if started_at is None:
+        started_at = stat.get("start_time")
+    updated_at = stat.get("updated_at")
+    if updated_at is None:
+        updated_at = stat.get("end_time")
 
     return {
         "id": f"{chat_id}:{message_id}",
@@ -135,32 +152,45 @@ def _build_task(chat_id, message_id, stat: dict, paused: bool) -> dict:
     }
 
 
-def build_tasks() -> List[dict]:
-    """Snapshot all known tasks as DTOs, newest activity first."""
-    raw = get_download_result()
-    paused = _is_paused()
+def _build_tasks_from_raw(
+    raw: dict, paused: bool, hide_file_name: bool = False
+) -> List[dict]:
     tasks = []
     for chat_id, messages in raw.items():
         for message_id, stat in messages.items():
-            tasks.append(_build_task(chat_id, message_id, stat, paused))
-    tasks.sort(key=lambda task: task.get("updated_at") or 0, reverse=True)
+            tasks.append(_build_task(chat_id, message_id, stat, paused, hide_file_name))
+    tasks.sort(
+        key=lambda task: (
+            _numeric_sort_key(task.get("updated_at")),
+            str(task.get("chat_id", "")),
+            str(task.get("message_id", "")),
+        ),
+        reverse=True,
+    )
     return tasks
 
 
-def build_summary(tasks: Optional[List[dict]] = None) -> dict:
-    """Build the global summary payload."""
-    if tasks is None:
-        tasks = build_tasks()
+def build_tasks(hide_file_name: bool = False) -> List[dict]:
+    """Snapshot all known tasks as DTOs, newest activity first."""
+    raw, paused, _ = _snapshot()
+    return _build_tasks_from_raw(raw, paused, hide_file_name=hide_file_name)
 
-    paused = _is_paused()
+
+def build_summary(
+    tasks: Optional[List[dict]] = None,
+    hide_file_name: bool = False,
+) -> dict:
+    """Build the global summary payload from a single consistent snapshot."""
+    raw, paused, total_speed = _snapshot()
+    if tasks is None:
+        tasks = _build_tasks_from_raw(raw, paused, hide_file_name=hide_file_name)
+
     active_tasks = [task for task in tasks if task["status"] in ACTIVE_STATUSES]
 
-    summary = {
+    return {
         "version": utils.__version__,
         "state": "paused" if paused else "running",
-        "speed_bps": 0
-        if paused or not active_tasks
-        else max(_as_int(get_total_download_speed()), 0),
+        "speed_bps": 0 if paused or not active_tasks else max(_as_int(total_speed), 0),
         "active_count": len(active_tasks),
         "completed_count": sum(
             1 for task in tasks if task["status"] == STATUS_COMPLETED
@@ -174,17 +204,14 @@ def build_summary(tasks: Optional[List[dict]] = None) -> dict:
         ),
         "updated_at": time.time(),
     }
-    return summary
 
 
-def _sort_value(task: dict, field: str) -> tuple:
-    """Return a comparable sort key handling missing values."""
-    value = task.get(field)
-    if value is None:
-        return (1, 0)
-    if isinstance(value, str):
-        return (0, value.lower())
-    return (0, value)
+def _sort_key(value):
+    if isinstance(value, bool):
+        return (0, float(int(value)))
+    if isinstance(value, (int, float)):
+        return (0, float(value) if math.isfinite(value) else 0.0)
+    return (1, str(value).lower())
 
 
 def query_tasks(
@@ -195,8 +222,9 @@ def query_tasks(
     page_size: int = 50,
     sort: str = "updated_at",
     order: str = "desc",
+    hide_file_name: bool = False,
 ) -> dict:
-    """Filter, sort and paginate task DTOs."""
+    """Filter, sort and paginate task DTOs with None always sorted last."""
     if tab == "done":
         selected = [task for task in tasks if task["status"] in DONE_STATUSES]
     elif tab == "all":
@@ -209,17 +237,20 @@ def query_tasks(
         selected = [
             task
             for task in selected
-            if needle in task["file_name"].lower()
-            or needle in task["save_path"].lower()
-            or needle in task["chat_id"].lower()
-            or needle in str(task["message_id"]).lower()
-            or needle in task["status"].lower()
+            if needle in str(task.get("file_name", "")).lower()
+            or (not hide_file_name and needle in str(task.get("save_path", "")).lower())
+            or needle in str(task.get("chat_id", "")).lower()
+            or needle in str(task.get("message_id", "")).lower()
+            or needle in str(task.get("status", "")).lower()
         ]
 
     if sort not in SORT_FIELDS:
         sort = "updated_at"
     reverse = order != "asc"
-    selected.sort(key=lambda task: _sort_value(task, sort), reverse=reverse)
+    present = [task for task in selected if task.get(sort) is not None]
+    missing = [task for task in selected if task.get(sort) is None]
+    present.sort(key=lambda task: _sort_key(task.get(sort)), reverse=reverse)
+    selected = present + missing
 
     page_size = max(1, min(_as_int(page_size, 50), 200))
     total = len(selected)
@@ -243,30 +274,46 @@ def list_downloads(
     page_size: int = 50,
     sort: str = "updated_at",
     order: str = "desc",
+    hide_file_name: bool = False,
 ) -> dict:
     """List download tasks for the REST API."""
     return query_tasks(
-        build_tasks(),
+        build_tasks(hide_file_name=hide_file_name),
         tab=tab,
         query=query,
         page=page,
         page_size=page_size,
         sort=sort,
         order=order,
+        hide_file_name=hide_file_name,
     )
 
 
-def build_live_snapshot() -> dict:
-    """Build the payload pushed over SSE."""
-    tasks = build_tasks()
+def build_live_snapshot(hide_file_name: bool = False) -> dict:
+    """Build the payload pushed over SSE from a single atomic snapshot."""
+    raw, paused, total_speed = _snapshot()
+    tasks = _build_tasks_from_raw(raw, paused, hide_file_name=hide_file_name)
     active_tasks = [task for task in tasks if task["status"] in ACTIVE_STATUSES]
-    summary = build_summary(tasks)
-    # Keep the snapshot deterministic while idle so the SSE loop can detect
-    # real changes instead of treating the current wall-clock time as one.
-    summary["updated_at"] = max(
-        (task.get("updated_at") or 0 for task in tasks),
-        default=0,
-    )
+    summary = {
+        "version": utils.__version__,
+        "state": "paused" if paused else "running",
+        "speed_bps": 0 if paused or not active_tasks else max(_as_int(total_speed), 0),
+        "active_count": len(active_tasks),
+        "completed_count": sum(
+            1 for task in tasks if task["status"] == STATUS_COMPLETED
+        ),
+        "failed_count": sum(1 for task in tasks if task["status"] == STATUS_FAILED),
+        "skipped_count": sum(1 for task in tasks if task["status"] == STATUS_SKIPPED),
+        "total_downloaded_bytes": sum(task["downloaded_bytes"] for task in tasks),
+        "active_total_bytes": sum(task["total_bytes"] for task in active_tasks),
+        "active_downloaded_bytes": sum(
+            task["downloaded_bytes"] for task in active_tasks
+        ),
+        "updated_at": max(
+            (_numeric_sort_key(task.get("updated_at")) for task in tasks),
+            default=0,
+        ),
+    }
     return {
         "summary": summary,
         "tasks": active_tasks,

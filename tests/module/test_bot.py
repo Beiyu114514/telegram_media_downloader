@@ -11,7 +11,7 @@ import pyrogram
 
 from module import bot as bot_module
 from module.app import DownloadStatus, ForwardStatus, TaskNode, TaskType, UploadStatus
-from module.bot import DownloadBot, MessageProcessor
+from module.bot import DownloadBot
 
 
 def _run(coro):
@@ -249,148 +249,18 @@ class BotCommandsTestCase(_BotTestBase):
         message = SimpleNamespace(text="/add_filter", from_user=SimpleNamespace(id=1))
         _run(bot_module.add_filter(client, message))
 
-        bot_module._bot.filter.check_filter = mock.Mock(return_value=(True, ""))
+        bot_module._bot._validation_filter.check_filter = mock.Mock(
+            return_value=(True, "")
+        )
         bot_module._bot.update_config = mock.Mock()
         message.text = "/add_filter caption contains x"
         _run(bot_module.add_filter(client, message))
         self.assertIn("caption", bot_module._bot.download_filter)
-        bot_module._bot.filter.check_filter = mock.Mock(return_value=(False, "error"))
+        bot_module._bot._validation_filter.check_filter = mock.Mock(
+            return_value=(False, "error")
+        )
         _run(bot_module.add_filter(client, message))
         self.assertEqual(client.send_message.await_count, 3)
-
-    def test_advertisement_commands(self):
-        client = mock.Mock()
-        client.send_message = mock.AsyncMock()
-        bot_module._bot.app = mock.Mock()
-        bot_module._bot.app.filter_advertisement_list = []
-        bot_module._bot.app.replace_advertisement_list = []
-        bot_module._bot.app.group_add_advertisement = {}
-        bot_module._bot.app.update_config = mock.Mock()
-        message = SimpleNamespace(text="/add_ad", from_user=SimpleNamespace(id=1))
-        _run(bot_module.add_filter_advertisement_filter(client, message))
-        message.text = "/add_ad spam"
-        _run(bot_module.add_filter_advertisement_filter(client, message))
-        self.assertEqual(bot_module._bot.app.filter_advertisement_list, ["spam"])
-
-        message.text = "/remove_ad"
-        _run(bot_module.remove_filter_advertisement_filter(client, message))
-        message.text = "/remove_ad spam"
-        _run(bot_module.remove_filter_advertisement_filter(client, message))
-        self.assertEqual(bot_module._bot.app.filter_advertisement_list, [])
-        message.text = "/remove_ad missing"
-        _run(bot_module.remove_filter_advertisement_filter(client, message))
-
-        message.text = "/set_ad"
-        _run(bot_module.set_add_advertisement(client, message))
-        message.text = "/set_ad link ad"
-        bot_module._bot.client = mock.Mock()
-        with mock.patch.object(
-            bot_module,
-            "parse_link",
-            new=mock.AsyncMock(return_value=(1, None, None)),
-        ):
-            _run(bot_module.set_add_advertisement(client, message))
-        self.assertEqual(bot_module._bot.app.group_add_advertisement[1], "ad")
-        with mock.patch.object(
-            bot_module,
-            "parse_link",
-            new=mock.AsyncMock(side_effect=RuntimeError("bad")),
-        ):
-            _run(bot_module.set_add_advertisement(client, message))
-
-    def test_replace_advertisement_commands(self):
-        client = mock.Mock()
-        client.send_message = mock.AsyncMock()
-        bot_module._bot.app = mock.Mock()
-        bot_module._bot.app.replace_advertisement_list = []
-        bot_module._bot.app.update_config = mock.Mock()
-        bot_module._bot.client = mock.Mock()
-
-        message = SimpleNamespace(
-            text="/add_replace_ad", from_user=SimpleNamespace(id=1)
-        )
-        _run(bot_module.add_replace_advertisement_filter(client, message))
-        message.text = "/add_replace_ad link ad"
-        with mock.patch.object(
-            bot_module,
-            "proc_replace_advertisement",
-            new=mock.AsyncMock(return_value="replaced"),
-        ):
-            _run(bot_module.add_replace_advertisement_filter(client, message))
-        self.assertEqual(bot_module._bot.app.replace_advertisement_list, ["replaced"])
-        with mock.patch.object(
-            bot_module,
-            "proc_replace_advertisement",
-            new=mock.AsyncMock(side_effect=RuntimeError("bad")),
-        ):
-            _run(bot_module.add_replace_advertisement_filter(client, message))
-
-        message.text = "/remove_replace_ad"
-        _run(bot_module.remove_replace_advertisement_filter(client, message))
-        message.text = "/remove_replace_ad link ad"
-        with mock.patch.object(
-            bot_module,
-            "proc_replace_advertisement",
-            new=mock.AsyncMock(return_value="replaced"),
-        ):
-            _run(bot_module.remove_replace_advertisement_filter(client, message))
-        self.assertEqual(bot_module._bot.app.replace_advertisement_list, [])
-        with mock.patch.object(
-            bot_module,
-            "proc_replace_advertisement",
-            new=mock.AsyncMock(return_value="missing"),
-        ):
-            _run(bot_module.remove_replace_advertisement_filter(client, message))
-        with mock.patch.object(
-            bot_module,
-            "proc_replace_advertisement",
-            new=mock.AsyncMock(side_effect=RuntimeError("bad")),
-        ):
-            _run(bot_module.remove_replace_advertisement_filter(client, message))
-
-    def test_message_processor_and_proc_replace(self):
-        entities = [
-            SimpleNamespace(offset=0, length=2),
-            SimpleNamespace(offset=4, length=4),
-            SimpleNamespace(offset=6, length=2),
-            SimpleNamespace(offset=7, length=3),
-            SimpleNamespace(offset=10, length=5),
-        ]
-        raw_message = SimpleNamespace(
-            caption="hello ad world",
-            caption_entities=entities,
-        )
-        processor = MessageProcessor(raw_message, "ad")
-        processor.process_entities()
-        self.assertEqual(len(processor.filtered_entities), 3)
-        span = processor.get_total_span()
-        self.assertEqual(span, (4, 10))
-        with mock.patch.object(
-            pyrogram.parser.Parser, "unparse", return_value="unparsed"
-        ):
-            self.assertEqual(processor.extract_text(span), "unparsed")
-
-        empty = MessageProcessor(
-            SimpleNamespace(caption="hello ad", caption_entities=[]), "ad"
-        )
-        empty.process_entities()
-        self.assertEqual(empty.get_total_span(), (empty.start_offset, empty.end_offset))
-
-        bot_module._bot.client = mock.Mock()
-        with mock.patch.object(
-            bot_module,
-            "parse_link",
-            new=mock.AsyncMock(return_value=(1, 2, None)),
-        ), mock.patch.object(
-            bot_module,
-            "retry",
-            new=mock.AsyncMock(return_value=raw_message),
-        ), mock.patch.object(
-            pyrogram.parser.Parser, "unparse", return_value="result"
-        ):
-            result = _run(bot_module.proc_replace_advertisement("link", "ad"))
-        self.assertEqual(result, "result")
-
 
 class DirectDownloadTestCase(_BotTestBase):
     def test_direct_download_and_forward_media(self):
@@ -442,6 +312,13 @@ class DirectDownloadTestCase(_BotTestBase):
         )
         message.text = "https://t.me/c/1/2 extra"
         with mock.patch.object(
+            bot_module, "direct_download", new=mock.AsyncMock()
+        ) as direct_mock:
+            _run(bot_module.download_from_link(client, message))
+            direct_mock.assert_not_awaited()
+
+        message.text = "https://t.me/c/1/2"
+        with mock.patch.object(
             bot_module,
             "parse_link",
             new=mock.AsyncMock(return_value=(10, 2, None)),
@@ -483,7 +360,9 @@ class DirectDownloadTestCase(_BotTestBase):
             return_value=SimpleNamespace(id=10, title="title")
         )
         bot_module._bot.download_chat_task = mock.AsyncMock()
-        bot_module._bot.filter.check_filter = mock.Mock(return_value=(True, ""))
+        bot_module._bot._validation_filter.check_filter = mock.Mock(
+            return_value=(True, "")
+        )
         bot_module._bot.add_task_node = mock.Mock()
         message = SimpleNamespace(
             text="/download", from_user=SimpleNamespace(id=1), id=2
@@ -494,16 +373,18 @@ class DirectDownloadTestCase(_BotTestBase):
         _run(bot_module.download_from_bot(client, message))
 
         message.text = "/download link 5 1"
-        with self.assertRaises(ValueError):
-            _run(bot_module.download_from_bot(client, message))
+        _run(bot_module.download_from_bot(client, message))
+        self.assertIn("end_offset_id(1)", client.send_message.await_args.args[1])
 
-        bot_module._bot.filter.check_filter = mock.Mock(
+        bot_module._bot._validation_filter.check_filter = mock.Mock(
             return_value=(False, "bad filter")
         )
         message.text = "/download link 1 5 bad"
         _run(bot_module.download_from_bot(client, message))
 
-        bot_module._bot.filter.check_filter = mock.Mock(return_value=(True, ""))
+        bot_module._bot._validation_filter.check_filter = mock.Mock(
+            return_value=(True, "")
+        )
         message.text = "/download link 1 5"
         with mock.patch.object(
             bot_module,
@@ -609,7 +490,9 @@ class ForwardBotTestCase(_BotTestBase):
         bot_module._bot.client.get_discussion_message = mock.AsyncMock(
             return_value="discussion"
         )
-        bot_module._bot.filter.check_filter = mock.Mock(return_value=(True, ""))
+        bot_module._bot._validation_filter.check_filter = mock.Mock(
+            return_value=(True, "")
+        )
         bot_module._bot.add_task_node = mock.Mock()
         bot_module._bot.bot = mock.Mock()
 
@@ -646,7 +529,9 @@ class ForwardBotTestCase(_BotTestBase):
         bot_module._bot.client.get_chat = mock.AsyncMock(
             side_effect=[src_chat, dst_chat]
         )
-        bot_module._bot.filter.check_filter = mock.Mock(return_value=(False, "bad"))
+        bot_module._bot._validation_filter.check_filter = mock.Mock(
+            return_value=(False, "bad")
+        )
         with mock.patch.object(
             bot_module,
             "parse_link",
@@ -917,7 +802,12 @@ class ForwardBotTestCase(_BotTestBase):
 
         query = SimpleNamespace(
             data="stop_download",
-            message=SimpleNamespace(from_user=SimpleNamespace(id=1), id=2),
+            message=SimpleNamespace(
+                from_user=SimpleNamespace(id=999),
+                chat=SimpleNamespace(id=1),
+                id=2,
+            ),
+            answer=mock.AsyncMock(),
         )
         bot_module._bot.task_node = {}
         _run(bot_module.stop_task(client, query, "stop_download", TaskType.Download))

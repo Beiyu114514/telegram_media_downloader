@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { onBeforeUnmount, ref } from 'vue'
 import { Copy, FileText } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import {
@@ -30,15 +30,19 @@ let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
 async function copyPath(task: Task): Promise<void> {
   const text = task.save_path
+  if (!text) return
+  let ok = false
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(text)
+      ok = true
     } else {
-      fallbackCopy(text)
+      ok = fallbackCopy(text)
     }
   } catch {
-    fallbackCopy(text)
+    ok = fallbackCopy(text)
   }
+  if (!ok) return
   copiedId.value = task.id
   if (copiedTimer) clearTimeout(copiedTimer)
   copiedTimer = setTimeout(() => {
@@ -46,20 +50,29 @@ async function copyPath(task: Task): Promise<void> {
   }, 1600)
 }
 
-function fallbackCopy(text: string): void {
+function fallbackCopy(text: string): boolean {
   const area = document.createElement('textarea')
   area.value = text
   area.style.position = 'fixed'
   area.style.opacity = '0'
   document.body.appendChild(area)
   area.select()
+  let copied = false
   try {
-    document.execCommand('copy')
+    copied = document.execCommand('copy')
   } catch {
-    // Ignore clipboard failures; the path stays selectable.
+    copied = false
   }
   area.remove()
+  return copied
 }
+
+onBeforeUnmount(() => {
+  if (copiedTimer) {
+    clearTimeout(copiedTimer)
+    copiedTimer = null
+  }
+})
 </script>
 
 <template>
@@ -97,8 +110,9 @@ function fallbackCopy(text: string): void {
                   size="xs"
                   class="h-5 min-w-0 gap-1 px-1 font-mono text-[10px] font-normal text-muted-foreground"
                   type="button"
-                  :title="`${t('table.copy')}: ${task.save_path}`"
-                  :aria-label="`${t('table.copy')}: ${task.save_path}`"
+                  :disabled="!task.save_path"
+                  :title="`${copiedId === task.id ? t('table.copied') : t('table.copy')}: ${task.save_path}`"
+                  :aria-label="`${copiedId === task.id ? t('table.copied') : t('table.copy')}: ${task.save_path}`"
                   @click="copyPath(task)"
                 >
                   <Copy class="size-3" />

@@ -5,7 +5,7 @@ a = Analysis(
     ['media_downloader.py'],
     pathex=[],
     binaries=[],
-    datas=[('./module/static/','./module/static'), ('./module/parsetab.py','./module/'),('./module/parser.out','./module/'),('./config.yaml','./'),('./data.yaml','./')],
+    datas=[('./module/static/','./module/static'), ('./module/parsetab.py','./module/'),('./module/parser.out','./module/')],
     hiddenimports=[],
     hookspath=[],
     hooksconfig={},

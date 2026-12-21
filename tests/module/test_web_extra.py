@@ -191,7 +191,7 @@ class WebAuthAndApiExtraTestCase(unittest.TestCase):
     def test_auth_helpers_edge_cases(self):
         self.flask_app.config[LOGIN_SECRET_KEY] = ""
         with self.flask_app.test_request_context("/"):
-            self.assertTrue(web_auth.check_password("anything"))
+            self.assertFalse(web_auth.check_password("anything"))
             self.flask_app.config[AUTH_REQUIRED_KEY] = False
             from flask import request
 
@@ -250,25 +250,29 @@ class WebAuthAndApiExtraTestCase(unittest.TestCase):
 
     def test_init_web_debug_thread_and_index_missing(self):
         old_debug = self.application.debug_web
+        old_started = web._server_started  # pylint: disable=protected-access
+        web._server_started = False  # pylint: disable=protected-access
         thread = mock.Mock()
-        with mock.patch.object(
-            web.threading, "Thread", return_value=thread
-        ) as thread_cls:
-            self.application.debug_web = True
-            web.init_web(self.application)
-        thread_cls.assert_called_once()
-        self.assertFalse(thread_cls.call_args.kwargs.get("daemon", False))
-        thread.start.assert_called_once()
-        self.application.debug_web = old_debug
+        try:
+            with mock.patch.object(
+                web.threading, "Thread", return_value=thread
+            ) as thread_cls:
+                self.application.debug_web = True
+                web.init_web(self.application)
+            thread_cls.assert_called_once()
+            self.assertTrue(thread_cls.call_args.kwargs.get("daemon"))
+            thread.start.assert_called_once()
+            self.application.debug_web = old_debug
 
-        thread2 = mock.Mock()
-        with mock.patch.object(
-            web.threading, "Thread", return_value=thread2
-        ) as thread_cls:
-            self.application.debug_web = False
-            web.init_web(self.application)
-        self.assertTrue(thread_cls.call_args.kwargs.get("daemon"))
-        thread2.start.assert_called_once()
+            thread2 = mock.Mock()
+            with mock.patch.object(
+                web.threading, "Thread", return_value=thread2
+            ) as thread_cls:
+                self.application.debug_web = False
+                web.init_web(self.application)
+            thread_cls.assert_not_called()
+        finally:
+            web._server_started = old_started  # pylint: disable=protected-access
 
         with mock.patch.object(web._flask_app, "run") as run_mock:
             fake_app = SimpleNamespace(
@@ -282,7 +286,7 @@ class WebAuthAndApiExtraTestCase(unittest.TestCase):
         with mock.patch.object(
             web._flask_app,
             "send_static_file",
-            side_effect=Exception("missing"),
+            side_effect=OSError("missing"),
         ):
             response = self.client.get("/")
         self.assertEqual(response.status_code, 503)
@@ -303,7 +307,7 @@ class WebAuthAndApiExtraTestCase(unittest.TestCase):
                 "build_live_snapshot",
                 side_effect=snapshots,
             ), mock.patch.object(
-                web_events.time, "time", side_effect=lambda: next(times)
+                web_events.time, "monotonic", side_effect=lambda: next(times)
             ), mock.patch.object(
                 web_events.time, "sleep", side_effect=[None, _Stop]
             ):

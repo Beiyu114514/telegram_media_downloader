@@ -115,10 +115,10 @@ class DownloadStatExtraTestCase(unittest.TestCase):
         self.assertEqual(stat["status"], TASK_STATUS_COMPLETED)
         self.assertGreaterEqual(stat["download_speed"], 0)
 
-        # update a completed task without total size
+        # late callback on a completed task is ignored
         with mock.patch.object(ds.time, "time", return_value=103.0):
             asyncio.run(update_download_status(120, 0, 1, "f", start, node, client))
-        self.assertEqual(ds.get_download_result()[10][1]["down_byte"], 120)
+        self.assertEqual(ds.get_download_result()[10][1]["down_byte"], 100)
 
     def test_paused_state_and_stop_signal(self):
         node = _Node(11, task_id=1)
