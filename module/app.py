@@ -382,6 +382,7 @@ class ChatDownloadConfig:
         self.chat_id: Union[int, str, None] = None
         self.topic_title: Optional[str] = None
         self.scan_task: Any = None
+        self.last_error: str = ""
 
 
 def get_config(config, key, default=None, val_type=str, verbose=True):

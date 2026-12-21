@@ -50,6 +50,7 @@ from module.flood_wait import (
     FLOOD_WAIT_WARN_THRESHOLD,
     MAX_FLOOD_WAIT_EVENTS,
     MAX_FLOOD_WAIT_TOTAL,
+    get_cooldown_remaining,
     record_flood_wait,
     sleep_with_stop,
     wait_for_cooldown,
@@ -97,7 +98,13 @@ _queue_lock = threading.RLock()
 _task_generations: dict[Tuple[str, str], int] = {}
 _queued_entries: dict[Tuple[str, str], Tuple[int, int]] = {}
 _active_worker_tasks: set[Tuple[str, str]] = set()
+_recovery_retry_task: Optional[asyncio.Task] = None
+_recovery_retry_attempts: int = 0
 RETRY_TIME_OUT = 3
+RECOVERY_GET_MESSAGES_BATCH_SIZE = 200
+RECOVERY_RETRY_BASE_DELAY = 15.0
+RECOVERY_RETRY_MAX_DELAY = 300.0
+RECOVERY_MAX_ATTEMPTS = 5
 
 
 def _queue_key(chat_id: Any, message_id: Any) -> Tuple[str, str]:
@@ -1351,48 +1358,170 @@ def _is_config_managed_record(record: dict) -> bool:
     return False
 
 
+def _schedule_recovery_retry(client) -> None:
+    """Schedule one background backoff retry when recovery fetches failed."""
+    # pylint: disable=global-statement
+    global _recovery_retry_task
+    if not app.is_running or getattr(app, "telegram_client", None) is None:
+        return
+    if _recovery_retry_task is not None and not _recovery_retry_task.done():
+        return
+    if _recovery_retry_attempts >= RECOVERY_MAX_ATTEMPTS:
+        logger.warning(
+            "Recovery retry cap reached; unfinished tasks remain pending in DB"
+        )
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        return
+    _recovery_retry_task = loop.create_task(_recovery_retry_loop(client))
+
+
+def _filter_untracked_records(records: list[dict]) -> list[dict]:
+    """Keep persisted unfinished records absent from memory queue and workers."""
+    with _queue_lock:
+        return [
+            rec
+            for rec in records
+            if _queue_key(rec.get("chat_id"), rec.get("message_id"))
+            not in _queued_entries
+            and _queue_key(rec.get("chat_id"), rec.get("message_id"))
+            not in _active_worker_tasks
+        ]
+
+
+async def _recovery_retry_loop(client) -> None:
+    """Retry failed recovery batches with exponential backoff."""
+    # pylint: disable=global-statement
+    global _recovery_retry_attempts, _recovery_retry_task
+    try:
+        while app.is_running and _recovery_retry_attempts < RECOVERY_MAX_ATTEMPTS:
+            attempt = _recovery_retry_attempts
+            _recovery_retry_attempts += 1
+            base_delay = min(
+                RECOVERY_RETRY_BASE_DELAY * (2**attempt), RECOVERY_RETRY_MAX_DELAY
+            )
+            delay = max(float(get_cooldown_remaining()), base_delay)
+            logger.info(
+                f"Scheduling recovery retry #{_recovery_retry_attempts} in "
+                f"{int(delay)}s"
+            )
+            elapsed = 0.0
+            while elapsed < delay:
+                if not app.is_running:
+                    return
+                await asyncio.sleep(min(1.0, delay - elapsed))
+                elapsed += 1.0
+            if not app.is_running:
+                return
+            if download_stat.get_download_state() is DownloadState.StopDownload:
+                continue
+
+            await recover_orphaned_tasks(client)
+            any_config_failed = False
+            for cfg_key, cfg in list(app.chat_download_config.items()):
+                if _is_scan_task_active(cfg):
+                    continue
+                node = getattr(cfg, "node", None)
+                if getattr(node, "is_stop_transmission", False):
+                    continue
+                target_chat_id = getattr(cfg, "chat_id", None) or cfg_key
+                pending = _filter_untracked_records(
+                    task_store.get_unfinished_tasks(
+                        chat_id=target_chat_id, source="config"
+                    )
+                )
+                pending = [
+                    rec
+                    for rec in pending
+                    if str(_record_config_key(rec)) == str(cfg_key)
+                ]
+                if not pending:
+                    continue
+                retry_node = (
+                    node
+                    if node is not None
+                    and getattr(node, "chat_id", None) not in (None, 0, "")
+                    else TaskNode(
+                        chat_id=target_chat_id,
+                        config_key=cfg_key,
+                        topic_title=getattr(cfg, "topic_title", None),
+                    )
+                )
+                if retry_node.chat_id == 0:
+                    retry_node = TaskNode(
+                        chat_id=target_chat_id,
+                        config_key=cfg_key,
+                        topic_title=getattr(cfg, "topic_title", None),
+                    )
+                cfg.node = retry_node
+                before_ids = {_as_int(rec.get("message_id"), -1) for rec in pending}
+                processed = await _recover_chat_tasks(
+                    client, retry_node, cfg, schedule_retry=False
+                )
+                if len(processed) < len(before_ids):
+                    any_config_failed = True
+            remaining = _filter_untracked_records(task_store.get_unfinished_tasks())
+            if not remaining and not any_config_failed:
+                _recovery_retry_attempts = 0
+                return
+    finally:
+        _recovery_retry_task = None
+
+
 async def _fetch_recovery_messages(client, chat_id, message_ids, node=None):
-    """Fetch messages for crash recovery.
+    """Fetch messages for crash recovery in <=200-ID batches.
 
     Returns a list of messages, [] if all were empty/deleted, or ``None`` when
-    the fetch failed (for example FloodWait) and the caller should leave the
+    any batch failed (for example FloodWait) and the caller should leave the
     tasks pending for a later attempt.
     """
     if not message_ids:
         return []
-    if not await wait_for_cooldown(node, sleep_func=sleep_with_stop):
-        return None
-    try:
-        result = await client.get_messages(chat_id=chat_id, message_ids=message_ids)
-    except _FLOOD_ERROR_TYPES as wait_err:
-        wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
-        record_flood_wait(wait_val)
-        logger.warning(
-            f"Recovery get_messages FloodWait {wait_val}s for chat {chat_id}; "
-            "tasks remain pending"
+    messages: list = []
+    for offset in range(0, len(message_ids), RECOVERY_GET_MESSAGES_BATCH_SIZE):
+        chunk = list(message_ids[offset : offset + RECOVERY_GET_MESSAGES_BATCH_SIZE])
+        if not await wait_for_cooldown(node, sleep_func=sleep_with_stop):
+            return None
+        try:
+            result = await client.get_messages(chat_id=chat_id, message_ids=chunk)
+        except _FLOOD_ERROR_TYPES as wait_err:
+            wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
+            record_flood_wait(wait_val)
+            logger.warning(
+                f"Recovery get_messages FloodWait {wait_val}s for chat {chat_id}; "
+                "tasks remain pending"
+            )
+            return None
+        except Exception as exc:
+            logger.warning(
+                f"Recovery get_messages failed for chat {chat_id}: {exc}; "
+                "tasks remain pending"
+            )
+            return None
+        if result is None:
+            continue
+        if not isinstance(result, (list, tuple)):
+            result = [result]
+        messages.extend(
+            message
+            for message in result
+            if message is not None and not getattr(message, "empty", False)
         )
-        return None
-    except Exception as exc:
-        logger.warning(
-            f"Recovery get_messages failed for chat {chat_id}: {exc}; "
-            "tasks remain pending"
-        )
-        return None
-    if result is None:
-        return []
-    if not isinstance(result, (list, tuple)):
-        result = [result]
-    return [
-        message
-        for message in result
-        if message is not None and not getattr(message, "empty", False)
-    ]
+    return messages
 
 
 async def _recover_chat_tasks(
-    client, node: TaskNode, chat_download_config: ChatDownloadConfig
+    client,
+    node: TaskNode,
+    chat_download_config: ChatDownloadConfig,
+    *,
+    schedule_retry: bool = True,
 ):
-    """Re-queue unfinished persisted tasks for one configured chat."""
+    """Re-queue unfinished persisted tasks for one configured chat in batches."""
+    # pylint: disable=global-statement,too-many-locals
+    global _recovery_retry_attempts
     config_key = getattr(node, "config_key", None) or node.chat_id
     records = task_store.get_unfinished_tasks(chat_id=node.chat_id, source="config")
     records = [
@@ -1406,7 +1535,7 @@ async def _recover_chat_tasks(
     retry_ids = {
         _as_int(item) for item in getattr(chat_download_config, "ids_to_retry", [])
     }
-    processed_ids = set()
+    processed_ids: set[int] = set()
     pending_records = []
     for record in records:
         message_id = _as_int(record.get("message_id"), -1)
@@ -1416,55 +1545,63 @@ async def _recover_chat_tasks(
             # The ids_to_retry flow will enqueue this message again.
             continue
         pending_records.append(record)
-        processed_ids.add(message_id)
     if not pending_records:
         return processed_ids
 
-    message_ids = [_as_int(record.get("message_id")) for record in pending_records]
-    messages = await _fetch_recovery_messages(
-        client, node.chat_id, message_ids, node=node
-    )
-    if messages is None:
-        with task_store.batch():
-            for record in pending_records:
-                task_store.mark_recovered(record)
-        return set()
-    by_id = {_as_int(getattr(m, "id", 0)): m for m in messages}
     recovered = 0
-    with task_store.batch():
-        for record in pending_records:
-            message_id = _as_int(record.get("message_id"))
-            task_store.mark_recovered(record)
-            recovered_node = node
-            message = by_id.get(message_id)
-            if message is None:
-                task_store.mark_finished(
-                    node.chat_id,
-                    message_id,
-                    task_store.TASK_STATUS_FAILED,
-                    node=recovered_node,
-                    error="message unavailable",
-                )
-                continue
-            added = await add_download_task(message, recovered_node)
-            if added:
-                recovered += 1
-            else:
-                task_store.mark_finished(
-                    node.chat_id,
-                    message_id,
-                    task_store.TASK_STATUS_SKIPPED,
-                    node=recovered_node,
-                    skip_reason=getattr(recovered_node, "last_skip_reason", "")
-                    or "skipped",
-                )
+    failed_any = False
+    for offset in range(0, len(pending_records), RECOVERY_GET_MESSAGES_BATCH_SIZE):
+        chunk = pending_records[offset : offset + RECOVERY_GET_MESSAGES_BATCH_SIZE]
+        chunk_ids = [_as_int(record.get("message_id")) for record in chunk]
+        messages = await _fetch_recovery_messages(
+            client, node.chat_id, chunk_ids, node=node
+        )
+        if messages is None:
+            failed_any = True
+            task_store.mark_recovered_many(chunk)
+            break
+        processed_ids.update(chunk_ids)
+        by_id = {_as_int(getattr(m, "id", 0)): m for m in messages}
+        with task_store.batch():
+            for record in chunk:
+                message_id = _as_int(record.get("message_id"))
+                task_store.mark_recovered(record)
+                recovered_node = node
+                message = by_id.get(message_id)
+                if message is None:
+                    task_store.mark_finished(
+                        node.chat_id,
+                        message_id,
+                        task_store.TASK_STATUS_FAILED,
+                        node=recovered_node,
+                        error="message unavailable",
+                    )
+                    continue
+                added = await add_download_task(message, recovered_node)
+                if added:
+                    recovered += 1
+                else:
+                    task_store.mark_finished(
+                        node.chat_id,
+                        message_id,
+                        task_store.TASK_STATUS_SKIPPED,
+                        node=recovered_node,
+                        skip_reason=getattr(recovered_node, "last_skip_reason", "")
+                        or "skipped",
+                    )
     if recovered:
         logger.info(f"Recovered {recovered} unfinished download task(s)")
+    if failed_any:
+        if schedule_retry:
+            _schedule_recovery_retry(client)
+    elif recovered > 0:
+        _recovery_retry_attempts = 0
     return processed_ids
 
 
-async def recover_orphaned_tasks(client) -> int:
+async def recover_orphaned_tasks(client, *, schedule_retry: bool = True) -> int:
     """Re-queue unfinished tasks that are not covered by a config chat scan."""
+    # pylint: disable=too-many-locals
     records = task_store.get_unfinished_tasks()
     grouped: dict = {}
     for record in records:
@@ -1475,6 +1612,7 @@ async def recover_orphaned_tasks(client) -> int:
         grouped.setdefault(chat_key, []).append(record)
 
     recovered = 0
+    failed_any = False
     for group in grouped.values():
         chat_id = group[0].get("chat_id")
         group_source = str(group[0].get("source") or "")
@@ -1492,52 +1630,55 @@ async def recover_orphaned_tasks(client) -> int:
                 target_client = None
             if target_client is None:
                 continue
-        message_ids = []
-        for record in group:
-            message_id = _as_int(record.get("message_id"), -1)
-            if message_id >= 0:
-                message_ids.append(message_id)
-        if not message_ids:
+        valid_records = [
+            record for record in group if _as_int(record.get("message_id"), -1) >= 0
+        ]
+        if not valid_records:
             continue
-        messages = await _fetch_recovery_messages(target_client, chat_id, message_ids)
-        if messages is None:
+        for offset in range(0, len(valid_records), RECOVERY_GET_MESSAGES_BATCH_SIZE):
+            chunk = valid_records[offset : offset + RECOVERY_GET_MESSAGES_BATCH_SIZE]
+            message_ids = [_as_int(record.get("message_id"), -1) for record in chunk]
+            messages = await _fetch_recovery_messages(
+                target_client, chat_id, message_ids
+            )
+            if messages is None:
+                failed_any = True
+                task_store.mark_recovered_many(chunk)
+                break
+            by_id = {_as_int(getattr(m, "id", 0)): m for m in messages}
             with task_store.batch():
-                for record in group:
+                for record in chunk:
+                    message_id = _as_int(record.get("message_id"), -1)
+                    node = _node_from_task_record(record)
+                    if node.task_source == "dm_forward":
+                        node.client = target_client
                     task_store.mark_recovered(record)
-            continue
-        by_id = {_as_int(getattr(m, "id", 0)): m for m in messages}
-        with task_store.batch():
-            for record in group:
-                message_id = _as_int(record.get("message_id"), -1)
-                if message_id < 0:
-                    continue
-                node = _node_from_task_record(record)
-                if node.task_source == "dm_forward":
-                    node.client = target_client
-                task_store.mark_recovered(record)
-                message = by_id.get(message_id)
-                if message is None:
-                    task_store.mark_finished(
-                        chat_id,
-                        message_id,
-                        task_store.TASK_STATUS_FAILED,
-                        node=node,
-                        error="message unavailable",
-                    )
-                    continue
-                added = await add_download_task(message, node)
-                if added:
-                    recovered += 1
-                else:
-                    task_store.mark_finished(
-                        chat_id,
-                        message_id,
-                        task_store.TASK_STATUS_SKIPPED,
-                        node=node,
-                        skip_reason=getattr(node, "last_skip_reason", "") or "skipped",
-                    )
+                    message = by_id.get(message_id)
+                    if message is None:
+                        task_store.mark_finished(
+                            chat_id,
+                            message_id,
+                            task_store.TASK_STATUS_FAILED,
+                            node=node,
+                            error="message unavailable",
+                        )
+                        continue
+                    added = await add_download_task(message, node)
+                    if added:
+                        recovered += 1
+                    else:
+                        task_store.mark_finished(
+                            chat_id,
+                            message_id,
+                            task_store.TASK_STATUS_SKIPPED,
+                            node=node,
+                            skip_reason=getattr(node, "last_skip_reason", "")
+                            or "skipped",
+                        )
     if recovered:
         logger.info(f"Recovered {recovered} pending task(s)")
+    if failed_any and schedule_retry:
+        _schedule_recovery_retry(client)
     return recovered
 
 
@@ -1611,17 +1752,51 @@ async def worker(client: pyrogram.client.Client):
             gen = item[2] if len(item) >= 3 else None
 
             qkey = _queue_key(node.chat_id, message.id)
+            drop_stale = False
+            orphan_candidate = False
+            drop_active = False
             with _queue_lock:
                 current_gen = _task_generations.get(qkey)
                 if gen is not None and current_gen is not None and gen != current_gen:
-                    continue
-                queued = _queued_entries.get(qkey)
-                if queued is not None and (gen is None or queued[0] == gen):
-                    _queued_entries.pop(qkey, None)
-                if qkey in _active_worker_tasks:
-                    continue
-                _active_worker_tasks.add(qkey)
-                active_key = qkey
+                    drop_stale = True
+                    orphan_candidate = (
+                        qkey not in _queued_entries and qkey not in _active_worker_tasks
+                    )
+                else:
+                    queued = _queued_entries.get(qkey)
+                    if queued is not None and (gen is None or queued[0] == gen):
+                        _queued_entries.pop(qkey, None)
+                    if qkey in _active_worker_tasks:
+                        drop_active = True
+                    else:
+                        _active_worker_tasks.add(qkey)
+                        active_key = qkey
+            if drop_stale:
+                logger.debug(
+                    f"Dropping stale queued task {qkey} "
+                    f"(gen={gen}, current={current_gen})"
+                )
+                if (
+                    orphan_candidate
+                    and not download_stat.is_task_cancelled(node.chat_id, message.id)
+                    and not download_stat.is_task_paused(node.chat_id, message.id)
+                ):
+                    stored = task_store.get_task(node.chat_id, message.id)
+                    if (
+                        stored is not None
+                        and stored.get("status") == task_store.TASK_STATUS_PENDING
+                    ):
+                        logger.warning(
+                            f"Stale queued task {qkey} dropped while DB remains "
+                            "pending with no replacement queued"
+                        )
+                        _schedule_recovery_retry(client)
+                continue
+            if drop_active:
+                logger.debug(
+                    f"Skipping duplicate queued task {qkey} already active in worker"
+                )
+                continue
 
             if download_stat.is_task_cancelled(node.chat_id, message.id):
                 await _finalize_skipped_worker_item(node, message, "cancelled")
@@ -1907,6 +2082,7 @@ async def _download_single_chat(
         topic_title=getattr(chat_download_config, "topic_title", None),
     )
     cancelled = False
+    chat_download_config.last_error = ""
     try:
         if semaphore is not None:
             async with semaphore:
@@ -1925,6 +2101,7 @@ async def _download_single_chat(
             chat_download_config.node = node
         raise
     except Exception as e:
+        chat_download_config.last_error = str(e)
         logger.warning(f"Download {getattr(node, 'config_key', chat_id)} error: {e}")
     finally:
         chat_download_config.total_task = node.total_task
@@ -1949,8 +2126,10 @@ def _start_chat_runtime(
         return chat_download_config.scan_task
     old_node = getattr(chat_download_config, "node", None)
     old_stopped = bool(getattr(old_node, "is_stop_transmission", False))
+    old_errored = bool(getattr(chat_download_config, "last_error", ""))
     if (
         not old_stopped
+        and not old_errored
         and getattr(chat_download_config, "need_check", False)
         and chat_download_config.finish_task < chat_download_config.total_task
     ):
@@ -1960,6 +2139,7 @@ def _start_chat_runtime(
     chat_download_config.total_task = 0
     chat_download_config.finish_task = 0
     chat_download_config.need_check = False
+    chat_download_config.last_error = ""
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
@@ -2156,7 +2336,11 @@ def main():
             for cfg in list(app.chat_download_config.values())
             if getattr(cfg, "scan_task", None) is not None and not cfg.scan_task.done()
         ]
-        pending = [t for t in ([scan_task] + tasks + chat_tasks) if t is not None]
+        pending = [
+            t
+            for t in ([scan_task, _recovery_retry_task] + tasks + chat_tasks)
+            if t is not None
+        ]
         for task in pending:
             task.cancel()
         if pending:

@@ -766,3 +766,151 @@ class TaskHubTestCase(unittest.TestCase):
             self.assertTrue(all(item["status"] == "paused" for item in res["items"]))
         finally:
             download_stat.set_download_state(download_stat.DownloadState.Downloading)
+
+    def test_enqueue_record_does_not_leave_orphan_pending_when_add_fails(self):
+        task_store.mark_paused(810, 1, paused_by="task")
+        user_client = _StubClient({1: SimpleNamespace(id=1, empty=False)})
+
+        async def reject_add(_msg, _node):
+            return False
+
+        fake_app = SimpleNamespace(
+            telegram_client=user_client, add_download_task_fn=reject_add
+        )
+        ok, reason = asyncio.run(task_hub.resume_task("810:1", fake_app))
+        self.assertFalse(ok)
+        self.assertEqual(reason, "skipped")
+        rec = task_store.get_task(810, 1)
+        self.assertEqual(rec["status"], task_store.TASK_STATUS_PAUSED)
+        self.assertEqual(rec["recovery_count"], 0)
+
+    def test_resume_globally_paused_batches_200_and_stops_on_repause(self):
+        from module import flood_wait
+
+        flood_wait.clear_cooldown()
+        with task_store.batch(max_ops=500, max_interval=60):
+            for mid in range(1, 451):
+                task_store.mark_paused(820, mid, paused_by="global")
+            task_store.mark_paused(820, 999, paused_by="task")
+
+        msgs = {mid: SimpleNamespace(id=mid, empty=False) for mid in range(1, 451)}
+        user_client = _StubClient(msgs)
+        enqueued = []
+
+        async def add_fn(msg, node):
+            enqueued.append(msg.id)
+            task_store.mark_pending(820, msg.id, node=node)
+            return True
+
+        fake_app = SimpleNamespace(
+            telegram_client=user_client, add_download_task_fn=add_fn
+        )
+        resumed = asyncio.run(task_hub.resume_globally_paused(fake_app))
+        self.assertEqual(resumed, 450)
+        self.assertEqual([len(call[1]) for call in user_client.calls], [200, 200, 50])
+        self.assertEqual(
+            task_store.get_task(820, 999)["status"], task_store.TASK_STATUS_PAUSED
+        )
+        self.assertEqual(task_store.get_task(820, 999)["paused_by"], "task")
+
+        # Re-pausing mid-resume stops immediately and leaves remaining rows paused.
+        with task_store.batch(max_ops=500, max_interval=60):
+            for mid in range(1001, 1451):
+                task_store.mark_paused(821, mid, paused_by="global")
+        msgs2 = {mid: SimpleNamespace(id=mid, empty=False) for mid in range(1001, 1451)}
+        client2 = _StubClient(msgs2)
+        seen_ids = []
+
+        async def pause_after_first_batch(msg, node):
+            seen_ids.append(msg.id)
+            task_store.mark_pending(821, msg.id, node=node)
+            if len(seen_ids) == 5:
+                download_stat.set_download_state(
+                    download_stat.DownloadState.StopDownload
+                )
+            return True
+
+        fake_app2 = SimpleNamespace(
+            telegram_client=client2, add_download_task_fn=pause_after_first_batch
+        )
+        try:
+            resumed2 = asyncio.run(task_hub.resume_globally_paused(fake_app2))
+            self.assertEqual(resumed2, 5)
+            self.assertEqual(len(client2.calls), 1)
+            self.assertEqual(
+                task_store.get_task(821, 1450)["status"], task_store.TASK_STATUS_PAUSED
+            )
+        finally:
+            download_stat.set_download_state(download_stat.DownloadState.Downloading)
+
+    def test_resume_globally_paused_handles_flood_wait_without_failing(self):
+        from pyrogram.errors import FloodWait
+
+        from module import flood_wait
+
+        flood_wait.clear_cooldown()
+        task_store.mark_paused(830, 1, paused_by="global")
+
+        class FloodClient:
+            async def get_messages(self, **_kwargs):
+                raise FloodWait(value=1)
+
+        fake_app = SimpleNamespace(
+            telegram_client=FloodClient(),
+            add_download_task_fn=mock.AsyncMock(return_value=True),
+        )
+        with mock.patch.object(
+            task_hub, "MAX_BATCH_FLOOD_ATTEMPTS", 0
+        ), mock.patch.object(
+            task_hub,
+            "_wait_global_resume_cooldown",
+            new=mock.AsyncMock(return_value=True),
+        ):
+            resumed = asyncio.run(task_hub.resume_globally_paused(fake_app))
+        self.assertEqual(resumed, 0)
+        rec = task_store.get_task(830, 1)
+        self.assertEqual(rec["status"], task_store.TASK_STATUS_PAUSED)
+        self.assertEqual(rec["paused_by"], "global")
+        self.assertGreater(flood_wait.get_cooldown_remaining(), 0)
+        flood_wait.clear_cooldown()
+
+    def test_pause_all_active_for_global_skips_terminal_mem_and_uses_bulk_helper(self):
+        task_store.mark_pending(840, 1)
+        task_store.mark_pending(840, 2)
+        download_stat.mark_download_finished(
+            840, 2, download_stat.TASK_STATUS_COMPLETED
+        )
+        with mock.patch.object(
+            task_store, "pause_all_unfinished", wraps=task_store.pause_all_unfinished
+        ) as bulk_mock:
+            count = task_hub.pause_all_active_for_global()
+        bulk_mock.assert_called_once()
+        self.assertEqual(count, 1)
+        self.assertEqual(
+            task_store.get_task(840, 1)["status"], task_store.TASK_STATUS_PAUSED
+        )
+        self.assertEqual(
+            task_store.get_task(840, 2)["status"], task_store.TASK_STATUS_PENDING
+        )
+
+    def test_cancel_task_persists_before_invalidating_queue(self):
+        task_store.mark_pending(850, 1)
+        order = []
+        real_mark_finished = task_store.mark_finished
+
+        def tracked_mark_finished(*args, **kwargs):
+            order.append("mark_finished")
+            return real_mark_finished(*args, **kwargs)
+
+        def tracked_invalidate(_cid, _mid):
+            order.append("invalidate")
+
+        with mock.patch.object(
+            task_store, "mark_finished", side_effect=tracked_mark_finished
+        ), mock.patch.object(
+            task_hub, "_invalidate_queued", side_effect=tracked_invalidate
+        ):
+            ok, reason = task_hub.cancel_task("850:1")
+        self.assertTrue(ok)
+        self.assertEqual(reason, "ok")
+        self.assertEqual(order, ["mark_finished", "invalidate"])

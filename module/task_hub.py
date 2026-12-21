@@ -7,6 +7,7 @@ Merges live in-memory speed/progress from ``download_stat`` with durable
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import math
 import os
@@ -15,17 +16,26 @@ import threading
 from typing import Any, Iterable, Optional, Sequence, Tuple
 
 from loguru import logger
+from pyrogram import errors as pyrogram_errors
 
-from module import download_stat, resumable_download, task_store
+from module import download_stat, flood_wait, resumable_download, task_store
 from module.app import TaskNode, TaskType
 from module.download_stat import DownloadState
 
 ACTIVE_STATUSES = ("downloading", "paused", "pending")
 DONE_STATUSES = ("completed", "failed", "skipped")
 MAX_LIVE_SNAPSHOT_TASKS = 50
+RESUME_BATCH_SIZE = 200
+MAX_BATCH_FLOOD_ATTEMPTS = 5
+_FLOOD_ERROR_TYPES = (
+    pyrogram_errors.FloodWait,
+    pyrogram_errors.FloodPremiumWait,
+)
 
 _inflight_lock = threading.Lock()
 _inflight_enqueues: set[str] = set()
+_global_resume_lock = threading.Lock()
+_global_resume_active = False
 
 
 def _parse_task_key(task_key: str) -> Tuple[Optional[Any], Optional[int]]:
@@ -951,7 +961,6 @@ def cancel_task(task_key: str) -> Tuple[bool, str]:
     if (rec is None and not mem_active) or (rec_terminal and not mem_active):
         return False, "not_active"
 
-    _invalidate_queued(chat_id, message_id)
     if mem_active:
         download_stat.request_task_cancel(chat_id, message_id)
     else:
@@ -1013,6 +1022,14 @@ async def _enqueue_record(
                 message = await client.get_messages(
                     chat_id=chat_id, message_ids=message_id
                 )
+            except _FLOOD_ERROR_TYPES as wait_err:
+                wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
+                flood_wait.record_flood_wait(wait_val)
+                logger.warning(
+                    f"FloodWait {wait_val}s fetching {chat_id}:{message_id}; "
+                    "leaving task status unchanged"
+                )
+                return False, "flood_wait"
             except Exception as exc:
                 err_msg = f"message fetch failed: {exc}"
                 task_store.mark_finished(
@@ -1042,8 +1059,9 @@ async def _enqueue_record(
         node = build_node_from_record(record, force=force)
         node.client = client if node.task_source == "dm_forward" else None
         download_stat.reset_task_stat(chat_id, message_id)
-        task_store.increment_retry_count(chat_id, message_id)
         added = await add_fn(message, node)
+        if added:
+            task_store.bump_recovery_count(chat_id, message_id)
         return (bool(added), "ok" if added else "skipped")
     finally:
         with _inflight_lock:
@@ -1181,44 +1199,197 @@ async def retry_all_failed(  # pylint: disable=too-many-locals
 
 
 def pause_all_active_for_global() -> int:
-    """Mark all pending/downloading tasks as paused by global pause control."""
-    count = 0
+    """Atomically pause all pending/downloading tasks for global pause control."""
     raw_mem, _, _ = download_stat.get_download_snapshot()
-    seen: set[str] = set()
-    for rec in task_store.get_unfinished_tasks():
-        cid = rec.get("chat_id")
-        mid = rec.get("message_id")
-        key = f"{cid}:{mid}"
-        seen.add(key)
-        if not download_stat.request_task_pause(cid, mid, paused_by="global"):
-            continue
-        task_store.mark_paused(
-            cid,
-            mid,
-            paused_by="global",
-            resume_path=str(rec.get("resume_path") or ""),
-            resume_bytes=int(rec.get("resume_bytes") or 0),
-        )
-        count += 1
+    terminal_mem_keys: set[str] = set()
+    downloading_mem: list[tuple[Any, Any, str]] = []
     for cid, msgs in raw_mem.items():
         for mid, stat in msgs.items():
             key = f"{cid}:{mid}"
-            if key in seen or stat.get("status") != "downloading":
+            status = stat.get("status")
+            if status in DONE_STATUSES:
+                terminal_mem_keys.add(key)
+                continue
+            if status != "downloading":
                 continue
             if not download_stat.request_task_pause(cid, mid, paused_by="global"):
+                terminal_mem_keys.add(key)
                 continue
+            downloading_mem.append((cid, mid, key))
+
+    paused_keys = set(
+        task_store.pause_all_unfinished(
+            paused_by="global", exclude_keys=terminal_mem_keys
+        )
+    )
+    extra_count = 0
+    for cid, mid, key in downloading_mem:
+        if key not in paused_keys:
             task_store.mark_paused(cid, mid, paused_by="global")
-            count += 1
-    return count
+            extra_count += 1
+    return len(paused_keys) + extra_count
+
+
+def _should_abort_global_resume(application: Any) -> bool:
+    """Return True when global resume should stop leaving remaining rows paused."""
+    if download_stat.get_download_state() is DownloadState.StopDownload:
+        return True
+    return getattr(application, "is_running", True) is False
+
+
+async def _wait_global_resume_cooldown(application: Any) -> bool:
+    """Wait out FloodWait cooldown while aborting early on pause or shutdown."""
+
+    async def _sleep_until_resumed(seconds: float, _node: Any = None) -> bool:
+        remaining = max(float(seconds or 0), 0.0)
+        while remaining > 0:
+            if _should_abort_global_resume(application):
+                return False
+            step = min(remaining, 1.0)
+            await asyncio.sleep(step)
+            remaining -= step
+        return not _should_abort_global_resume(application)
+
+    return await flood_wait.wait_for_cooldown(sleep_func=_sleep_until_resumed)
+
+
+async def _fetch_resume_chunk(
+    client: Any,
+    chat_id: Any,
+    message_ids: list[int],
+    application: Any,
+) -> tuple[Optional[dict[int, Any]], str]:
+    """Batch-fetch up to 200 messages for global resume with FloodWait cooldown."""
+    fetch_arg: Any = message_ids[0] if len(message_ids) == 1 else message_ids
+    flood_attempts = 0
+    flood_total = 0.0
+    while True:
+        if not await _wait_global_resume_cooldown(application):
+            return None, "paused"
+        try:
+            fetched = await client.get_messages(chat_id=chat_id, message_ids=fetch_arg)
+            break
+        except _FLOOD_ERROR_TYPES as wait_err:
+            wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
+            flood_attempts += 1
+            flood_total += wait_val
+            flood_wait.record_flood_wait(wait_val)
+            if (
+                flood_attempts > MAX_BATCH_FLOOD_ATTEMPTS
+                or flood_total > flood_wait.MAX_FLOOD_WAIT_TOTAL
+            ):
+                logger.warning(
+                    f"resume_globally_paused FloodWait cap exceeded for {chat_id} "
+                    f"({int(flood_total)}s); remaining tasks stay paused"
+                )
+                return None, "flood_wait"
+            logger.warning(
+                f"resume_globally_paused FloodWait {wait_val}s for {chat_id}; waiting"
+            )
+        except Exception as exc:
+            return None, f"message fetch failed: {exc}"
+
+    by_id: dict[int, Any] = {}
+    if isinstance(fetched, (list, tuple)):
+        for msg in fetched:
+            if msg is not None:
+                by_id[int(getattr(msg, "id", 0) or 0)] = msg
+    elif fetched is not None:
+        by_id[int(getattr(fetched, "id", 0) or 0)] = fetched
+    return by_id, ""
+
+
+async def _resume_record_chunk(
+    chunk: list[dict[str, Any]],
+    group_chat_id: Any,
+    client: Any,
+    application: Any,
+) -> tuple[int, bool]:
+    """Fetch and re-enqueue one <=200-ID chunk for global resume."""
+    msg_ids = [int(rec.get("message_id") or 0) for rec in chunk]
+    by_id, err = await _fetch_resume_chunk(client, group_chat_id, msg_ids, application)
+    if by_id is None:
+        if err in ("paused", "flood_wait"):
+            return 0, True
+        for rec in chunk:
+            mid = int(rec.get("message_id") or 0)
+            task_store.mark_finished(
+                group_chat_id,
+                mid,
+                task_store.TASK_STATUS_FAILED,
+                error=err,
+            )
+            download_stat.mark_download_finished(
+                group_chat_id, mid, "failed", error=err
+            )
+        return 0, False
+
+    resumed = 0
+    for rec in chunk:
+        if _should_abort_global_resume(application):
+            return resumed, True
+        mid = int(rec.get("message_id") or 0)
+        ok, _ = await _enqueue_record(
+            rec,
+            application,
+            prefetched_message=by_id.get(mid),
+            fetch_attempted=True,
+        )
+        if ok:
+            resumed += 1
+    return resumed, False
 
 
 async def resume_globally_paused(application: Any) -> int:
-    """Re-enqueue tasks that were paused by a global pause action."""
+    """Re-enqueue globally paused tasks in bounded keyset batches."""
+    # pylint: disable=global-statement,too-many-locals
+    global _global_resume_active
+    with _global_resume_lock:
+        if _global_resume_active:
+            logger.debug("resume_globally_paused already running; skipping duplicate")
+            return 0
+        _global_resume_active = True
+
     resumed = 0
-    for rec in task_store.list_tasks(status=task_store.TASK_STATUS_PAUSED):
-        if rec.get("paused_by") != "global":
-            continue
-        ok, _ = await _enqueue_record(rec, application)
-        if ok:
-            resumed += 1
-    return resumed
+    cursor = ""
+    try:
+        while not _should_abort_global_resume(application):
+            batch = task_store.list_paused_by_global_batch(
+                after_key=cursor, limit=RESUME_BATCH_SIZE
+            )
+            if not batch:
+                break
+            cursor = str(batch[-1].get("key") or "")
+
+            grouped: dict[tuple[bool, str], list[dict[str, Any]]] = {}
+            for rec in batch:
+                is_dm = str(rec.get("source") or "") == "dm_forward"
+                grouped.setdefault((is_dm, str(rec.get("chat_id"))), []).append(rec)
+
+            aborted = False
+            for group in grouped.values():
+                if _should_abort_global_resume(application):
+                    aborted = True
+                    break
+                client = _resolve_client_for_record(group[0], application)
+                add_fn = getattr(application, "add_download_task_fn", None)
+                if client is None or not callable(add_fn):
+                    continue
+                group_chat_id = group[0].get("chat_id")
+                for offset in range(0, len(group), RESUME_BATCH_SIZE):
+                    chunk = group[offset : offset + RESUME_BATCH_SIZE]
+                    chunk_resumed, aborted = await _resume_record_chunk(
+                        chunk, group_chat_id, client, application
+                    )
+                    resumed += chunk_resumed
+                    if aborted:
+                        break
+                if aborted:
+                    break
+            if aborted or len(batch) < RESUME_BATCH_SIZE:
+                break
+            await asyncio.sleep(0)
+        return resumed
+    finally:
+        with _global_resume_lock:
+            _global_resume_active = False

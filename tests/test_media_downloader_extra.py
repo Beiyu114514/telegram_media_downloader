@@ -946,3 +946,142 @@ class MediaDownloaderExtraTestCase(unittest.TestCase):
             main()
         start_bot_mock.assert_awaited_once()
         stop_bot_mock.assert_awaited_once()
+
+    def test_fetch_recovery_messages_chunks_over_200(self):
+        calls = []
+
+        class ChunkClient:
+            async def get_messages(self, chat_id, message_ids):
+                calls.append((chat_id, len(message_ids)))
+                return [SimpleNamespace(id=mid, empty=False) for mid in message_ids]
+
+        with mock.patch(
+            "media_downloader.wait_for_cooldown",
+            new=mock.AsyncMock(return_value=True),
+        ):
+            msgs = asyncio.run(
+                _fetch_recovery_messages(ChunkClient(), -100123, list(range(1, 451)))
+            )
+        self.assertEqual(len(msgs), 450)
+        self.assertEqual(calls, [(-100123, 200), (-100123, 200), (-100123, 50)])
+
+    def test_recover_chat_tasks_chunks_and_schedules_retry_on_partial_failure(self):
+        cfg = ChatDownloadConfig()
+        cfg.chat_id = 910
+        node = TaskNode(chat_id=910, config_key=910)
+        with task_store.batch(max_ops=500, max_interval=60):
+            for mid in range(1, 451):
+                task_store.mark_pending(910, mid, node=node)
+
+        chunk_sizes = []
+
+        async def partial_fetch(_client, _chat_id, message_ids, node=None):
+            _ = node
+            chunk_sizes.append(len(message_ids))
+            if len(chunk_sizes) == 2:
+                return None
+            return [_video_message(mid, chat_id=910) for mid in message_ids]
+
+        with mock.patch(
+            "media_downloader._fetch_recovery_messages", side_effect=partial_fetch
+        ), mock.patch(
+            "media_downloader.add_download_task",
+            new=mock.AsyncMock(return_value=True),
+        ) as add_mock, mock.patch(
+            "media_downloader._schedule_recovery_retry"
+        ) as retry_mock:
+            processed = asyncio.run(_recover_chat_tasks(_ClientBase(), node, cfg))
+
+        self.assertEqual(chunk_sizes, [200, 200])
+        self.assertEqual(len(processed), 200)
+        self.assertEqual(add_mock.await_count, 200)
+        retry_mock.assert_called_once()
+        self.assertEqual(
+            task_store.get_task(910, 201)["status"], task_store.TASK_STATUS_PENDING
+        )
+        self.assertEqual(task_store.get_task(910, 201)["recovery_count"], 1)
+        self.assertEqual(
+            task_store.get_task(910, 450)["status"], task_store.TASK_STATUS_PENDING
+        )
+
+    def test_worker_stale_generation_warns_and_schedules_retry_when_orphaned(self):
+        from module import download_stat
+
+        node = TaskNode(chat_id=920, task_id=1, config_key=920)
+        msg = _video_message(7, chat_id=920)
+        qkey = media_downloader._queue_key(920, 7)
+        task_store.mark_pending(920, 7, node=node)
+        download_stat.reset_task_stat(920, 7)
+
+        async def _run():
+            old_q = media_downloader.queue
+            media_downloader.queue = asyncio.Queue()
+            with media_downloader._queue_lock:
+                media_downloader._task_generations[qkey] = 2
+                media_downloader._queued_entries.pop(qkey, None)
+                media_downloader._active_worker_tasks.discard(qkey)
+            await media_downloader.queue.put((msg, node, 1))
+            orig_running = media_downloader.app.is_running
+            media_downloader.app.is_running = True
+
+            async def stop_after_pop(_msg, _node):
+                raise AssertionError("stale item must not be downloaded")
+
+            try:
+                with mock.patch(
+                    "media_downloader._schedule_recovery_retry"
+                ) as retry_mock, mock.patch(
+                    "media_downloader.download_task",
+                    side_effect=stop_after_pop,
+                ), mock.patch.object(
+                    media_downloader.queue,
+                    "get",
+                    side_effect=[
+                        (msg, node, 1),
+                        asyncio.CancelledError(),
+                    ],
+                ):
+                    try:
+                        await media_downloader.worker(_ClientBase())
+                    except asyncio.CancelledError:
+                        pass
+                retry_mock.assert_called_once()
+            finally:
+                media_downloader.app.is_running = orig_running
+                media_downloader.queue = old_q
+                with media_downloader._queue_lock:
+                    media_downloader._task_generations.pop(qkey, None)
+
+        asyncio.run(_run())
+
+    def test_download_single_chat_error_sets_last_error_and_reports_stopped(self):
+        from module.web import chats as chats_service
+        from module.web import service as web_service
+
+        async def failing_chat(*_args, **_kwargs):
+            raise RuntimeError("floodboom")
+
+        cfg = ChatDownloadConfig()
+        cfg.chat_id = 930
+        media_downloader.app.chat_download_config = {930: cfg}
+        with mock.patch("media_downloader.download_chat_task", new=failing_chat):
+            asyncio.run(media_downloader._download_single_chat(_ClientBase(), 930, cfg))
+        self.assertTrue(cfg.need_check)
+        self.assertEqual(cfg.last_error, "floodboom")
+        self.assertEqual(chats_service._chat_status(cfg), "stopped")
+        counts = web_service._collect_chat_counts(media_downloader.app)
+        self.assertEqual(counts["stopped"], 1)
+        self.assertEqual(counts["completed"], 0)
+
+        # Restarting an errored chat clears last_error and creates a new scan task.
+        async def _check_restart():
+            with mock.patch(
+                "media_downloader._download_single_chat",
+                new=mock.AsyncMock(),
+            ):
+                task = media_downloader._start_chat_runtime(_ClientBase(), 930, cfg)
+                self.assertIsNotNone(task)
+                self.assertEqual(cfg.last_error, "")
+                await task
+
+        asyncio.run(_check_restart())

@@ -329,6 +329,7 @@ def _chat_status(cfg: Any) -> str:
     """Compute a stable display status string for a ChatDownloadConfig."""
     node = getattr(cfg, "node", None)
     stopped = bool(getattr(node, "is_stop_transmission", False))
+    last_error = bool(getattr(cfg, "last_error", ""))
     active = _task_is_active(getattr(cfg, "scan_task", None))
     need_check = bool(getattr(cfg, "need_check", False))
     total_task = int(getattr(cfg, "total_task", 0) or 0)
@@ -338,7 +339,7 @@ def _chat_status(cfg: Any) -> str:
         return "stopping"
     if active:
         return "running"
-    if stopped:
+    if stopped or last_error:
         return "stopped"
     if need_check:
         if finish_task < total_task:
@@ -363,6 +364,7 @@ def _build_chat_item(config_key: Any, cfg: Any) -> dict:
         "total_task": int(getattr(cfg, "total_task", 0) or 0),
         "finish_task": int(getattr(cfg, "finish_task", 0) or 0),
         "retry_count": len(retry_ids),
+        "last_error": str(getattr(cfg, "last_error", "") or ""),
         "status": _chat_status(cfg),
     }
 

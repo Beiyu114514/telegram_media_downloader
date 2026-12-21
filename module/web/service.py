@@ -220,6 +220,7 @@ def _collect_chat_counts(application) -> dict:
         scan_task = getattr(cfg, "scan_task", None)
         node = getattr(cfg, "node", None)
         stopped = bool(getattr(node, "is_stop_transmission", False))
+        last_error = bool(getattr(cfg, "last_error", ""))
         active = (
             scan_task is not None
             and callable(getattr(scan_task, "done", None))
@@ -230,7 +231,7 @@ def _collect_chat_counts(application) -> dict:
         finish_task = int(getattr(cfg, "finish_task", 0) or 0)
         if active:
             counts["running"] += 1
-        elif stopped:
+        elif stopped or last_error:
             counts["stopped"] += 1
         elif need_check:
             if finish_task < total_task:

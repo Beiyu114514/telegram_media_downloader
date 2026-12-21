@@ -183,3 +183,105 @@ class TaskStoreExtraTestCase(unittest.TestCase):
         self.assertEqual(len(other_rows), 1)
         self.assertEqual(other_rows[0]["key"], "12:2")
         self.assertEqual(other_rows[0]["downloaded_bytes"], 100)
+
+    def test_sqlite_batch_coalesces_writes_and_skips_stale_key(self):
+        import threading
+
+        db_path = os.path.join(self.tmp.name, "batch.db")
+        task_store.configure_sqlite(db_path)
+        db = task_store._sqlite_db()
+        real_tx = db.transaction
+        tx_count = 0
+
+        class _CountingTx:
+            def __call__(self):
+                nonlocal tx_count
+                tx_count += 1
+                return real_tx()
+
+        with mock.patch.object(db, "transaction", side_effect=_CountingTx()):
+            with task_store.batch(max_ops=100, max_interval=60):
+                for mid in range(1, 26):
+                    task_store.mark_pending(100, mid)
+                # Buffered read inside batch overlays uncommitted state.
+                self.assertEqual(
+                    task_store.get_task(100, 1)["status"],
+                    task_store.TASK_STATUS_PENDING,
+                )
+                # Zero transactions fired before exiting the batch.
+                self.assertEqual(tx_count, 0)
+            self.assertEqual(tx_count, 1)
+
+        # A stale buffered mark_pending must not overwrite a newer concurrent write.
+        entered = threading.Event()
+        proceed = threading.Event()
+        errors = []
+
+        def _batch_writer():
+            try:
+                with task_store.batch(max_ops=100, max_interval=60):
+                    task_store.mark_pending(200, 1)
+                    entered.set()
+                    proceed.wait(timeout=5)
+            except Exception as exc:  # pragma: no cover - assertion guard
+                errors.append(exc)
+
+        thread = threading.Thread(target=_batch_writer)
+        thread.start()
+        self.assertTrue(entered.wait(timeout=5))
+        task_store.mark_downloading(200, 1)
+        proceed.set()
+        thread.join(timeout=5)
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            task_store.get_task(200, 1)["status"],
+            task_store.TASK_STATUS_DOWNLOADING,
+        )
+
+    def test_sqlite_pause_all_unfinished_and_global_batch_cursor(self):
+        db_path = os.path.join(self.tmp.name, "pause.db")
+        task_store.configure_sqlite(db_path)
+        with task_store.batch(max_ops=100, max_interval=60):
+            for mid in range(1, 6):
+                task_store.mark_pending(300, mid)
+            task_store.mark_downloading(300, 6)
+            task_store.mark_paused(300, 7, paused_by="task")
+            task_store.mark_finished(300, 8, task_store.TASK_STATUS_COMPLETED)
+
+        paused_keys = task_store.pause_all_unfinished(
+            paused_by="global", exclude_keys={"300:5"}
+        )
+        self.assertEqual(
+            sorted(paused_keys),
+            ["300:1", "300:2", "300:3", "300:4", "300:6"],
+        )
+        self.assertEqual(
+            task_store.get_task(300, 5)["status"], task_store.TASK_STATUS_PENDING
+        )
+        self.assertEqual(task_store.get_task(300, 7)["paused_by"], "task")
+
+        seen_keys = []
+        cursor = ""
+        while True:
+            page = task_store.list_paused_by_global_batch(after_key=cursor, limit=2)
+            if not page:
+                break
+            seen_keys.extend(item["key"] for item in page)
+            cursor = page[-1]["key"]
+        self.assertEqual(seen_keys, ["300:1", "300:2", "300:3", "300:4", "300:6"])
+
+    def test_bump_recovery_count_does_not_regress_status(self):
+        db_path = os.path.join(self.tmp.name, "bump.db")
+        task_store.configure_sqlite(db_path)
+        task_store.mark_downloading(400, 1)
+        task_store.bump_recovery_count(400, 1)
+        rec = task_store.get_task(400, 1)
+        self.assertEqual(rec["status"], task_store.TASK_STATUS_DOWNLOADING)
+        self.assertEqual(rec["recovery_count"], 1)
+
+        task_store.mark_finished(400, 2, task_store.TASK_STATUS_FAILED, error="oops")
+        task_store.bump_recovery_count(400, 2)
+        failed_rec = task_store.get_task(400, 2)
+        self.assertEqual(failed_rec["status"], task_store.TASK_STATUS_FAILED)
+        self.assertEqual(failed_rec["recovery_count"], 1)
+        self.assertEqual(failed_rec["error"], "oops")

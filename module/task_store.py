@@ -7,6 +7,8 @@ message objects are reconstructed from ``chat_id`` / ``message_id`` on
 recovery.
 """
 
+# pylint: disable=too-many-lines
+
 from __future__ import annotations
 
 import contextvars
@@ -51,19 +53,32 @@ _tasks: Optional[Dict[str, dict]] = None
 _loaded_path: Optional[str] = None
 _sqlite_enabled: bool = False
 _sqlite_path: Optional[str] = None
+_active_sqlite_batches: int = 0
+_sqlite_seq_counter: int = 0
+_sqlite_key_seq: Dict[str, int] = {}
 
 
 class _BatchState:
     """Tracks deferred task-store persistence for one async task/context."""
 
-    __slots__ = ("dirty", "pending_ops", "last_flush", "max_ops", "max_interval")
+    __slots__ = (
+        "dirty",
+        "pending_ops",
+        "last_flush",
+        "max_ops",
+        "max_interval",
+        "sqlite_ops",
+        "sqlite_mode",
+    )
 
-    def __init__(self, max_ops: int, max_interval: float):
+    def __init__(self, max_ops: int, max_interval: float, *, sqlite_mode: bool = False):
         self.dirty = False
         self.pending_ops = 0
         self.last_flush = time.monotonic()
         self.max_ops = max_ops
         self.max_interval = max_interval
+        self.sqlite_ops: Dict[str, tuple[int, dict, bool]] = {}
+        self.sqlite_mode = sqlite_mode
 
 
 _batch_state: contextvars.ContextVar[Optional[_BatchState]] = contextvars.ContextVar(
@@ -195,8 +210,66 @@ def _record_from_row(row: Any) -> dict:
     }
 
 
-def _sqlite_upsert(record: dict, *, trim_history: bool = False) -> None:
-    """Insert or replace one task record in SQLite, optionally trimming history."""
+_SQLITE_UPSERT_SQL = """
+    INSERT INTO tasks (
+        key, chat_id, message_id, task_id, config_key,
+        status, source, file_name, file_path,
+        total_bytes, downloaded_bytes, error, skip_reason,
+        recovery_count, media_group_id, file_unique_id,
+        resume_path, resume_bytes, paused_by, ad_notice_json,
+        created_at, started_at, finished_at, updated_at, node_json
+    ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?
+    )
+    ON CONFLICT(key) DO UPDATE SET
+        chat_id=excluded.chat_id,
+        message_id=excluded.message_id,
+        task_id=excluded.task_id,
+        config_key=excluded.config_key,
+        status=excluded.status,
+        source=excluded.source,
+        file_name=excluded.file_name,
+        file_path=excluded.file_path,
+        total_bytes=excluded.total_bytes,
+        downloaded_bytes=excluded.downloaded_bytes,
+        error=excluded.error,
+        skip_reason=excluded.skip_reason,
+        recovery_count=excluded.recovery_count,
+        media_group_id=excluded.media_group_id,
+        file_unique_id=excluded.file_unique_id,
+        resume_path=excluded.resume_path,
+        resume_bytes=excluded.resume_bytes,
+        paused_by=excluded.paused_by,
+        ad_notice_json=excluded.ad_notice_json,
+        created_at=excluded.created_at,
+        started_at=excluded.started_at,
+        finished_at=excluded.finished_at,
+        updated_at=excluded.updated_at,
+        node_json=excluded.node_json
+"""
+
+_SQLITE_TRIM_HISTORY_SQL = """
+    SELECT key FROM tasks
+    WHERE status IN ('completed', 'failed', 'skipped')
+    ORDER BY COALESCE(finished_at, updated_at) DESC
+    LIMIT -1 OFFSET ?
+"""
+
+
+def _next_key_seq_locked(key: str) -> int:
+    """Advance per-key write sequence while any SQLite batch is active."""
+    # pylint: disable=global-statement
+    global _sqlite_seq_counter
+    if _active_sqlite_batches <= 0:
+        return 0
+    _sqlite_seq_counter += 1
+    _sqlite_key_seq[key] = _sqlite_seq_counter
+    return _sqlite_seq_counter
+
+
+def _sqlite_record_params(record: dict) -> tuple:
+    """Convert one task record dict into SQLite UPSERT bind parameters."""
     node_json = json.dumps(
         record.get("node") if isinstance(record.get("node"), dict) else {},
         ensure_ascii=False,
@@ -208,101 +281,115 @@ def _sqlite_upsert(record: dict, *, trim_history: bool = False) -> None:
         if isinstance(ad_notice_raw, dict)
         else ""
     )
-    with _sqlite_db().transaction() as conn:
-        conn.execute(
-            """
-            INSERT INTO tasks (
-                key, chat_id, message_id, task_id, config_key,
-                status, source, file_name, file_path,
-                total_bytes, downloaded_bytes, error, skip_reason,
-                recovery_count, media_group_id, file_unique_id,
-                resume_path, resume_bytes, paused_by, ad_notice_json,
-                created_at, started_at, finished_at, updated_at, node_json
-            ) VALUES (
-                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-                ?, ?, ?, ?, ?
-            )
-            ON CONFLICT(key) DO UPDATE SET
-                chat_id=excluded.chat_id,
-                message_id=excluded.message_id,
-                task_id=excluded.task_id,
-                config_key=excluded.config_key,
-                status=excluded.status,
-                source=excluded.source,
-                file_name=excluded.file_name,
-                file_path=excluded.file_path,
-                total_bytes=excluded.total_bytes,
-                downloaded_bytes=excluded.downloaded_bytes,
-                error=excluded.error,
-                skip_reason=excluded.skip_reason,
-                recovery_count=excluded.recovery_count,
-                media_group_id=excluded.media_group_id,
-                file_unique_id=excluded.file_unique_id,
-                resume_path=excluded.resume_path,
-                resume_bytes=excluded.resume_bytes,
-                paused_by=excluded.paused_by,
-                ad_notice_json=excluded.ad_notice_json,
-                created_at=excluded.created_at,
-                started_at=excluded.started_at,
-                finished_at=excluded.finished_at,
-                updated_at=excluded.updated_at,
-                node_json=excluded.node_json
-            """,
-            (
-                str(record["key"]),
-                "" if record.get("chat_id") is None else str(record.get("chat_id")),
-                (
-                    None
-                    if record.get("message_id") is None
-                    else str(record.get("message_id"))
-                ),
-                None if record.get("task_id") is None else str(record.get("task_id")),
-                (
-                    None
-                    if record.get("config_key") is None
-                    else str(record.get("config_key"))
-                ),
-                str(record.get("status")),
-                str(record.get("source") or "config"),
-                str(record.get("file_name") or ""),
-                str(record.get("file_path") or ""),
-                max(int(record.get("total_bytes") or 0), 0),
-                max(int(record.get("downloaded_bytes") or 0), 0),
-                str(record.get("error") or ""),
-                str(record.get("skip_reason") or ""),
-                int(record.get("recovery_count") or 0),
-                str(record.get("media_group_id") or ""),
-                str(record.get("file_unique_id") or ""),
-                str(record.get("resume_path") or ""),
-                max(int(record.get("resume_bytes") or 0), 0),
-                str(record.get("paused_by") or ""),
-                ad_notice_json,
-                float(record.get("created_at") or time.time()),
-                record.get("started_at"),
-                record.get("finished_at"),
-                float(record.get("updated_at") or time.time()),
-                node_json,
-            ),
+    return (
+        str(record["key"]),
+        "" if record.get("chat_id") is None else str(record.get("chat_id")),
+        (None if record.get("message_id") is None else str(record.get("message_id"))),
+        None if record.get("task_id") is None else str(record.get("task_id")),
+        (None if record.get("config_key") is None else str(record.get("config_key"))),
+        str(record.get("status")),
+        str(record.get("source") or "config"),
+        str(record.get("file_name") or ""),
+        str(record.get("file_path") or ""),
+        max(int(record.get("total_bytes") or 0), 0),
+        max(int(record.get("downloaded_bytes") or 0), 0),
+        str(record.get("error") or ""),
+        str(record.get("skip_reason") or ""),
+        int(record.get("recovery_count") or 0),
+        str(record.get("media_group_id") or ""),
+        str(record.get("file_unique_id") or ""),
+        str(record.get("resume_path") or ""),
+        max(int(record.get("resume_bytes") or 0), 0),
+        str(record.get("paused_by") or ""),
+        ad_notice_json,
+        float(record.get("created_at") or time.time()),
+        record.get("started_at"),
+        record.get("finished_at"),
+        float(record.get("updated_at") or time.time()),
+        node_json,
+    )
+
+
+def _sqlite_trim_history(conn: sqlite3.Connection) -> None:
+    """Trim finished SQLite history rows beyond MAX_HISTORY_TASKS."""
+    rows = conn.execute(
+        _SQLITE_TRIM_HISTORY_SQL,
+        (max(int(MAX_HISTORY_TASKS), 0),),
+    ).fetchall()
+    if rows:
+        conn.executemany(
+            "DELETE FROM tasks WHERE key = ?",
+            [(row["key"],) for row in rows],
         )
+
+
+def _sqlite_upsert(record: dict, *, trim_history: bool = False) -> None:
+    """Insert or replace one task record in SQLite, optionally trimming history."""
+    key = str(record["key"])
+    _next_key_seq_locked(key)
+    with _sqlite_db().transaction() as conn:
+        conn.execute(_SQLITE_UPSERT_SQL, _sqlite_record_params(record))
         if trim_history:
-            rows = conn.execute(
-                """
-                SELECT key FROM tasks
-                WHERE status IN ('completed', 'failed', 'skipped')
-                ORDER BY COALESCE(finished_at, updated_at) DESC
-                LIMIT -1 OFFSET ?
-                """,
-                (max(int(MAX_HISTORY_TASKS), 0),),
-            ).fetchall()
-            if rows:
-                conn.executemany(
-                    "DELETE FROM tasks WHERE key = ?",
-                    [(row["key"],) for row in rows],
-                )
+            _sqlite_trim_history(conn)
+
+
+def _sqlite_flush_ops_locked(state: _BatchState) -> None:
+    """Commit buffered SQLite upserts in a single transaction, skipping stale keys."""
+    if not state.sqlite_ops:
+        state.dirty = False
+        state.pending_ops = 0
+        state.last_flush = time.monotonic()
+        return
+    to_write: List[dict] = []
+    trim_needed = False
+    for key, (seq, record, trim_history) in state.sqlite_ops.items():
+        latest_seq = _sqlite_key_seq.get(key, 0)
+        if seq and latest_seq > seq:
+            continue
+        to_write.append(record)
+        if trim_history:
+            trim_needed = True
+    if to_write:
+        with _sqlite_db().transaction() as conn:
+            conn.executemany(
+                _SQLITE_UPSERT_SQL,
+                [_sqlite_record_params(rec) for rec in to_write],
+            )
+            if trim_needed:
+                _sqlite_trim_history(conn)
+    state.sqlite_ops.clear()
+    state.dirty = False
+    state.pending_ops = 0
+    state.last_flush = time.monotonic()
+
+
+def _write_sqlite_record_locked(record: dict, *, trim_history: bool = False) -> None:
+    """Persist a SQLite record immediately or buffer it in the active batch()."""
+    state = _batch_state.get()
+    if state is not None and state.sqlite_mode:
+        key = str(record["key"])
+        seq = _next_key_seq_locked(key)
+        prev = state.sqlite_ops.get(key)
+        merged_trim = bool(trim_history or (prev[2] if prev is not None else False))
+        state.sqlite_ops[key] = (seq, _copy(record), merged_trim)
+        state.dirty = True
+        state.pending_ops += 1
+        if (
+            state.pending_ops >= state.max_ops
+            or time.monotonic() - state.last_flush >= state.max_interval
+        ):
+            _sqlite_flush_ops_locked(state)
+        return
+    _sqlite_upsert(record, trim_history=trim_history)
 
 
 def _sqlite_get(key: str) -> Optional[dict]:
-    """Fetch a single task record from SQLite by composite key."""
+    """Fetch a single task record from SQLite (overlaying active context batch)."""
+    state = _batch_state.get()
+    if state is not None and state.sqlite_mode:
+        buffered = state.sqlite_ops.get(key)
+        if buffered is not None:
+            return _copy(buffered[1])
     with _sqlite_db().connect() as conn:
         row = conn.execute("SELECT * FROM tasks WHERE key = ?", (key,)).fetchone()
     return _record_from_row(row) if row is not None else None
@@ -488,6 +575,9 @@ def _persist_locked() -> None:
 
 def _flush_batch_locked(state: _BatchState) -> None:
     """Trim history and write all pending task-store changes."""
+    if state.sqlite_mode:
+        _sqlite_flush_ops_locked(state)
+        return
     _trim_history_locked()
     ok = _atomic_write_locked()
     if ok is False:
@@ -497,15 +587,35 @@ def _flush_batch_locked(state: _BatchState) -> None:
     state.last_flush = time.monotonic()
 
 
+def flush_batch() -> None:
+    """Immediately flush buffered operations for the active batch context."""
+    state = _batch_state.get()
+    if state is None or not state.dirty:
+        return
+    with _lock:
+        if state.dirty:
+            _flush_batch_locked(state)
+
+
 @contextmanager
 def batch(max_ops: int = BATCH_MAX_OPS, max_interval: float = BATCH_MAX_INTERVAL):
     """Coalesce task-store writes while many tasks are queued at once."""
+    # pylint: disable=global-statement
+    global _active_sqlite_batches
     outer = _batch_state.get()
     if outer is not None:
         # Reuse active outer batch state so nested blocks do not clobber it.
         yield outer
         return
-    state = _BatchState(max_ops=max(1, max_ops), max_interval=max(max_interval, 0.0))
+    sqlite_mode = _use_sqlite()
+    state = _BatchState(
+        max_ops=max(1, max_ops),
+        max_interval=max(max_interval, 0.0),
+        sqlite_mode=sqlite_mode,
+    )
+    if sqlite_mode:
+        with _lock:
+            _active_sqlite_batches += 1
     token = _batch_state.set(state)
     try:
         yield state
@@ -516,6 +626,11 @@ def batch(max_ops: int = BATCH_MAX_OPS, max_interval: float = BATCH_MAX_INTERVAL
                     _flush_batch_locked(state)
         finally:
             _batch_state.reset(token)
+            if sqlite_mode:
+                with _lock:
+                    _active_sqlite_batches = max(0, _active_sqlite_batches - 1)
+                    if _active_sqlite_batches == 0:
+                        _sqlite_key_seq.clear()
 
 
 def _build_record(
@@ -640,7 +755,7 @@ def mark_pending(
                         merged_node[nkey] = nval
                 record["node"] = merged_node
         if _use_sqlite():
-            _sqlite_upsert(record)
+            _write_sqlite_record_locked(record)
         else:
             tasks[key] = record
             _persist_locked()
@@ -697,7 +812,7 @@ def mark_downloading(
             if not record.get("started_at"):
                 record["started_at"] = now
         if _use_sqlite():
-            _sqlite_upsert(record)
+            _write_sqlite_record_locked(record)
         else:
             _persist_locked()
         return _copy(record)
@@ -783,7 +898,7 @@ def mark_finished(
         if skip_reason is not None:
             record["skip_reason"] = str(skip_reason)
         if _use_sqlite():
-            _sqlite_upsert(record, trim_history=True)
+            _write_sqlite_record_locked(record, trim_history=True)
         else:
             _persist_locked()
         return _copy(record)
@@ -803,7 +918,7 @@ def mark_recovered(record: dict) -> dict:
             stored["started_at"] = None
             stored["updated_at"] = time.time()
             stored["recovery_count"] = int(stored.get("recovery_count", 0)) + 1
-            _sqlite_upsert(stored)
+            _write_sqlite_record_locked(stored)
             return _copy(stored)
         tasks = _load_locked()
         stored = tasks.get(key)
@@ -815,6 +930,54 @@ def mark_recovered(record: dict) -> dict:
         stored["recovery_count"] = int(stored.get("recovery_count", 0)) + 1
         _persist_locked()
         return _copy(stored)
+
+
+def mark_recovered_many(records: Sequence[dict]) -> int:
+    """Batch-reset interrupted records to ``pending`` in one SQLite transaction."""
+    if not records:
+        return 0
+    now = time.time()
+    keys = [
+        str(
+            record.get("key")
+            or _task_key(record.get("chat_id"), record.get("message_id"))
+        )
+        for record in records
+    ]
+    with _lock:
+        if _use_sqlite():
+            flush_batch()
+            for key in keys:
+                _next_key_seq_locked(key)
+            updated = 0
+            with _sqlite_db().transaction() as conn:
+                for idx in range(0, len(keys), 500):
+                    chunk = keys[idx : idx + 500]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    cur = conn.execute(
+                        f"""
+                        UPDATE tasks
+                        SET status = ?,
+                            started_at = NULL,
+                            updated_at = ?,
+                            recovery_count = COALESCE(recovery_count, 0) + 1
+                        WHERE key IN ({placeholders})
+                        """,
+                        [TASK_STATUS_PENDING, now, *chunk],
+                    )
+                    updated += max(int(cur.rowcount or 0), 0)
+            return updated
+        updated = 0
+        with batch():
+            for record in records:
+                before = _load_locked().get(
+                    record.get("key")
+                    or _task_key(record.get("chat_id"), record.get("message_id"))
+                )
+                if before is not None:
+                    mark_recovered(record)
+                    updated += 1
+        return updated
 
 
 def get_task(chat_id: Any, message_id: Any) -> Optional[dict]:
@@ -870,6 +1033,7 @@ def list_tasks(
             return []
     with _lock:
         if _use_sqlite():
+            flush_batch()
             clauses: List[str] = []
             params: List[Any] = []
             if status is not None:
@@ -917,6 +1081,7 @@ def get_unfinished_tasks(
     """Return pending/downloading tasks in creation order."""
     with _lock:
         if _use_sqlite():
+            flush_batch()
             clauses = ["status IN ('pending', 'downloading')"]
             params: List[Any] = []
             if source is not None:
@@ -946,6 +1111,8 @@ def remove_task(chat_id: Any, message_id: Any) -> bool:
     with _lock:
         key = _task_key(chat_id, message_id)
         if _use_sqlite():
+            flush_batch()
+            _next_key_seq_locked(key)
             with _sqlite_db().transaction() as conn:
                 cur = conn.execute("DELETE FROM tasks WHERE key = ?", (key,))
                 return bool(cur.rowcount)
@@ -984,6 +1151,8 @@ def reset() -> None:
     global _tasks, _loaded_path
     with _lock:
         if _use_sqlite():
+            flush_batch()
+            _sqlite_key_seq.clear()
             with _sqlite_db().transaction() as conn:
                 conn.execute("DELETE FROM tasks")
             return
@@ -1051,10 +1220,104 @@ def mark_paused(
                 int(record.get("downloaded_bytes") or 0), safe_bytes
             )
         if _use_sqlite():
-            _sqlite_upsert(record)
+            _write_sqlite_record_locked(record)
         else:
             _persist_locked()
         return _copy(record)
+
+
+def pause_all_unfinished(
+    paused_by: str = "global",
+    *,
+    exclude_keys: Optional[Iterable[str]] = None,
+) -> List[str]:
+    """Atomically pause all pending/downloading rows in one transaction."""
+    now = time.time()
+    reason = str(paused_by or "global")
+    excluded = sorted({str(k) for k in (exclude_keys or ())})
+    with _lock:
+        if _use_sqlite():
+            flush_batch()
+            clauses = ["status IN ('pending', 'downloading')"]
+            params: List[Any] = []
+            if excluded:
+                if len(excluded) <= 500:
+                    placeholders = ", ".join("?" for _ in excluded)
+                    clauses.append(f"key NOT IN ({placeholders})")
+                    params.extend(excluded)
+                else:
+                    clauses.append("key NOT IN (SELECT value FROM json_each(?))")
+                    params.append(json.dumps(excluded, ensure_ascii=False))
+            where_sql = " AND ".join(clauses)
+            with _sqlite_db().transaction() as conn:
+                rows = conn.execute(
+                    f"SELECT key FROM tasks WHERE {where_sql}",
+                    params,
+                ).fetchall()
+                keys = [str(row["key"]) for row in rows]
+                if keys:
+                    for key in keys:
+                        _next_key_seq_locked(key)
+                    conn.execute(
+                        f"""
+                        UPDATE tasks
+                        SET status = ?, paused_by = ?, updated_at = ?
+                        WHERE {where_sql}
+                        """,
+                        [TASK_STATUS_PAUSED, reason, now, *params],
+                    )
+            return keys
+        excluded_set = set(excluded)
+        tasks = _load_locked()
+        keys = []
+        for key, record in tasks.items():
+            if key in excluded_set:
+                continue
+            if record.get("status") not in UNFINISHED_STATUSES:
+                continue
+            record["status"] = TASK_STATUS_PAUSED
+            record["paused_by"] = reason
+            record["updated_at"] = now
+            keys.append(str(key))
+        if keys:
+            _persist_locked()
+        return keys
+
+
+def list_paused_by_global_batch(
+    *,
+    after_key: str = "",
+    limit: int = 200,
+) -> List[dict]:
+    """Return one keyset-paginated batch of globally paused task records."""
+    safe_limit = max(1, min(int(limit or 200), 500))
+    cursor = str(after_key or "")
+    with _lock:
+        if _use_sqlite():
+            flush_batch()
+            with _sqlite_db().connect() as conn:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM tasks
+                    WHERE status = 'paused'
+                      AND paused_by = 'global'
+                      AND key > ?
+                    ORDER BY key ASC
+                    LIMIT ?
+                    """,
+                    (cursor, safe_limit),
+                ).fetchall()
+            return [_record_from_row(row) for row in rows]
+        tasks = _load_locked()
+        matching = [
+            _copy(rec)
+            for rec in tasks.values()
+            if rec.get("status") == TASK_STATUS_PAUSED
+            and rec.get("paused_by") == "global"
+            and str(rec.get("key") or "") > cursor
+        ]
+    matching.sort(key=lambda item: str(item.get("key") or ""))
+    return matching[:safe_limit]
 
 
 def update_resume_progress(
@@ -1072,6 +1335,9 @@ def update_resume_progress(
     safe_path = str(resume_path or "")
     key = _task_key(chat_id, message_id)
     if _use_sqlite():
+        with _lock:
+            flush_batch()
+            _next_key_seq_locked(key)
         assignments = [
             "resume_path = ?",
             "resume_bytes = ?",
@@ -1462,7 +1728,7 @@ def set_task_ad_notice(chat_id: Any, message_id: Any, ad_notice: dict) -> None:
                 return
             record["ad_notice"] = ad_notice
             record["updated_at"] = time.time()
-            _sqlite_upsert(record)
+            _write_sqlite_record_locked(record)
             return
         tasks = _load_locked()
         record = tasks.get(key)
@@ -1493,10 +1759,52 @@ def increment_retry_count(chat_id: Any, message_id: Any) -> Optional[dict]:
         record["updated_at"] = now
         record["recovery_count"] = int(record.get("recovery_count") or 0) + 1
         if _use_sqlite():
-            _sqlite_upsert(record)
+            _write_sqlite_record_locked(record)
         else:
             _persist_locked()
         return _copy(record)
+
+
+def bump_recovery_count(chat_id: Any, message_id: Any) -> None:
+    """Increment ``recovery_count`` without regressing the task's current status."""
+    now = time.time()
+    key = _task_key(chat_id, message_id)
+    with _lock:
+        if _use_sqlite():
+            flush_batch()
+            _next_key_seq_locked(key)
+            with _sqlite_db().transaction() as conn:
+                conn.execute(
+                    """
+                    UPDATE tasks
+                    SET recovery_count = COALESCE(recovery_count, 0) + 1,
+                        error = CASE
+                            WHEN status IN ('pending', 'downloading') THEN ''
+                            ELSE error
+                        END,
+                        paused_by = CASE
+                            WHEN status IN ('pending', 'downloading') THEN ''
+                            ELSE paused_by
+                        END,
+                        updated_at = CASE
+                            WHEN status IN ('pending', 'downloading') THEN ?
+                            ELSE updated_at
+                        END
+                    WHERE key = ?
+                    """,
+                    (now, key),
+                )
+            return
+        tasks = _load_locked()
+        record = tasks.get(key)
+        if record is None:
+            return
+        record["recovery_count"] = int(record.get("recovery_count") or 0) + 1
+        if record.get("status") in UNFINISHED_STATUSES:
+            record["error"] = ""
+            record["paused_by"] = ""
+            record["updated_at"] = now
+        _persist_locked()
 
 
 def get_protected_resume_paths() -> set[str]:
