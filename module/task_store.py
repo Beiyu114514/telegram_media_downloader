@@ -24,11 +24,18 @@ from module import db as state_db
 
 TASK_STATUS_PENDING = "pending"
 TASK_STATUS_DOWNLOADING = "downloading"
+TASK_STATUS_PAUSED = "paused"
 TASK_STATUS_COMPLETED = "completed"
 TASK_STATUS_FAILED = "failed"
 TASK_STATUS_SKIPPED = "skipped"
 
 UNFINISHED_STATUSES = (TASK_STATUS_PENDING, TASK_STATUS_DOWNLOADING)
+PROTECTED_RESUME_STATUSES = (
+    TASK_STATUS_PENDING,
+    TASK_STATUS_DOWNLOADING,
+    TASK_STATUS_PAUSED,
+    TASK_STATUS_FAILED,
+)
 HISTORY_STATUSES = (TASK_STATUS_COMPLETED, TASK_STATUS_FAILED, TASK_STATUS_SKIPPED)
 
 # Keep persisted history bounded on long-running deployments.
@@ -143,6 +150,15 @@ def _record_from_row(row: Any) -> dict:
         node = {}
     if not isinstance(node, dict):
         node = {}
+    keys = set(row.keys())
+    ad_notice: Optional[dict] = None
+    if "ad_notice_json" in keys and row["ad_notice_json"]:
+        try:
+            parsed_notice = json.loads(row["ad_notice_json"])
+            if isinstance(parsed_notice, dict):
+                ad_notice = parsed_notice
+        except (TypeError, ValueError):
+            ad_notice = None
     return {
         "key": str(row["key"]),
         "chat_id": _coerce_id(row["chat_id"]),
@@ -158,6 +174,16 @@ def _record_from_row(row: Any) -> dict:
         "error": str(row["error"] or ""),
         "skip_reason": str(row["skip_reason"] or ""),
         "recovery_count": int(row["recovery_count"] or 0),
+        "media_group_id": (
+            str(row["media_group_id"] or "") if "media_group_id" in keys else ""
+        ),
+        "file_unique_id": (
+            str(row["file_unique_id"] or "") if "file_unique_id" in keys else ""
+        ),
+        "resume_path": str(row["resume_path"] or "") if "resume_path" in keys else "",
+        "resume_bytes": int(row["resume_bytes"] or 0) if "resume_bytes" in keys else 0,
+        "paused_by": str(row["paused_by"] or "") if "paused_by" in keys else "",
+        "ad_notice": ad_notice,
         "created_at": row["created_at"],
         "started_at": row["started_at"],
         "finished_at": row["finished_at"],
@@ -173,6 +199,12 @@ def _sqlite_upsert(record: dict) -> None:
         ensure_ascii=False,
         default=str,
     )
+    ad_notice_raw = record.get("ad_notice")
+    ad_notice_json = (
+        json.dumps(ad_notice_raw, ensure_ascii=False, default=str)
+        if isinstance(ad_notice_raw, dict)
+        else ""
+    )
     with _sqlite_db().transaction() as conn:
         conn.execute(
             """
@@ -180,9 +212,13 @@ def _sqlite_upsert(record: dict) -> None:
                 key, chat_id, message_id, task_id, config_key,
                 status, source, file_name, file_path,
                 total_bytes, downloaded_bytes, error, skip_reason,
-                recovery_count, created_at, started_at, finished_at,
-                updated_at, node_json
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                recovery_count, media_group_id, file_unique_id,
+                resume_path, resume_bytes, paused_by, ad_notice_json,
+                created_at, started_at, finished_at, updated_at, node_json
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                ?, ?, ?, ?, ?
+            )
             ON CONFLICT(key) DO UPDATE SET
                 chat_id=excluded.chat_id,
                 message_id=excluded.message_id,
@@ -197,6 +233,12 @@ def _sqlite_upsert(record: dict) -> None:
                 error=excluded.error,
                 skip_reason=excluded.skip_reason,
                 recovery_count=excluded.recovery_count,
+                media_group_id=excluded.media_group_id,
+                file_unique_id=excluded.file_unique_id,
+                resume_path=excluded.resume_path,
+                resume_bytes=excluded.resume_bytes,
+                paused_by=excluded.paused_by,
+                ad_notice_json=excluded.ad_notice_json,
                 created_at=excluded.created_at,
                 started_at=excluded.started_at,
                 finished_at=excluded.finished_at,
@@ -226,6 +268,12 @@ def _sqlite_upsert(record: dict) -> None:
                 str(record.get("error") or ""),
                 str(record.get("skip_reason") or ""),
                 int(record.get("recovery_count") or 0),
+                str(record.get("media_group_id") or ""),
+                str(record.get("file_unique_id") or ""),
+                str(record.get("resume_path") or ""),
+                max(int(record.get("resume_bytes") or 0), 0),
+                str(record.get("paused_by") or ""),
+                ad_notice_json,
                 float(record.get("created_at") or time.time()),
                 record.get("started_at"),
                 record.get("finished_at"),
@@ -310,6 +358,11 @@ def serialize_node(node: Any) -> dict:
         "topic_id": _serialize_value(getattr(node, "topic_id", 0) or 0),
         "topic_title": _serialize_value(getattr(node, "topic_title", None)),
         "config_key": _serialize_value(getattr(node, "config_key", None)),
+        "chat_title": _serialize_value(getattr(node, "chat_title", "")),
+        "media_group_id": _serialize_value(getattr(node, "media_group_id", "") or ""),
+        "origin_chat_id": _serialize_value(getattr(node, "origin_chat_id", None)),
+        "origin_message_id": _serialize_value(getattr(node, "origin_message_id", None)),
+        "force_download": bool(getattr(node, "force_download", False)),
         "source": getattr(node, "task_source", None)
         or ("bot" if getattr(node, "bot", None) else "config"),
     }
@@ -506,6 +559,16 @@ def _build_record(
         "error": "",
         "skip_reason": "",
         "recovery_count": 0,
+        "media_group_id": str(node_data.get("media_group_id") or ""),
+        "file_unique_id": "",
+        "resume_path": "",
+        "resume_bytes": 0,
+        "paused_by": "",
+        "ad_notice": (
+            dict(node.ad_notice)
+            if node is not None and isinstance(getattr(node, "ad_notice", None), dict)
+            else None
+        ),
         "created_at": now,
         "started_at": None,
         "finished_at": None,
@@ -596,7 +659,12 @@ def mark_downloading(
                 merged = dict(record.get("node") or {})
                 merged.update(node_data)
                 record["node"] = merged
+                if node_data.get("media_group_id"):
+                    record["media_group_id"] = str(node_data["media_group_id"])
+                if isinstance(getattr(node, "ad_notice", None), dict):
+                    record["ad_notice"] = dict(node.ad_notice)
             record["status"] = TASK_STATUS_DOWNLOADING
+            record["paused_by"] = ""
             record["updated_at"] = now
             if not record.get("started_at"):
                 record["started_at"] = now
@@ -655,9 +723,19 @@ def mark_finished(
             merged = dict(record.get("node") or {})
             merged.update(serialize_node(node))
             record["node"] = merged
+            if merged.get("media_group_id"):
+                record["media_group_id"] = str(merged["media_group_id"])
+            if isinstance(getattr(node, "ad_notice", None), dict):
+                record["ad_notice"] = dict(node.ad_notice)
         record["status"] = status
+        record["paused_by"] = ""
         record["updated_at"] = now
         record["finished_at"] = now
+        if status in (TASK_STATUS_COMPLETED, TASK_STATUS_SKIPPED):
+            record["resume_path"] = ""
+            record["resume_bytes"] = 0
+        if status == TASK_STATUS_COMPLETED:
+            record["error"] = ""
         if not record.get("started_at"):
             record["started_at"] = record.get("created_at", now)
         if file_name is not None:
@@ -832,3 +910,155 @@ def reset() -> None:
                 os.remove(path)
             except OSError:
                 pass
+
+
+def mark_paused(
+    chat_id: Any,
+    message_id: Any,
+    *,
+    paused_by: str = "task",
+    resume_path: str = "",
+    resume_bytes: Optional[int] = None,
+    node: Any = None,
+) -> dict:
+    """Persist a task in ``paused`` state with resumable progress metadata."""
+    now = time.time()
+    with _lock:
+        resolved_chat_id = (
+            getattr(node, "chat_id", None) if chat_id is None else chat_id
+        )
+        key = _task_key(resolved_chat_id, message_id)
+        if _use_sqlite():
+            record = _sqlite_get(key)
+        else:
+            tasks = _load_locked()
+            record = tasks.get(key)
+        if record is None:
+            record = _build_record(
+                resolved_chat_id,
+                message_id,
+                node=node,
+                status=TASK_STATUS_PAUSED,
+                now=now,
+            )
+            if not _use_sqlite():
+                tasks[key] = record
+        if node is not None:
+            merged = dict(record.get("node") or {})
+            merged.update(serialize_node(node))
+            record["node"] = merged
+            if merged.get("media_group_id"):
+                record["media_group_id"] = str(merged["media_group_id"])
+            if isinstance(getattr(node, "ad_notice", None), dict):
+                record["ad_notice"] = dict(node.ad_notice)
+        record["status"] = TASK_STATUS_PAUSED
+        record["paused_by"] = str(paused_by or "task")
+        record["updated_at"] = now
+        if resume_path:
+            record["resume_path"] = str(resume_path)
+        if resume_bytes is not None:
+            safe_bytes = max(int(resume_bytes), 0)
+            record["resume_bytes"] = safe_bytes
+            record["downloaded_bytes"] = max(
+                int(record.get("downloaded_bytes") or 0), safe_bytes
+            )
+        if _use_sqlite():
+            _sqlite_upsert(record)
+        else:
+            _persist_locked()
+        return _copy(record)
+
+
+def update_resume_progress(
+    chat_id: Any,
+    message_id: Any,
+    resume_path: str,
+    resume_bytes: int,
+    *,
+    file_unique_id: str = "",
+    ad_notice: Optional[dict] = None,
+) -> None:
+    """Persist resumable ``.resume.part`` metadata during active transfers."""
+    now = time.time()
+    with _lock:
+        key = _task_key(chat_id, message_id)
+        if _use_sqlite():
+            record = _sqlite_get(key)
+        else:
+            tasks = _load_locked()
+            record = tasks.get(key)
+        if record is None:
+            return
+        record["resume_path"] = str(resume_path or "")
+        record["resume_bytes"] = max(int(resume_bytes or 0), 0)
+        record["downloaded_bytes"] = max(
+            int(record.get("downloaded_bytes") or 0), record["resume_bytes"]
+        )
+        if file_unique_id:
+            record["file_unique_id"] = str(file_unique_id)
+        if ad_notice is not None:
+            record["ad_notice"] = ad_notice
+        record["updated_at"] = now
+        if _use_sqlite():
+            _sqlite_upsert(record)
+        else:
+            _persist_locked()
+
+
+def set_task_ad_notice(chat_id: Any, message_id: Any, ad_notice: dict) -> None:
+    """Attach advisory ad-risk metadata to a task record."""
+    with _lock:
+        key = _task_key(chat_id, message_id)
+        if _use_sqlite():
+            record = _sqlite_get(key)
+            if record is None:
+                return
+            record["ad_notice"] = ad_notice
+            record["updated_at"] = time.time()
+            _sqlite_upsert(record)
+            return
+        tasks = _load_locked()
+        record = tasks.get(key)
+        if record is None:
+            return
+        record["ad_notice"] = ad_notice
+        record["updated_at"] = time.time()
+        _persist_locked()
+
+
+def increment_retry_count(chat_id: Any, message_id: Any) -> Optional[dict]:
+    """Increment recovery_count and reset a failed/paused task to pending."""
+    now = time.time()
+    with _lock:
+        key = _task_key(chat_id, message_id)
+        if _use_sqlite():
+            record = _sqlite_get(key)
+        else:
+            tasks = _load_locked()
+            record = tasks.get(key)
+        if record is None:
+            return None
+        record["status"] = TASK_STATUS_PENDING
+        record["error"] = ""
+        record["paused_by"] = ""
+        record["started_at"] = None
+        record["finished_at"] = None
+        record["updated_at"] = now
+        record["recovery_count"] = int(record.get("recovery_count") or 0) + 1
+        if _use_sqlite():
+            _sqlite_upsert(record)
+        else:
+            _persist_locked()
+        return _copy(record)
+
+
+def get_protected_resume_paths() -> set[str]:
+    """Return absolute ``.resume.part`` paths belonging to active/paused/failed tasks."""
+    paths: set[str] = set()
+    for record in list_tasks():
+        if record.get("status") not in PROTECTED_RESUME_STATUSES:
+            continue
+        raw_path = str(record.get("resume_path") or "")
+        if raw_path:
+            paths.add(os.path.abspath(raw_path))
+    return paths

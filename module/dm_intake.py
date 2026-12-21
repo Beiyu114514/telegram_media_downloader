@@ -1,0 +1,555 @@
+"""Private-DM media intake with album debounce aggregation and single status cards.
+
+Implements the confirmed UX rules:
+- ``private_only`` scope (checked by handler filter in module/bot.py)
+- ``album_single_card``: debounces (chat_id, media_group_id) for 0.8s quiet
+  (2.5s max cap), inherits shared caption, and emits ONE status card
+- ``allow_with_notice``: never silently drops user-forwarded ads; attaches
+  advisory ad risk score & rule list
+- ``skip_with_force_btn``: skips ``file_unique_id`` duplicates with a compact
+  notice and inline "Force re-download" button
+"""
+
+from __future__ import annotations
+
+import asyncio
+import html
+import secrets
+import threading
+import time
+from collections import OrderedDict
+from typing import Any, Optional, cast
+
+import pyrogram
+from loguru import logger
+from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+from module import dedup, download_stat, task_hub, task_store
+from module.app import DownloadStatus, TaskNode
+from module.download_stat import DownloadState, get_download_result
+from module.language import _t
+from module.media_filter import resolve_media_info
+from utils.format import create_progress_bar, format_byte
+
+ALBUM_QUIET_SECONDS = 0.8
+ALBUM_MAX_WAIT_SECONDS = 2.5
+FORCE_CACHE_TTL_SECONDS = 3600.0
+MAX_FORCE_CACHE = 256
+
+
+def _extract_ad_notice(
+    app: Any, message: Any, caption: str
+) -> Optional[dict[str, Any]]:
+    """Run ad evaluation in advisory mode (never blocks private DM forwards)."""
+    if app is None or not hasattr(app, "evaluate_ad_message"):
+        return None
+    try:
+        dec = app.evaluate_ad_message(message, caption_override=caption)
+    except Exception:
+        return None
+    if not dec.matched:
+        return None
+    return {
+        "score": int(dec.score),
+        "rules": [r.to_dict() for r in dec.reasons],
+    }
+
+
+def _origin_meta(message: Any) -> tuple[Any, Optional[int], str]:
+    """Extract origin chat id, message id, and display title for a DM forward."""
+    fwd_chat = getattr(message, "forward_from_chat", None)
+    origin_chat_id = getattr(fwd_chat, "id", None)
+    origin_msg_id = getattr(message, "forward_from_message_id", None)
+    title = (
+        getattr(fwd_chat, "title", None)
+        or getattr(getattr(message, "chat", None), "first_name", None)
+        or str(getattr(getattr(message, "chat", None), "id", ""))
+    )
+    return origin_chat_id, origin_msg_id, str(title or "")
+
+
+def _status_icon(status_str: str) -> str:
+    """Map a normalized task status string to a compact status emoji."""
+    if status_str == "completed":
+        return "✅"
+    if status_str == "failed":
+        return "❌"
+    if status_str == "skipped":
+        return "⏩"
+    if status_str == "paused":
+        return "⏸"
+    return "🔄"
+
+
+def _effective_item_status(
+    node: TaskNode,
+    msg_id: int,
+    stat: dict[str, Any],
+    *,
+    group_paused: bool,
+) -> str:
+    """Resolve one album item's display status from live stats and pause flags."""
+    raw = str(stat.get("status") or "")
+    if raw in ("completed", "failed", "skipped", "paused"):
+        return raw
+    if (
+        group_paused
+        or download_stat.is_task_paused(node.chat_id, msg_id)
+        or download_stat.get_download_state() is DownloadState.StopDownload
+    ):
+        return "paused"
+    node_st = node.download_status.get(msg_id, DownloadStatus.Downloading)
+    if node_st is DownloadStatus.SuccessDownload:
+        return "completed"
+    if node_st is DownloadStatus.FailedDownload:
+        return "failed"
+    if node_st is DownloadStatus.SkipDownload:
+        return "skipped"
+    if node_st is DownloadStatus.Paused:
+        return "paused"
+    return "downloading"
+
+
+def _render_album_card(  # pylint: disable=too-many-locals
+    title: str,
+    node: TaskNode,
+    msg_ids: list[int],
+    *,
+    skipped_dups: int = 0,
+    ad_notice: Optional[dict[str, Any]] = None,
+    paused: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Render one consolidated status card for a single DM file or album."""
+    dl_map = get_download_result().get(node.chat_id, {})
+    done_ok = 0
+    failed = 0
+    skipped = skipped_dups
+    paused_items = 0
+    downloading_items = 0
+    speed_bps = 0
+    total_down_bytes = 0
+    item_lines: list[str] = []
+
+    for msg_id in msg_ids:
+        stat = dl_map.get(msg_id, {})
+        item_status = _effective_item_status(node, msg_id, stat, group_paused=paused)
+        total_down_bytes += max(int(stat.get("down_byte") or 0), 0)
+        if item_status == "completed":
+            done_ok += 1
+        elif item_status == "failed":
+            failed += 1
+        elif item_status == "skipped":
+            skipped += 1
+        elif item_status == "paused":
+            paused_items += 1
+        else:
+            downloading_items += 1
+            speed_bps += max(int(stat.get("download_speed") or 0), 0)
+        icon = _status_icon(item_status)
+        if len(item_lines) < 10:
+            name = html.escape(str(stat.get("file_name") or f"#{msg_id}"))[:32]
+            item_lines.append(f"{icon} <code>#{msg_id}</code> {name}")
+
+    total = len(msg_ids) + skipped_dups
+    finished = done_ok + failed + skipped
+    all_paused = finished < total and downloading_items == 0 and paused_items > 0
+    pct = int(finished / total * 100) if total > 0 else 0
+    state_txt = (
+        f"⏸ {_t('Paused')}"
+        if all_paused
+        else (f"✅ {_t('Finished')}" if finished >= total else f"🔄 {_t('Running')}")
+    )
+    shown_bytes = max(total_down_bytes, int(node.total_download_byte or 0))
+    lines = [
+        f"📥 <b>{html.escape(title)}</b> · {state_txt}",
+        f"<code>{create_progress_bar(pct)}</code> {finished}/{total} · "
+        f"<code>{format_byte(shown_bytes)}</code>"
+        + (
+            f" · <code>{format_byte(speed_bps)}/s</code>"
+            if speed_bps > 0 and not all_paused
+            else ""
+        ),
+        f"✅ {done_ok} · ❌ {failed} · ⏩ {skipped}",
+    ]
+    if ad_notice:
+        lines.append(
+            f"⚠️ {_t('Ad notice')}: score=<code>{ad_notice.get('score', 0)}</code>"
+        )
+    if item_lines:
+        lines.append("")
+        lines.extend(item_lines)
+
+    group_token = node.media_group_id or f"{node.chat_id}:{msg_ids[0]}"
+    buttons: list[list[InlineKeyboardButton]] = []
+    if finished < total:
+        toggle_btn = (
+            InlineKeyboardButton(
+                f"▶️ {_t('Global Resume')}",
+                callback_data=f"dm:resume:{group_token}"[:64],
+            )
+            if all_paused
+            else InlineKeyboardButton(
+                f"⏸ {_t('Pause')}", callback_data=f"dm:pause:{group_token}"[:64]
+            )
+        )
+        buttons.append(
+            [
+                toggle_btn,
+                InlineKeyboardButton(
+                    f"✖️ {_t('Cancel')}", callback_data=f"dm:cancel:{group_token}"[:64]
+                ),
+            ]
+        )
+    elif failed > 0:
+        buttons.append(
+            [
+                InlineKeyboardButton(
+                    f"🔁 {_t('Retry Failed')}",
+                    callback_data=f"dm:retry:{group_token}"[:64],
+                )
+            ]
+        )
+    buttons.append(
+        [
+            InlineKeyboardButton(
+                f"📊 {_t('Active Tasks')}", callback_data="menu:status"
+            ),
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+class DMIntakeManager:
+    """Aggregates private DM forwarded media/albums and dispatches unified tasks."""
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+        self._pending: dict[tuple[Any, str], dict[str, Any]] = {}
+        self._force_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        self._groups: dict[str, dict[str, Any]] = {}
+
+    def _prune_force_cache_locked(self) -> None:
+        """Evict expired or overflow entries from the duplicate force cache."""
+        now = time.monotonic()
+        expired = [
+            tok
+            for tok, item in self._force_cache.items()
+            if now - float(item.get("ts") or now) > FORCE_CACHE_TTL_SECONDS
+        ]
+        for tok in expired:
+            self._force_cache.pop(tok, None)
+        while len(self._force_cache) > MAX_FORCE_CACHE:
+            self._force_cache.popitem(last=False)
+
+    def _store_force_entry(self, chat_id: Any, message_id: int, title: str) -> str:
+        """Record a skipped duplicate message and return a short callback token."""
+        token = secrets.token_hex(4)
+        with self._lock:
+            self._force_cache[token] = {
+                "chat_id": chat_id,
+                "message_id": int(message_id),
+                "title": title,
+                "ts": time.monotonic(),
+            }
+            self._prune_force_cache_locked()
+        return token
+
+    def pop_force_entry(self, token: str) -> Optional[dict[str, Any]]:
+        """Retrieve and remove a cached duplicate entry for force re-download."""
+        with self._lock:
+            self._prune_force_cache_locked()
+            return self._force_cache.pop(token, None)
+
+    def get_album_callback(
+        self, chat_id: Any, media_group_id: str, message_id: int
+    ) -> Optional[Any]:
+        """Look up the existing consolidated card refresher for a DM item."""
+        token = media_group_id or f"{chat_id}:{message_id}"
+        with self._lock:
+            group = self._groups.get(token)
+        if not group:
+            return None
+        node = group.get("node")
+        return getattr(node, "album_card_callback", None)
+
+    async def enqueue(
+        self,
+        bot_inst: Any,
+        client: pyrogram.Client,
+        message: pyrogram.types.Message,
+    ) -> None:
+        """Accept one private DM media message; debounce albums before queueing."""
+        group_id = str(getattr(message, "media_group_id", None) or "")
+        if not group_id:
+            await self._dispatch_batch(bot_inst, client, [message], "")
+            return
+
+        chat_id = getattr(getattr(message, "chat", None), "id", None)
+        key = (chat_id, group_id)
+        loop = asyncio.get_running_loop()
+        with self._lock:
+            bucket = self._pending.get(key)
+            if bucket is None:
+                bucket = {
+                    "messages": [],
+                    "first_ts": time.monotonic(),
+                    "handle": None,
+                    "bot_inst": bot_inst,
+                    "client": client,
+                }
+                self._pending[key] = bucket
+            bucket["messages"].append(message)
+            old_handle = bucket.get("handle")
+            if old_handle is not None:
+                old_handle.cancel()
+            elapsed = time.monotonic() - float(bucket["first_ts"])
+            delay = min(
+                ALBUM_QUIET_SECONDS, max(0.05, ALBUM_MAX_WAIT_SECONDS - elapsed)
+            )
+            bucket["handle"] = loop.call_later(
+                delay,
+                lambda: asyncio.ensure_future(self._flush_bucket(key)),
+            )
+
+    async def _flush_bucket(self, key: tuple[Any, str]) -> None:
+        """Drain one debounced media group bucket and dispatch it as a single card."""
+        with self._lock:
+            bucket = self._pending.pop(key, None)
+        if not bucket:
+            return
+        messages = sorted(
+            bucket["messages"], key=lambda m: int(getattr(m, "id", 0) or 0)
+        )
+        await self._dispatch_batch(
+            bucket["bot_inst"], bucket["client"], messages, key[1]
+        )
+
+    async def _dispatch_batch(  # pylint: disable=too-many-locals,too-many-statements
+        self,
+        bot_inst: Any,
+        client: pyrogram.Client,
+        messages: list[pyrogram.types.Message],
+        group_id: str,
+    ) -> None:
+        """Create one TaskNode and status card for a private DM file or album."""
+        if not messages:
+            return
+        first = messages[0]
+        raw_user_id = getattr(getattr(first, "chat", None), "id", None)
+        if raw_user_id is None:
+            return
+        user_id = raw_user_id
+        origin_chat_id, origin_msg_id, title = _origin_meta(first)
+
+        # Share the first non-empty caption across the whole album.
+        shared_caption = ""
+        for msg in messages:
+            cap = getattr(msg, "caption", None) or ""
+            if cap:
+                shared_caption = cap
+                break
+
+        ad_notice = _extract_ad_notice(bot_inst.app, first, shared_caption)
+        queued_msgs: list[pyrogram.types.Message] = []
+        dup_msgs: list[tuple[pyrogram.types.Message, str]] = []
+
+        for msg in messages:
+            uid = dedup.extract_file_unique_id(msg)
+            if bool(getattr(bot_inst.app, "dedup_enabled", True)) and uid:
+                dup = dedup.check_duplicate(dedup.LOCAL_SCOPE, uid, record_hit=True)
+                if dup is not None:
+                    dup_msgs.append((msg, uid))
+                    continue
+            queued_msgs.append(msg)
+
+        for dup_msg, _ in dup_msgs:
+            token = self._store_force_entry(user_id, int(dup_msg.id), title)
+            await client.send_message(
+                user_id,
+                f"⏩ {_t('Duplicate file skipped')}: <code>#{dup_msg.id}</code>",
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+                reply_to_message_id=int(dup_msg.id),
+                reply_markup=InlineKeyboardMarkup(
+                    [
+                        [
+                            InlineKeyboardButton(
+                                f"⬇️ {_t('Force Re-download')}",
+                                callback_data=f"dm:force:{token}",
+                            )
+                        ]
+                    ]
+                ),
+            )
+
+        if not queued_msgs:
+            return
+
+        node = TaskNode(
+            chat_id=user_id,
+            from_user_id=user_id,
+            limit=len(queued_msgs),
+            bot=bot_inst.bot,
+            task_id=bot_inst.gen_task_id(),
+        )
+        node.chat_title = title
+        node.client = client
+        node.task_source = "dm_forward"
+        node.media_group_id = group_id
+        node.origin_chat_id = origin_chat_id
+        node.origin_message_id = origin_msg_id
+        node.ad_notice = ad_notice
+        node.skip_cursor_update = True
+
+        msg_ids = [int(m.id) for m in queued_msgs]
+        text, markup = _render_album_card(
+            title, node, msg_ids, skipped_dups=len(dup_msgs), ad_notice=ad_notice
+        )
+        status_msg = await bot_inst.bot.send_message(
+            user_id,
+            text,
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+            reply_to_message_id=int(first.id),
+            reply_markup=markup,
+        )
+        node.reply_message_id = status_msg.id
+        group_token = group_id or f"{user_id}:{msg_ids[0]}"
+        group_state: dict[str, Any] = {
+            "node": node,
+            "msg_ids": msg_ids,
+            "title": title,
+            "skipped_dups": len(dup_msgs),
+            "ad_notice": ad_notice,
+            "last_edit": 0.0,
+            "paused": False,
+        }
+        with self._lock:
+            self._groups[group_token] = group_state
+
+        async def _refresh_card(force: bool = False) -> None:
+            now = time.monotonic()
+            if not force and now - float(group_state["last_edit"]) < 1.0:
+                return
+            group_state["last_edit"] = now
+            card_text, card_kb = _render_album_card(
+                title,
+                node,
+                msg_ids,
+                skipped_dups=len(dup_msgs),
+                ad_notice=ad_notice,
+                paused=bool(group_state["paused"]),
+            )
+            try:
+                await bot_inst.bot.edit_message_text(
+                    user_id,
+                    status_msg.id,
+                    card_text,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                    reply_markup=card_kb,
+                )
+            except Exception as exc:
+                if "MESSAGE_NOT_MODIFIED" not in str(exc).upper():
+                    logger.debug(f"Album card refresh skipped: {exc}")
+
+        node.album_card_callback = _refresh_card
+        bot_inst.add_task_node(node)
+
+        for msg in queued_msgs:
+            if shared_caption and not getattr(msg, "caption", None):
+                msg.caption = cast(Any, shared_caption)
+            _, media_obj = resolve_media_info(msg)
+            uid = str(getattr(media_obj, "file_unique_id", None) or "")
+            await bot_inst.add_download_task(msg, node)
+            if uid or ad_notice:
+                task_store.update_resume_progress(
+                    node.chat_id,
+                    int(msg.id),
+                    "",
+                    0,
+                    file_unique_id=uid,
+                    ad_notice=ad_notice,
+                )
+        node.is_running = True
+
+    async def handle_callback(
+        self,
+        bot_inst: Any,
+        client: pyrogram.Client,
+        query: pyrogram.types.CallbackQuery,
+        data: str,
+    ) -> bool:
+        """Handle ``dm:*`` inline buttons (force, pause, resume, cancel, retry)."""
+        if not data.startswith("dm:"):
+            return False
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            return True
+        action, token = parts[1], parts[2]
+        raw_cb_user = getattr(getattr(query.message, "chat", None), "id", None)
+        if raw_cb_user is None:
+            return True
+        user_id = raw_cb_user
+
+        if action == "force":
+            entry = self.pop_force_entry(token)
+            if not entry:
+                await client.edit_message_text(
+                    user_id, query.message.id, _t("Link expired or not found")
+                )
+                return True
+            msg = await client.get_messages(entry["chat_id"], entry["message_id"])
+            if msg and not getattr(msg, "empty", False):
+                force_node = TaskNode(
+                    chat_id=entry["chat_id"],
+                    from_user_id=user_id,
+                    limit=1,
+                    bot=bot_inst.bot,
+                    task_id=bot_inst.gen_task_id(),
+                )
+                force_node.chat_title = entry["title"]
+                force_node.client = client
+                force_node.task_source = "dm_forward"
+                force_node.force_download = True
+                force_node.skip_cursor_update = True
+                force_node.ad_notice = _extract_ad_notice(
+                    bot_inst.app, msg, str(getattr(msg, "caption", None) or "")
+                )
+                bot_inst.add_task_node(force_node)
+                await bot_inst.add_download_task(msg, force_node)
+                force_node.is_running = True
+                await client.edit_message_text(
+                    user_id,
+                    query.message.id,
+                    f"⬇️ {_t('Queued for download')}: "
+                    f"<code>#{entry['message_id']}</code>",
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                )
+            return True
+
+        with self._lock:
+            group = self._groups.get(token)
+        if group is None:
+            return True
+        node: TaskNode = group["node"]
+        msg_ids: list[int] = group["msg_ids"]
+
+        if action == "pause":
+            group["paused"] = True
+            for mid in msg_ids:
+                task_hub.pause_task(f"{node.chat_id}:{mid}", paused_by="task")
+        elif action == "resume":
+            group["paused"] = False
+            for mid in msg_ids:
+                await task_hub.resume_task(f"{node.chat_id}:{mid}", bot_inst.app)
+        elif action == "cancel":
+            node.stop_transmission()
+        elif action == "retry":
+            await task_hub.retry_all_failed(
+                bot_inst.app,
+                chat_id=node.chat_id,
+                source="dm_forward",
+                media_group_id=node.media_group_id or None,
+            )
+        cb = getattr(group["node"], "album_card_callback", None)
+        if callable(cb):
+            await cb(force=True)
+        return True

@@ -11,6 +11,7 @@ from flask_login import current_user, login_required, login_user, logout_user
 from loguru import logger
 
 import utils
+from module import task_hub
 from module.download_stat import DownloadState, get_download_state, set_download_state
 from module.web import chats as chats_service
 from module.web import config as config_service
@@ -209,6 +210,7 @@ def downloads():
     tab = request.args.get("tab", "active")
     query = request.args.get("q", "")[:MAX_QUERY_LENGTH]
     status_filter = request.args.get("status", "").strip().lower()
+    source_filter = request.args.get("source", "").strip().lower()
     raw_page = request.args.get("page")
     raw_page_size = request.args.get("page_size")
     sort = request.args.get("sort", "updated_at")
@@ -220,8 +222,10 @@ def downloads():
     except ValueError:
         return _error("invalid_request", "page and page_size must be integers", 400)
 
-    if tab not in ("active", "done", "all"):
-        return _error("invalid_request", "tab must be active, done or all", 400)
+    if tab not in ("active", "paused", "failed", "done", "all"):
+        return _error(
+            "invalid_request", "tab must be active, paused, failed, done or all", 400
+        )
     if status_filter and status_filter not in service.VALID_STATUSES:
         return _error("invalid_request", "unsupported status filter", 400)
     if sort not in service.SORT_FIELDS:
@@ -234,6 +238,7 @@ def downloads():
             tab=tab,
             query=query,
             status=status_filter,
+            source=source_filter,
             page=page,
             page_size=page_size,
             sort=sort,
@@ -261,9 +266,16 @@ def control():
     if action == "pause":
         if current is DownloadState.Downloading:
             set_download_state(DownloadState.StopDownload)
+            task_hub.pause_all_active_for_global()
     elif action == "resume":
         if current is DownloadState.StopDownload:
             set_download_state(DownloadState.Downloading)
+            try:
+                service._run_coro_on_loop(  # pylint: disable=protected-access
+                    application, task_hub.resume_globally_paused(application)
+                )
+            except Exception as exc:
+                logger.warning(f"resume_globally_paused failed: {exc}")
     else:
         return _error("invalid_request", "action must be pause or resume", 400)
 
@@ -273,6 +285,100 @@ def control():
             application=application,
         )
     )
+
+
+@api_bp.route("/downloads/<path:task_key>/pause", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def pause_download(task_key: str):
+    """Pause a single active or pending download task."""
+    ok, reason = service.pause_download_task(task_key)
+    if not ok:
+        status = 400 if reason in ("invalid_task_id", "not_active") else 404
+        return _error(reason, "unable to pause download task", status)
+    return jsonify(
+        service.build_summary(
+            hide_file_name=_hide_file_name_flag(),
+            application=_application(),
+        )
+    )
+
+
+@api_bp.route("/downloads/<path:task_key>/resume", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def resume_download(task_key: str):
+    """Resume a single paused download task from its aligned offset."""
+    application = _application()
+    if application is None:
+        return _error("not_ready", "application is not initialized", 503)
+    body = _json_object() or {}
+    ok, reason = service.resume_download_task(
+        task_key, application, force=bool(body.get("force"))
+    )
+    if not ok:
+        status = (
+            400
+            if reason in ("invalid_task_id", "not_paused")
+            else (503 if reason == "client_not_ready" else 404)
+        )
+        return _error(reason, "unable to resume download task", status)
+    return jsonify(
+        service.build_summary(
+            hide_file_name=_hide_file_name_flag(),
+            application=application,
+        )
+    )
+
+
+@api_bp.route("/downloads/<path:task_key>/retry", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def retry_download(task_key: str):
+    """Retry a single failed download task."""
+    application = _application()
+    if application is None:
+        return _error("not_ready", "application is not initialized", 503)
+    body = _json_object() or {}
+    ok, reason = service.retry_download_task(
+        task_key, application, force=bool(body.get("force"))
+    )
+    if not ok:
+        status = (
+            400
+            if reason in ("invalid_task_id", "not_failed")
+            else (503 if reason == "client_not_ready" else 404)
+        )
+        return _error(reason, "unable to retry download task", status)
+    return jsonify(
+        service.build_summary(
+            hide_file_name=_hide_file_name_flag(),
+            application=application,
+        )
+    )
+
+
+@api_bp.route("/downloads/retry-failed", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def retry_failed_downloads():
+    """Batch-retry matching failed download tasks."""
+    application = _application()
+    if application is None:
+        return _error("not_ready", "application is not initialized", 503)
+    body = _json_object() or {}
+    result = service.retry_all_failed_downloads(
+        application,
+        chat_id=body.get("chat_id"),
+        source=body.get("source") or None,
+        media_group_id=body.get("media_group_id") or None,
+        force=bool(body.get("force")),
+    )
+    result["summary"] = service.build_summary(
+        hide_file_name=_hide_file_name_flag(),
+        application=application,
+    )
+    return jsonify(result)
 
 
 @api_bp.route("/downloads/<path:task_key>/cancel", methods=["POST"])
@@ -325,9 +431,7 @@ def bot_filter():
     """Validate and update the Bot's global download filter."""
     payload = _json_object()
     if payload is None or "download_filter" not in payload:
-        return _error(
-            "invalid_request", 'body must be {"download_filter": "..."}', 400
-        )
+        return _error("invalid_request", 'body must be {"download_filter": "..."}', 400)
     raw_filter = payload.get("download_filter")
     if raw_filter is not None and not isinstance(raw_filter, str):
         return _error("invalid_request", "download_filter must be a string", 400)

@@ -10,13 +10,17 @@ import pyrogram
 from loguru import logger
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from module import bot_ui, subscriptions, sync_engine
+from module import bot_ui, download_stat, subscriptions, sync_engine, task_hub
 from module.ad_filter import AD_MODES
+from module.dm_intake import DMIntakeManager
+from module.download_stat import DownloadState, get_download_snapshot
 from module.language import _t
 from module.media_filter import MEDIA_TYPE_PRESETS
 from module.message_source import normalize_hashtags, parse_date_to_epoch
 from module.pyrogram_extension import parse_link
 from utils.format import format_byte
+
+dm_intake = DMIntakeManager()
 
 _PULL_USAGE = (
     "📦 <b>/pull</b>\n"
@@ -500,3 +504,132 @@ def stop_listen_rule(bot_inst: Any, chat_id_str: str) -> bool:
                 bot_inst.task_node.pop(node.task_id, None)
                 stopped = True
     return stopped
+
+
+def _safe_cb(prefix: str, key: str) -> Optional[str]:
+    """Return callback_data only when it fits Telegram's 64-byte limit."""
+    cb = f"{prefix}:{key}"
+    return cb if len(cb.encode("utf-8")) <= 64 else None
+
+
+def build_unified_status_card(  # pylint: disable=too-many-locals
+    bot_inst: Any,
+) -> Tuple[str, InlineKeyboardMarkup]:
+    """Render unified live progress, speed, paused, and failed tasks card."""
+    _, state, total_speed = get_download_snapshot()
+    is_paused = state is DownloadState.StopDownload
+    hide_name = bool(getattr(getattr(bot_inst, "app", None), "hide_file_name", False))
+    unified = task_hub.build_unified_tasks(hide_file_name=hide_name)
+    active = [t for t in unified if t["status"] == "downloading"]
+    paused = [t for t in unified if t["status"] == "paused"]
+    failed = [t for t in unified if t["status"] == "failed"]
+
+    state_label = f"⏸ {_t('Paused')}" if is_paused else f"🟢 {_t('Running')}"
+    speed_text = "0 B/s" if is_paused else f"{format_byte(max(total_speed, 0))}/s"
+    lines = [
+        f"📊 <b>{_t('Active Tasks')}</b> · {state_label}",
+        f"{_t('Speed')}: <code>{speed_text}</code> · "
+        f"🔄 <b>{len(active)}</b> · ⏸ <b>{len(paused)}</b> · ❌ <b>{len(failed)}</b>",
+        "",
+    ]
+    buttons: list[list[InlineKeyboardButton]] = []
+
+    shown_active = (active + paused)[:5]
+    if not shown_active and not failed:
+        lines.append(f"<i>{_t('No Active Tasks')}</i>")
+    for item in shown_active:
+        icon = "⏸" if item["status"] == "paused" else "🔄"
+        name = html.escape(bot_ui.clip_label(item.get("file_name") or item["id"], 26))
+        pct = item.get("progress", 0)
+        spd = format_byte(int(item.get("speed_bps") or 0))
+        ad_tag = " ⚠️" if item.get("ad_notice") else ""
+        lines.append(
+            f"{icon} {name}{ad_tag}\n"
+            f"   <code>{pct}%</code> · <code>{spd}/s</code> · "
+            f"<code>{html.escape(item.get('source', 'config'))}</code>"
+        )
+        cb_action = (
+            _safe_cb("hub:resume", item["id"])
+            if item["status"] == "paused"
+            else _safe_cb("hub:pause", item["id"])
+        )
+        if cb_action:
+            lbl = (
+                f"▶️ #{item['message_id']}"
+                if item["status"] == "paused"
+                else f"⏸ #{item['message_id']}"
+            )
+            buttons.append([InlineKeyboardButton(lbl, callback_data=cb_action)])
+
+    if failed:
+        lines.append("")
+        lines.append(f"<b>❌ {_t('Failed')} ({len(failed)})</b>")
+        for item in failed[:5]:
+            name = html.escape(
+                bot_ui.clip_label(item.get("file_name") or item["id"], 22)
+            )
+            err = html.escape(bot_ui.clip_label(item.get("error") or "-", 36))
+            lines.append(f"• {name}: <code>{err}</code>")
+            cb_retry = _safe_cb("hub:retry", item["id"])
+            if cb_retry:
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            f"🔁 {_t('Retry')} #{item['message_id']}",
+                            callback_data=cb_retry,
+                        )
+                    ]
+                )
+
+    ctrl_row = [
+        (
+            InlineKeyboardButton(
+                f"▶️ {_t('Global Resume')}", callback_data="ctrl:resume"
+            )
+            if is_paused
+            else InlineKeyboardButton(
+                f"⏸ {_t('Global Pause')}", callback_data="ctrl:pause"
+            )
+        )
+    ]
+    if failed:
+        ctrl_row.append(
+            InlineKeyboardButton(
+                f"🔁 {_t('Retry Failed')}", callback_data="hub:retry_all"
+            )
+        )
+    buttons.append(ctrl_row)
+    buttons.append(
+        [
+            InlineKeyboardButton(f"🔄 {_t('Refresh')}", callback_data="menu:status"),
+            InlineKeyboardButton(f"🏠 {_t('Main Menu')}", callback_data="menu:home"),
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+
+
+async def handle_hub_callback(
+    bot_inst: Any,
+    client: pyrogram.Client,
+    query: pyrogram.types.CallbackQuery,
+    data: str,
+    target_id: Any,
+    edit_or_send: Callable[..., Any],
+) -> bool:
+    """Handle ``hub:*`` unified pause, resume, retry, and retry-all callbacks."""
+    if not data.startswith("hub:"):
+        return False
+    if data == "hub:retry_all":
+        await task_hub.retry_all_failed(bot_inst.app)
+    elif data.startswith("hub:pause:"):
+        task_hub.pause_task(data.split(":", 2)[2], paused_by="task")
+    elif data.startswith("hub:resume:"):
+        await task_hub.resume_task(data.split(":", 2)[2], bot_inst.app)
+    elif data.startswith("hub:retry:"):
+        await task_hub.retry_task(data.split(":", 2)[2], bot_inst.app)
+    else:
+        return False
+    download_stat.record_speed_sample()
+    text, markup = build_unified_status_card(bot_inst)
+    await edit_or_send(client, target_id, text, reply_markup=markup, query=query)
+    return True

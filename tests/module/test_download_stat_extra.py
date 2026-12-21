@@ -126,12 +126,9 @@ class DownloadStatExtraTestCase(unittest.TestCase):
         client = _Client()
         ds.set_download_state(DownloadState.StopDownload)
 
-        async def fake_sleep(_seconds):
-            ds.set_download_state(DownloadState.Downloading)
-
-        with mock.patch.object(ds.asyncio, "sleep", new=fake_sleep):
-            asyncio.run(
-                update_download_status(5, 100, 1, "f", time.time() - 1, node, client)
-            )
+        asyncio.run(
+            update_download_status(5, 100, 1, "f", time.time() - 1, node, client)
+        )
+        # Non-blocking pause: calls stop_transmission and returns immediately.
         self.assertGreaterEqual(client.stop_transmission.call_count, 2)
-        self.assertEqual(ds.get_download_result()[11][1]["down_byte"], 5)
+        self.assertNotIn(11, ds.get_download_result())

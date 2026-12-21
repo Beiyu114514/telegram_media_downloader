@@ -1,8 +1,10 @@
 """Downloads media from telegram."""
+
 # pylint: disable=too-many-lines
 
 import asyncio
 import errno
+import inspect
 import logging
 import os
 import re
@@ -17,7 +19,14 @@ from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 from rich.logging import RichHandler
 
 from module import db as state_db
-from module import subscriptions, sync_engine, task_store
+from module import (
+    dedup,
+    download_stat,
+    resumable_download,
+    subscriptions,
+    sync_engine,
+    task_store,
+)
 from module.ad_filter import strip_ad_lines
 from module.app import (
     Application,
@@ -27,11 +36,11 @@ from module.app import (
     TaskType,
 )
 from module.bot import start_download_bot, stop_download_bot
-from module.scheduler import SubscriptionScheduler
 from module.download_stat import (
     TASK_STATUS_COMPLETED,
     TASK_STATUS_FAILED,
     TASK_STATUS_SKIPPED,
+    DownloadState,
     mark_download_finished,
     update_download_status,
 )
@@ -61,6 +70,7 @@ from module.pyrogram_extension import (
     upload_telegram_chat,
     upload_telegram_chat_message,
 )
+from module.scheduler import SubscriptionScheduler
 from module.web import init_web
 from utils.format import truncate_filename, validate_title
 from utils.log import LogFilter
@@ -121,11 +131,18 @@ def cleanup_stale_temp_files() -> int:
     except ValueError:
         pass
 
+    try:
+        protected_resume = task_store.get_protected_resume_paths()
+    except Exception:
+        protected_resume = set()
+
     removed = 0
     for root, dirs, files in os.walk(temp_dir, topdown=False):
         for name in files:
             path = os.path.join(root, name)
             try:
+                if os.path.abspath(path) in protected_resume:
+                    continue
                 is_stale_name = name.endswith((".temp", ".part", ".tmp"))
                 is_empty = os.path.getsize(path) == 0
                 if is_stale_name or is_empty:
@@ -495,7 +512,8 @@ async def add_download_task(
     if message.empty:
         return False
     raw_caption = message.caption
-    if raw_caption and app.is_match_advertisement(raw_caption):
+    is_dm_forward = getattr(node, "task_source", None) == "dm_forward"
+    if not is_dm_forward and raw_caption and app.is_match_advertisement(raw_caption):
         node.download_status[message.id] = DownloadStatus.SkipDownload
         node.last_skip_reason = "advertisement"
         mark_download_finished(
@@ -503,6 +521,7 @@ async def add_download_task(
             message.id,
             TASK_STATUS_SKIPPED,
             task_id=node.task_id,
+            skip_reason="advertisement",
         )
         task_store.mark_finished(
             node.chat_id,
@@ -567,6 +586,14 @@ async def download_task(
         )
 
     node.download_status[message.id] = download_status
+    if download_status is DownloadStatus.Paused:
+        album_cb = getattr(node, "album_card_callback", None)
+        if callable(album_cb):
+            try:
+                await album_cb()
+            except Exception as exc:
+                logger.debug(f"album_card_callback failed on pause: {exc}")
+        return
     if not node.bot:
         app.set_download_id(node, message.id, download_status)
 
@@ -602,6 +629,26 @@ async def download_task(
             total_bytes=file_size,
             downloaded_bytes=file_size,
         )
+        if getattr(node, "task_source", None) == "dm_forward":
+            uid = dedup.extract_file_unique_id(message)
+            if uid:
+                try:
+                    dedup.record_media(
+                        dedup.LOCAL_SCOPE,
+                        uid,
+                        chat_id=node.chat_id,
+                        message_id=message.id,
+                        file_name=stored_file_name,
+                        file_path=file_name or "",
+                        size_bytes=file_size,
+                        media_type=(
+                            str(message.media.value)
+                            if getattr(message, "media", None)
+                            else ""
+                        ),
+                    )
+                except Exception as exc:
+                    logger.debug(f"dedup.record_media failed for DM task: {exc}")
     elif download_status is DownloadStatus.FailedDownload:
         error_message = getattr(node, "last_download_error", "") or "download failed"
         mark_download_finished(
@@ -612,6 +659,7 @@ async def download_task(
             file_path=file_name or "",
             total_size=file_size,
             task_id=node.task_id,
+            error=error_message,
         )
         task_store.mark_finished(
             node.chat_id,
@@ -624,6 +672,7 @@ async def download_task(
             error=error_message,
         )
     elif download_status is DownloadStatus.SkipDownload:
+        skip_reason = getattr(node, "last_skip_reason", "") or "skipped"
         mark_download_finished(
             node.chat_id,
             message.id,
@@ -632,14 +681,22 @@ async def download_task(
             file_path=file_name or "",
             total_size=file_size,
             task_id=node.task_id,
+            skip_reason=skip_reason,
         )
         task_store.mark_finished(
             node.chat_id,
             message.id,
             task_store.TASK_STATUS_SKIPPED,
             node=node,
-            skip_reason=getattr(node, "last_skip_reason", "") or "skipped",
+            skip_reason=skip_reason,
         )
+
+    album_cb = getattr(node, "album_card_callback", None)
+    if callable(album_cb):
+        try:
+            await album_cb(force=True)
+        except Exception as exc:
+            logger.debug(f"album_card_callback failed: {exc}")
 
     job_cb = getattr(node, "job_completion_callback", None)
     if callable(job_cb):
@@ -781,7 +838,7 @@ async def download_media(
                     if not media_decision.allowed:
                         node.last_skip_reason = media_decision.reason or "type_excluded"
                         return DownloadStatus.SkipDownload, None
-                if _is_exist(file_name):
+                if _is_exist(file_name) and not getattr(node, "force_download", False):
                     file_size = os.path.getsize(file_name)
                     if 0 < media_size == file_size or media_size <= 0 < file_size:
                         logger.info(
@@ -820,25 +877,150 @@ async def download_media(
 
     message_id = message.id
     retry = 0
+    stored_rec = task_store.get_task(node.chat_id, message_id)
+    stored_unique_id = str(stored_rec.get("file_unique_id") or "") if stored_rec else ""
+    current_unique_id = str(getattr(_media, "file_unique_id", None) or "")
+
+    def _should_pause_now() -> bool:
+        return (
+            download_stat.is_task_paused(node.chat_id, message_id)
+            or download_stat.get_download_state() is DownloadState.StopDownload
+        )
+
+    def _should_cancel_now() -> bool:
+        return bool(
+            download_stat.is_task_cancelled(node.chat_id, message_id)
+            or getattr(node, "is_stop_transmission", False)
+        )
+
+    def _on_chunk_flushed(part_path: str, written: int) -> None:
+        task_store.update_resume_progress(
+            node.chat_id,
+            message_id,
+            part_path,
+            written,
+            file_unique_id=current_unique_id,
+            ad_notice=getattr(node, "ad_notice", None),
+        )
+
+    client_dict = getattr(client, "__dict__", {})
+    get_file_fn = getattr(client, "get_file", None)
+    mocked_dm_only = "download_media" in client_dict and "get_file" not in client_dict
+    use_resumable = bool(
+        not mocked_dm_only
+        and media_size > 0
+        and getattr(_media, "file_id", None)
+        and (
+            isinstance(client, pyrogram.Client)
+            or inspect.isasyncgenfunction(get_file_fn)
+        )
+    )
 
     while retry < 3:
         if not await wait_for_cooldown(node, sleep_func=sleep_with_stop):
             node.last_download_error = "stopped"
             break
         try:
-            temp_download_path = await client.download_media(
-                message,
-                file_name=temp_file_name,
-                progress=update_download_status,
-                progress_args=(
-                    message_id,
-                    ui_file_name,
-                    task_start_time,
-                    node,
+            if use_resumable:
+                outcome = await resumable_download.download_media_resumable(
                     client,
-                    ui_file_name if app.hide_file_name else file_name,
-                ),
-            )
+                    _media,
+                    temp_file_name,
+                    expected_size=media_size,
+                    file_unique_id=current_unique_id,
+                    stored_unique_id=stored_unique_id,
+                    should_pause=_should_pause_now,
+                    should_cancel=_should_cancel_now,
+                    progress_cb=update_download_status,
+                    progress_args=(
+                        message_id,
+                        ui_file_name,
+                        task_start_time,
+                        node,
+                        client,
+                        ui_file_name if app.hide_file_name else file_name,
+                    ),
+                    on_chunk_flushed=_on_chunk_flushed,
+                )
+                if outcome.status == resumable_download.ResumableDownloadResult.PAUSED:
+                    reason = (
+                        download_stat.get_task_pause_reason(node.chat_id, message_id)
+                        or "global"
+                    )
+                    task_store.mark_paused(
+                        node.chat_id,
+                        message_id,
+                        paused_by=reason,
+                        resume_path=outcome.path,
+                        resume_bytes=outcome.bytes_written,
+                        node=node,
+                    )
+                    download_stat.mark_download_paused(
+                        node.chat_id,
+                        message_id,
+                        paused_by=reason,
+                        down_byte=outcome.bytes_written,
+                        total_size=media_size,
+                    )
+                    return DownloadStatus.Paused, None
+                if (
+                    outcome.status
+                    == resumable_download.ResumableDownloadResult.CANCELLED
+                ):
+                    download_stat.clear_task_cancel(node.chat_id, message_id)
+                    node.last_skip_reason = "cancelled"
+                    return DownloadStatus.SkipDownload, None
+                if (
+                    outcome.status
+                    == resumable_download.ResumableDownloadResult.TRUNCATED
+                ):
+                    node.last_download_error = outcome.error or "stream truncated"
+                    if _check_timeout(retry, message.id):
+                        logger.error(
+                            f"Message[{message.id}]: {node.last_download_error}"
+                        )
+                        break
+                    delay = _backoff_seconds(retry, True)
+                    if delay and not await sleep_with_stop(delay, node):
+                        node.last_download_error = "stopped"
+                        break
+                    refetched = await _safe_fetch_message(
+                        client, message, node, flood_state
+                    )
+                    if refetched is None:
+                        break
+                    message = refetched
+                    for _t_name in media_types:
+                        cand = getattr(message, _t_name, None)
+                        if cand is not None:
+                            _media = cand
+                            break
+                    retry += 1
+                    continue
+                if (
+                    outcome.status
+                    == resumable_download.ResumableDownloadResult.COMPLETED
+                ):
+                    temp_download_path = outcome.path
+                else:
+                    temp_download_path = None
+            else:
+                temp_download_path = cast(
+                    Optional[str],
+                    await client.download_media(
+                        message,
+                        file_name=temp_file_name,
+                        progress=update_download_status,
+                        progress_args=(
+                            message_id,
+                            ui_file_name,
+                            task_start_time,
+                            node,
+                            client,
+                            ui_file_name if app.hide_file_name else file_name,
+                        ),
+                    ),
+                )
 
             if temp_download_path and isinstance(temp_download_path, str):
                 _check_download_finish(media_size, temp_download_path, ui_file_name)
@@ -852,6 +1034,21 @@ async def download_media(
                     except OSError:
                         pass
                 return DownloadStatus.SuccessDownload, file_name
+            if _should_pause_now() and not _should_cancel_now():
+                reason = (
+                    download_stat.get_task_pause_reason(node.chat_id, message_id)
+                    or "global"
+                )
+                task_store.mark_paused(
+                    node.chat_id, message_id, paused_by=reason, node=node
+                )
+                download_stat.mark_download_paused(
+                    node.chat_id,
+                    message_id,
+                    paused_by=reason,
+                    total_size=media_size,
+                )
+                return DownloadStatus.Paused, None
             if getattr(node, "is_stop_transmission", False):
                 node.last_download_error = "stopped"
                 break
@@ -1043,6 +1240,8 @@ def _node_from_task_record(record: dict) -> TaskNode:
         config_key=data.get("config_key", record.get("config_key")),
     )
     node.task_source = record.get("source") or "config"
+    if node.task_source == "dm_forward":
+        node.skip_cursor_update = True
     if node.task_source == "bot" and not node.config_key:
         # Avoid accounting a recovered bot task against a configured chat.
         node.config_key = f"__recovered_bot__{chat_id}"
@@ -1197,12 +1396,29 @@ async def recover_orphaned_tasks(client) -> int:
     for record in records:
         if _is_config_managed_record(record):
             continue
-        chat_key = str(record.get("chat_id"))
+        is_dm = str(record.get("source") or "") == "dm_forward"
+        chat_key = (str(record.get("chat_id")), "dm" if is_dm else "user")
         grouped.setdefault(chat_key, []).append(record)
 
     recovered = 0
     for group in grouped.values():
         chat_id = group[0].get("chat_id")
+        group_source = str(group[0].get("source") or "")
+        target_client = client
+        if group_source == "dm_forward":
+            try:
+                from module import (
+                    bot as bot_module,
+                )  # pylint: disable=import-outside-toplevel
+
+                bot_inst = getattr(bot_module, "_bot", None)
+                target_client = (
+                    getattr(bot_inst, "bot", None) if bot_inst is not None else None
+                )
+            except Exception:
+                target_client = None
+            if target_client is None:
+                continue
         message_ids = []
         for record in group:
             message_id = _as_int(record.get("message_id"), -1)
@@ -1210,7 +1426,7 @@ async def recover_orphaned_tasks(client) -> int:
                 message_ids.append(message_id)
         if not message_ids:
             continue
-        messages = await _fetch_recovery_messages(client, chat_id, message_ids)
+        messages = await _fetch_recovery_messages(target_client, chat_id, message_ids)
         if messages is None:
             with task_store.batch():
                 for record in group:
@@ -1223,6 +1439,8 @@ async def recover_orphaned_tasks(client) -> int:
                 if message_id < 0:
                     continue
                 node = _node_from_task_record(record)
+                if node.task_source == "dm_forward":
+                    node.client = target_client
                 task_store.mark_recovered(record)
                 message = by_id.get(message_id)
                 if message is None:
@@ -1267,6 +1485,31 @@ async def worker(client: pyrogram.client.Client):
                     node=node,
                     skip_reason="stopped",
                 )
+                continue
+
+            per_task_paused = download_stat.is_task_paused(node.chat_id, message.id)
+            global_paused = (
+                download_stat.get_download_state() is DownloadState.StopDownload
+            )
+            if per_task_paused or global_paused:
+                reason = (
+                    download_stat.get_task_pause_reason(node.chat_id, message.id)
+                    if per_task_paused
+                    else "global"
+                ) or "global"
+                task_store.mark_paused(
+                    node.chat_id, message.id, paused_by=reason, node=node
+                )
+                download_stat.mark_download_paused(
+                    node.chat_id, message.id, paused_by=reason
+                )
+                node.download_status[message.id] = DownloadStatus.Paused
+                album_cb = getattr(node, "album_card_callback", None)
+                if callable(album_cb):
+                    try:
+                        await album_cb(force=True)
+                    except Exception:
+                        pass
                 continue
 
             if node.client:
@@ -1410,9 +1653,9 @@ async def download_chat_task(
                 caption_override=raw_caption,
                 policy_override=getattr(node, "ad_policy_override", None),
             )
-            if (
-                raw_caption and app.is_match_advertisement(raw_caption)
-            ) or (ad_decision.matched and ad_decision.action == "skip"):
+            if (raw_caption and app.is_match_advertisement(raw_caption)) or (
+                ad_decision.matched and ad_decision.action == "skip"
+            ):
                 reason = (
                     "advertisement"
                     if raw_caption and app.is_match_advertisement(raw_caption)
@@ -1564,9 +1807,7 @@ async def download_all_chat(client: pyrogram.Client):
 
     tasks = []
     for key, value in list(app.chat_download_config.items()):
-        task = asyncio.create_task(
-            _download_single_chat(client, key, value, semaphore)
-        )
+        task = asyncio.create_task(_download_single_chat(client, key, value, semaphore))
         value.scan_task = task
         tasks.append(task)
     if tasks:
@@ -1701,6 +1942,10 @@ def main():
             app.loop.run_until_complete(
                 start_download_bot(app, client, add_download_task, download_chat_task)
             )
+            try:
+                app.loop.run_until_complete(recover_orphaned_tasks(client))
+            except Exception as recover_err:
+                logger.warning(f"Recover DM pending tasks failed: {recover_err}")
         _exec_loop()
     except KeyboardInterrupt:
         logger.info(_t("KeyboardInterrupt"))
@@ -1720,8 +1965,7 @@ def main():
         chat_tasks = [
             cfg.scan_task
             for cfg in list(app.chat_download_config.values())
-            if getattr(cfg, "scan_task", None) is not None
-            and not cfg.scan_task.done()
+            if getattr(cfg, "scan_task", None) is not None and not cfg.scan_task.done()
         ]
         pending = [t for t in ([scan_task] + tasks + chat_tasks) if t is not None]
         for task in pending:

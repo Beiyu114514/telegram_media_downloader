@@ -1,0 +1,197 @@
+"""Tests for 1 MiB chunk-offset resumable downloads and temp-file protection."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import tempfile
+import unittest
+from types import SimpleNamespace
+from unittest import mock
+
+import media_downloader
+from module import resumable_download as rd
+from module import task_store
+
+
+class _FakeFileId:
+    @staticmethod
+    def decode(raw: str) -> str:
+        return f"decoded:{raw}"
+
+
+class _ChunkClient:
+    """Minimal async-generator fake mimicking Pyrogram Client.get_file."""
+
+    def __init__(self, payload: bytes, *, fail_after_bytes: int | None = None):
+        self.payload = payload
+        self.fail_after_bytes = fail_after_bytes
+        self.offsets: list[int] = []
+
+    async def get_file(self, _file_id, file_size: int = 0, offset: int = 0):
+        del file_size
+        self.offsets.append(offset)
+        start = offset * rd.CHUNK_SIZE
+        sent = 0
+        for pos in range(start, len(self.payload), rd.CHUNK_SIZE):
+            chunk = self.payload[pos : pos + rd.CHUNK_SIZE]
+            if self.fail_after_bytes is not None and sent >= self.fail_after_bytes:
+                return
+            yield chunk
+            sent += len(chunk)
+
+
+class ResumableDownloadTestCase(unittest.TestCase):
+    """Verify alignment, mismatch protection, pause/resume, cancel, and truncation."""
+
+    def test_align_resume_file_truncates_partial_chunk_and_drops_oversized(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            part = os.path.join(tmp, "video.mp4.resume.part")
+            with open(part, "wb") as fh:
+                fh.write(b"a" * (rd.CHUNK_SIZE + 512))
+            chunk, aligned = rd.align_resume_file(part, rd.CHUNK_SIZE * 3)
+            self.assertEqual(chunk, 1)
+            self.assertEqual(aligned, rd.CHUNK_SIZE)
+            self.assertEqual(os.path.getsize(part), rd.CHUNK_SIZE)
+
+            with open(part, "wb") as fh:
+                fh.write(b"b" * (rd.CHUNK_SIZE * 4))
+            chunk2, aligned2 = rd.align_resume_file(part, rd.CHUNK_SIZE * 2)
+            self.assertEqual((chunk2, aligned2), (0, 0))
+            self.assertFalse(os.path.exists(part))
+
+    def test_pause_resume_cancel_and_uid_mismatch(self):
+        payload = b"A" * rd.CHUNK_SIZE + b"B" * rd.CHUNK_SIZE + b"C" * 4096
+        media = SimpleNamespace(file_id="FID1")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "clip.mp4")
+            flushed: list[tuple[str, int]] = []
+            paused = {"flag": False}
+
+            async def progress_cb(current: int, total: int):
+                del total
+                if current >= rd.CHUNK_SIZE:
+                    paused["flag"] = True
+
+            first_client = _ChunkClient(payload)
+            with mock.patch.object(rd, "FileId", _FakeFileId):
+                out1 = asyncio.run(
+                    rd.download_media_resumable(
+                        first_client,
+                        media,
+                        target,
+                        expected_size=len(payload),
+                        file_unique_id="uid-1",
+                        should_pause=lambda: paused["flag"],
+                        progress_cb=progress_cb,
+                        on_chunk_flushed=lambda p, b: flushed.append((p, b)),
+                    )
+                )
+            self.assertEqual(out1.status, rd.ResumableDownloadResult.PAUSED)
+            self.assertEqual(out1.bytes_written, rd.CHUNK_SIZE)
+            self.assertTrue(os.path.exists(rd.resume_part_path(target)))
+            self.assertTrue(flushed)
+
+            # Resume from chunk offset=1 and finish atomically.
+            second_client = _ChunkClient(payload)
+            with mock.patch.object(rd, "FileId", _FakeFileId):
+                out2 = asyncio.run(
+                    rd.download_media_resumable(
+                        second_client,
+                        media,
+                        target,
+                        expected_size=len(payload),
+                        file_unique_id="uid-1",
+                        stored_unique_id="uid-1",
+                    )
+                )
+            self.assertEqual(second_client.offsets, [1])
+            self.assertEqual(out2.status, rd.ResumableDownloadResult.COMPLETED)
+            self.assertFalse(os.path.exists(rd.resume_part_path(target)))
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+
+            # Mismatched file_unique_id discards stale part and restarts at offset=0.
+            part_path = rd.resume_part_path(target)
+            with open(part_path, "wb") as fh:
+                fh.write(b"Z" * rd.CHUNK_SIZE)
+            mismatch_client = _ChunkClient(payload)
+            with mock.patch.object(rd, "FileId", _FakeFileId):
+                out3 = asyncio.run(
+                    rd.download_media_resumable(
+                        mismatch_client,
+                        media,
+                        target,
+                        expected_size=len(payload),
+                        file_unique_id="uid-new",
+                        stored_unique_id="uid-old",
+                    )
+                )
+            self.assertEqual(mismatch_client.offsets, [0])
+            self.assertEqual(out3.status, rd.ResumableDownloadResult.COMPLETED)
+
+            # Cancel deletes .resume.part cleanly.
+            with open(part_path, "wb") as fh:
+                fh.write(b"X" * rd.CHUNK_SIZE)
+            cancel_client = _ChunkClient(payload)
+            with mock.patch.object(rd, "FileId", _FakeFileId):
+                out4 = asyncio.run(
+                    rd.download_media_resumable(
+                        cancel_client,
+                        media,
+                        target,
+                        expected_size=len(payload),
+                        should_cancel=lambda: True,
+                    )
+                )
+            self.assertEqual(out4.status, rd.ResumableDownloadResult.CANCELLED)
+            self.assertFalse(os.path.exists(part_path))
+
+    def test_silent_truncation_keeps_aligned_resume_part(self):
+        payload = b"1" * rd.CHUNK_SIZE + b"2" * rd.CHUNK_SIZE + b"3" * 2048
+        media = SimpleNamespace(file_id="FID2")
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "doc.bin")
+            client = _ChunkClient(payload, fail_after_bytes=rd.CHUNK_SIZE)
+            with mock.patch.object(rd, "FileId", _FakeFileId):
+                outcome = asyncio.run(
+                    rd.download_media_resumable(
+                        client,
+                        media,
+                        target,
+                        expected_size=len(payload),
+                        file_unique_id="uid-t",
+                    )
+                )
+            self.assertEqual(outcome.status, rd.ResumableDownloadResult.TRUNCATED)
+            self.assertEqual(outcome.bytes_written, rd.CHUNK_SIZE)
+            self.assertTrue(os.path.exists(rd.resume_part_path(target)))
+            self.assertIn("early", outcome.error)
+
+    def test_cleanup_stale_temp_files_preserves_protected_resume_part(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            save_dir = os.path.join(tmp, "downloads")
+            temp_dir = os.path.join(save_dir, "temp")
+            os.makedirs(temp_dir, exist_ok=True)
+            kept = os.path.join(temp_dir, "keep.mp4.resume.part")
+            stale = os.path.join(temp_dir, "drop.mp4.resume.part")
+            with open(kept, "wb") as fh:
+                fh.write(b"1" * 1024)
+            with open(stale, "wb") as fh:
+                fh.write(b"2" * 1024)
+
+            task_store.mark_paused(
+                100,
+                55,
+                paused_by="task",
+                resume_path=kept,
+                resume_bytes=1024,
+            )
+            with mock.patch.object(media_downloader.app, "save_path", save_dir):
+                with mock.patch.object(
+                    media_downloader.app, "temp_save_path", temp_dir
+                ):
+                    removed = media_downloader.cleanup_stale_temp_files()
+            self.assertEqual(removed, 1)
+            self.assertTrue(os.path.exists(kept))
+            self.assertFalse(os.path.exists(stale))

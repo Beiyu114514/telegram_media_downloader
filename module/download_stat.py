@@ -1,6 +1,5 @@
 """Download Stat"""
 
-import asyncio
 import threading
 import time
 from collections import OrderedDict, deque
@@ -12,6 +11,7 @@ from pyrogram import Client
 from module.app import TaskNode
 
 TASK_STATUS_DOWNLOADING = "downloading"
+TASK_STATUS_PAUSED = "paused"
 TASK_STATUS_COMPLETED = "completed"
 TASK_STATUS_FAILED = "failed"
 TASK_STATUS_SKIPPED = "skipped"
@@ -39,6 +39,7 @@ _download_result: dict = {}
 _completed_order: OrderedDict = OrderedDict()
 _speed_history: Deque[Dict[str, float]] = deque(maxlen=MAX_SPEED_HISTORY)
 _cancelled_tasks: OrderedDict = OrderedDict()
+_paused_tasks: Dict[Tuple[str, str], str] = {}
 _last_history_ts: float = 0.0
 _total_download_speed: int = 0
 _total_download_size: int = 0
@@ -125,6 +126,81 @@ def is_task_cancelled(chat_id, message_id) -> bool:
     """Return True when a user requested cancelling this specific message download."""
     with _lock:
         return _cancel_key(chat_id, message_id) in _cancelled_tasks
+
+
+def request_task_pause(chat_id, message_id, paused_by: str = "task") -> bool:
+    """Mark a task as paused so the active chunk stream flushes and exits."""
+    key = _cancel_key(chat_id, message_id)
+    with _lock:
+        _paused_tasks[key] = paused_by or "task"
+        for raw_chat, messages in _download_result.items():
+            if str(raw_chat) != str(chat_id):
+                continue
+            for raw_msg, stat in messages.items():
+                if str(raw_msg) != str(message_id):
+                    continue
+                if stat.get("status") in TERMINAL_STATUSES:
+                    _paused_tasks.pop(key, None)
+                    return False
+                now = time.time()
+                stat["status"] = TASK_STATUS_PAUSED
+                stat["paused_by"] = paused_by or "task"
+                stat["download_speed"] = 0
+                stat["updated_at"] = now
+                return True
+        return True
+
+
+def clear_task_pause(chat_id, message_id) -> None:
+    """Clear any per-task pause marker."""
+    with _lock:
+        _paused_tasks.pop(_cancel_key(chat_id, message_id), None)
+
+
+def is_task_paused(chat_id, message_id) -> bool:
+    """Return True when this specific task is currently paused."""
+    with _lock:
+        return _cancel_key(chat_id, message_id) in _paused_tasks
+
+
+def get_task_pause_reason(chat_id, message_id) -> str:
+    """Return who initiated the pause (``task`` or ``global``) or empty string."""
+    with _lock:
+        return _paused_tasks.get(_cancel_key(chat_id, message_id), "")
+
+
+def mark_download_paused(
+    chat_id,
+    message_id,
+    *,
+    paused_by: str = "task",
+    down_byte: Optional[int] = None,
+    total_size: Optional[int] = None,
+) -> None:
+    """Update in-memory stat row to ``paused`` preserving downloaded bytes."""
+    key = _cancel_key(chat_id, message_id)
+    now = time.time()
+    with _lock:
+        _paused_tasks[key] = paused_by or "task"
+        messages = _download_result.get(chat_id)
+        if not messages or message_id not in messages:
+            _create_minimal_stat_locked(
+                chat_id,
+                message_id,
+                total_size=total_size or 0,
+                down_byte=down_byte or 0,
+                status=TASK_STATUS_PAUSED,
+            )
+            messages = _download_result.setdefault(chat_id, {})
+        stat = messages[message_id]
+        stat["status"] = TASK_STATUS_PAUSED
+        stat["paused_by"] = paused_by or "task"
+        stat["download_speed"] = 0
+        stat["updated_at"] = now
+        if down_byte is not None:
+            stat["down_byte"] = max(int(down_byte), 0)
+        if total_size is not None and total_size > 0:
+            stat["total_size"] = max(int(total_size), 0)
 
 
 def clear_finished_downloads() -> int:
@@ -255,7 +331,7 @@ def _mark_task_completed_locked(chat_id, message_id):
     _track_finished_locked(chat_id, message_id)
 
 
-def mark_download_finished(
+def mark_download_finished(  # pylint: disable=too-many-arguments
     chat_id,
     message_id,
     status: str,
@@ -263,6 +339,8 @@ def mark_download_finished(
     file_path: Optional[str] = None,
     total_size: int = 0,
     task_id: Optional[int] = None,
+    error: str = "",
+    skip_reason: str = "",
 ):
     """Explicitly finish a task, even if no progress callback ever fired."""
     if status not in TERMINAL_STATUSES:
@@ -289,6 +367,11 @@ def mark_download_finished(
 
         stat = messages[message_id]
         _cancelled_tasks.pop(_cancel_key(chat_id, message_id), None)
+        _paused_tasks.pop(_cancel_key(chat_id, message_id), None)
+        if error:
+            stat["error"] = str(error)
+        if skip_reason:
+            stat["skip_reason"] = str(skip_reason)
         if status == TASK_STATUS_COMPLETED:
             _mark_task_completed_locked(chat_id, message_id)
             return
@@ -326,11 +409,12 @@ async def update_download_status(
         client.stop_transmission()
         return
 
-    while get_download_state() == DownloadState.StopDownload:
-        if node.is_stop_transmission or is_task_cancelled(chat_id, message_id):
-            clear_task_cancel(chat_id, message_id)
-            client.stop_transmission()
-        await asyncio.sleep(1)
+    if (
+        is_task_paused(chat_id, message_id)
+        or get_download_state() == DownloadState.StopDownload
+    ):
+        client.stop_transmission()
+        return
 
     with _lock:
         global _total_download_speed

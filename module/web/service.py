@@ -6,6 +6,7 @@ import time
 from typing import Any, List, Optional, Tuple, cast
 
 import utils
+from module import task_hub, task_store
 from module.download_stat import (
     DownloadState,
     clear_finished_downloads,
@@ -178,9 +179,17 @@ def _build_tasks_from_raw(
 
 
 def build_tasks(hide_file_name: bool = False) -> List[dict]:
-    """Snapshot all known tasks as DTOs, newest activity first."""
-    raw, paused, _ = _snapshot()
-    return _build_tasks_from_raw(raw, paused, hide_file_name=hide_file_name)
+    """Snapshot all unified tasks (live memory + SQLite metadata), newest first."""
+    tasks = task_hub.build_unified_tasks(hide_file_name=hide_file_name)
+    tasks.sort(
+        key=lambda task: (
+            _numeric_sort_key(task.get("updated_at")),
+            str(task.get("chat_id", "")),
+            str(task.get("message_id", "")),
+        ),
+        reverse=True,
+    )
+    return tasks
 
 
 def _collect_chat_counts(application) -> dict:
@@ -272,9 +281,9 @@ def build_summary(
     application=None,
 ) -> dict:
     """Build the global summary payload from a single consistent snapshot."""
-    raw, paused, total_speed = _snapshot()
+    _, paused, total_speed = _snapshot()
     if tasks is None:
-        tasks = _build_tasks_from_raw(raw, paused, hide_file_name=hide_file_name)
+        tasks = build_tasks(hide_file_name=hide_file_name)
 
     active_tasks = [task for task in tasks if task["status"] in ACTIVE_STATUSES]
 
@@ -284,6 +293,7 @@ def build_summary(
         "speed_bps": 0 if paused or not active_tasks else max(_as_int(total_speed), 0),
         "speed_history": get_speed_history(),
         "active_count": len(active_tasks),
+        "paused_count": sum(1 for task in tasks if task["status"] == STATUS_PAUSED),
         "completed_count": sum(
             1 for task in tasks if task["status"] == STATUS_COMPLETED
         ),
@@ -314,6 +324,7 @@ def query_tasks(
     tab: str = "active",
     query: str = "",
     status: str = "",
+    source: str = "",
     page: int = 1,
     page_size: int = 50,
     sort: str = "updated_at",
@@ -323,6 +334,10 @@ def query_tasks(
     """Filter, sort and paginate task DTOs with None always sorted last."""
     if tab == "done":
         selected = [task for task in tasks if task["status"] in DONE_STATUSES]
+    elif tab == "paused":
+        selected = [task for task in tasks if task["status"] == STATUS_PAUSED]
+    elif tab == "failed":
+        selected = [task for task in tasks if task["status"] == STATUS_FAILED]
     elif tab == "all":
         selected = list(tasks)
     else:
@@ -331,6 +346,14 @@ def query_tasks(
     status_filter = (status or "").strip().lower()
     if status_filter:
         selected = [task for task in selected if task.get("status") == status_filter]
+
+    source_filter = (source or "").strip().lower()
+    if source_filter:
+        selected = [
+            task
+            for task in selected
+            if str(task.get("source") or "").lower() == source_filter
+        ]
 
     needle = (query or "").strip().lower()
     if needle:
@@ -342,6 +365,10 @@ def query_tasks(
             or needle in str(task.get("chat_id", "")).lower()
             or needle in str(task.get("message_id", "")).lower()
             or needle in str(task.get("status", "")).lower()
+            or needle in str(task.get("source", "")).lower()
+            or needle in str(task.get("error", "")).lower()
+            or needle in str(task.get("skip_reason", "")).lower()
+            or needle in str(task.get("media_group_id", "")).lower()
         ]
 
     if sort not in SORT_FIELDS:
@@ -371,6 +398,7 @@ def list_downloads(
     tab: str = "active",
     query: str = "",
     status: str = "",
+    source: str = "",
     page: int = 1,
     page_size: int = 50,
     sort: str = "updated_at",
@@ -383,6 +411,7 @@ def list_downloads(
         tab=tab,
         query=query,
         status=status,
+        source=source,
         page=page,
         page_size=page_size,
         sort=sort,
@@ -392,9 +421,9 @@ def list_downloads(
 
 
 def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
-    """Build the payload pushed over SSE from a single atomic snapshot."""
-    raw, paused, total_speed = _snapshot()
-    tasks = _build_tasks_from_raw(raw, paused, hide_file_name=hide_file_name)
+    """Build the payload pushed over SSE from unified memory + SQLite state."""
+    _, paused, total_speed = _snapshot()
+    tasks = build_tasks(hide_file_name=hide_file_name)
     _enrich_chat_titles(tasks, application)
     active_tasks = [task for task in tasks if task["status"] in ACTIVE_STATUSES]
     summary = {
@@ -403,6 +432,7 @@ def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
         "speed_bps": 0 if paused or not active_tasks else max(_as_int(total_speed), 0),
         "speed_history": get_speed_history(),
         "active_count": len(active_tasks),
+        "paused_count": sum(1 for task in tasks if task["status"] == STATUS_PAUSED),
         "completed_count": sum(
             1 for task in tasks if task["status"] == STATUS_COMPLETED
         ),
@@ -426,6 +456,70 @@ def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
     }
 
 
+def _run_coro_on_loop(application, coro):
+    """Execute an async coroutine safely on the application event loop."""
+    import asyncio  # pylint: disable=import-outside-toplevel
+
+    loop = getattr(application, "loop", None)
+    if loop is not None and loop.is_running():
+        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+        return fut.result(timeout=20)
+    return asyncio.run(coro)
+
+
+def pause_download_task(task_key: str) -> Tuple[bool, str]:
+    """Pause a single active or pending download task."""
+    return task_hub.pause_task(task_key, paused_by="task")
+
+
+def resume_download_task(
+    task_key: str, application, *, force: bool = False
+) -> Tuple[bool, str]:
+    """Resume a single paused task using the client matching its source."""
+    return cast(
+        Tuple[bool, str],
+        _run_coro_on_loop(
+            application, task_hub.resume_task(task_key, application, force=force)
+        ),
+    )
+
+
+def retry_download_task(
+    task_key: str, application, *, force: bool = False
+) -> Tuple[bool, str]:
+    """Retry a single failed task using the client matching its source."""
+    return cast(
+        Tuple[bool, str],
+        _run_coro_on_loop(
+            application, task_hub.retry_task(task_key, application, force=force)
+        ),
+    )
+
+
+def retry_all_failed_downloads(
+    application,
+    *,
+    chat_id: Optional[Any] = None,
+    source: Optional[str] = None,
+    media_group_id: Optional[str] = None,
+    force: bool = False,
+) -> dict:
+    """Batch-retry matching failed tasks across user/bot clients."""
+    return cast(
+        dict,
+        _run_coro_on_loop(
+            application,
+            task_hub.retry_all_failed(
+                application,
+                chat_id=chat_id,
+                source=source,
+                media_group_id=media_group_id,
+                force=force,
+            ),
+        ),
+    )
+
+
 def cancel_download_task(task_key: str) -> Tuple[bool, str]:
     """Cancel a single task identified by '<chat_id>:<message_id>'."""
     if ":" not in task_key:
@@ -438,8 +532,14 @@ def cancel_download_task(task_key: str) -> Tuple[bool, str]:
 
 
 def clear_completed_downloads() -> dict:
-    """Clear terminal download tasks from memory."""
-    return {"cleared": clear_finished_downloads()}
+    """Clear terminal download tasks from memory and SQLite history."""
+    mem_removed = clear_finished_downloads()
+    db_removed = 0
+    try:
+        db_removed = task_store.clear_history()
+    except Exception:
+        pass
+    return {"cleared": max(mem_removed, db_removed)}
 
 
 def build_bot_status() -> dict:
@@ -473,7 +573,9 @@ def _run_on_app_loop(application, func):
     """Run a bot state mutation on the application event loop when active."""
     if application is None:
         return func()
-    from module.web import chats as chats_service  # pylint: disable=import-outside-toplevel
+    from module.web import (  # pylint: disable=import-outside-toplevel
+        chats as chats_service,
+    )
 
     return chats_service._run_on_loop(  # pylint: disable=protected-access
         application, func
@@ -492,7 +594,9 @@ def _validate_bot_filter_expression(
     expression: Any,
 ) -> Tuple[Optional[str], Optional[str]]:
     """Validate a bot filter using the shared chats length/control-char/UTF-8 rules."""
-    from module.web import chats as chats_service  # pylint: disable=import-outside-toplevel
+    from module.web import (  # pylint: disable=import-outside-toplevel
+        chats as chats_service,
+    )
 
     return chats_service.validate_download_filter(expression)
 

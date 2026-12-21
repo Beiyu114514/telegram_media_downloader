@@ -60,6 +60,7 @@ class DownloadStatus(Enum):
     SuccessDownload = 2
     FailedDownload = 3
     Downloading = 4
+    Paused = 5
 
 
 class ForwardStatus(Enum):
@@ -148,7 +149,7 @@ class QueryHandlerStr:
 class TaskNode:
     """Task node"""
 
-    # pylint: disable = R0913
+    # pylint: disable = R0913,too-many-statements
     def __init__(
         self,
         chat_id: Union[int, str],
@@ -222,6 +223,12 @@ class TaskNode:
         self.job_completion_callback: Optional[Callable[..., Any]] = None
         self.ad_policy_override: Optional[dict] = None
         self.media_filter_override: Optional[dict] = None
+        self.media_group_id: str = ""
+        self.origin_chat_id: Optional[Union[int, str]] = None
+        self.origin_message_id: Optional[int] = None
+        self.force_download: bool = False
+        self.ad_notice: Optional[dict] = None
+        self.album_card_callback: Optional[Callable[..., Any]] = None
 
     @property
     def media_group_ids_lock(self) -> Lock:
@@ -266,6 +273,8 @@ class TaskNode:
         Returns:
             None
         """
+        if status is DownloadStatus.Paused:
+            return
         self.total_download_task += 1
         if status is DownloadStatus.SuccessDownload:
             self.success_download_task += 1
@@ -1067,15 +1076,11 @@ class Application:  # pylint: disable=too-many-public-methods
             "missing": missing,
             "has_chat": raw_chat is not missing,
             "chat_items": (
-                copy.deepcopy(list(raw_chat))
-                if isinstance(raw_chat, list)
-                else missing
+                copy.deepcopy(list(raw_chat)) if isinstance(raw_chat, list) else missing
             ),
             "has_app_chat": raw_app_chat is not missing,
             "app_chat": (
-                copy.deepcopy(raw_app_chat)
-                if raw_app_chat is not missing
-                else missing
+                copy.deepcopy(raw_app_chat) if raw_app_chat is not missing else missing
             ),
             "chat_download_config": dict(self.chat_download_config),
             "node_keys": node_keys,
@@ -1409,9 +1414,7 @@ class Application:  # pylint: disable=too-many-public-methods
             if caption_override is not None
             else getattr(message, "caption", None)
         )
-        decision = evaluate_message_ad(
-            message, policy, caption_override=raw_caption
-        )
+        decision = evaluate_message_ad(message, policy, caption_override=raw_caption)
         cache = getattr(self, "album_ad_cache", None)
         if cache is not None and group_id:
             if decision.matched:

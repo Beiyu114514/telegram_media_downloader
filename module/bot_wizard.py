@@ -173,7 +173,9 @@ async def handle_wizard_input(
             deps.bot.set_user_state(user_id, state)
             await client.send_message(
                 user_id,
-                _t("Send destination link (<code>https://t.me/...</code>, <code>@username</code>, or numeric ID):"),
+                _t(
+                    "Send destination link (<code>https://t.me/...</code>, <code>@username</code>, or numeric ID):"
+                ),
                 parse_mode=pyrogram.enums.ParseMode.HTML,
                 reply_markup=bot_ui.cancel_kb(),
             )
@@ -202,7 +204,9 @@ async def handle_wizard_input(
         if not parsed:
             await client.send_message(
                 user_id,
-                _t("Send range as <code>start end</code> (e.g. <code>1 0</code> or <code>100 500</code>):"),
+                _t(
+                    "Send range as <code>start end</code> (e.g. <code>1 0</code> or <code>100 500</code>):"
+                ),
                 parse_mode=pyrogram.enums.ParseMode.HTML,
                 reply_markup=bot_ui.cancel_kb(),
             )
@@ -346,7 +350,9 @@ async def handle_wizard_callback(
             await deps.edit_or_send(
                 client,
                 target_id,
-                _t("Send range as <code>start end</code> (e.g. <code>1 0</code> or <code>100 500</code>):"),
+                _t(
+                    "Send range as <code>start end</code> (e.g. <code>1 0</code> or <code>100 500</code>):"
+                ),
                 reply_markup=bot_ui.cancel_kb(),
                 query=query,
             )
@@ -377,7 +383,9 @@ async def handle_wizard_callback(
             await deps.edit_or_send(
                 client,
                 target_id,
-                _t("Send filter expression (e.g. <code>media_type == 'video' and media_file_size >= 10485760</code>):"),
+                _t(
+                    "Send filter expression (e.g. <code>media_type == 'video' and media_file_size >= 10485760</code>):"
+                ),
                 reply_markup=bot_ui.cancel_kb(),
                 query=query,
             )
@@ -445,6 +453,7 @@ async def handle_control_or_menu(
 ) -> bool:
     """Handle menu/control/language/filter/task/listen callbacks."""
     from loguru import logger  # pylint: disable=import-outside-toplevel
+
     from module.download_stat import (  # pylint: disable=import-outside-toplevel
         DownloadState,
         set_download_state,
@@ -470,11 +479,14 @@ async def handle_control_or_menu(
         return True
 
     if data in ("ctrl:pause", "ctrl:resume"):
-        set_download_state(
-            DownloadState.StopDownload
-            if data == "ctrl:pause"
-            else DownloadState.Downloading
-        )
+        from module import task_hub  # pylint: disable=import-outside-toplevel
+
+        if data == "ctrl:pause":
+            set_download_state(DownloadState.StopDownload)
+            task_hub.pause_all_active_for_global()
+        else:
+            set_download_state(DownloadState.Downloading)
+            await task_hub.resume_globally_paused(deps.bot.app)
         text, keyboard = deps.main_menu()
         await deps.edit_or_send(
             client, target_id, text, reply_markup=keyboard, query=query
@@ -506,7 +518,9 @@ async def handle_control_or_menu(
         await deps.edit_or_send(
             client,
             target_id,
-            _t("Send global filter expression (e.g. <code>media_type == 'video'</code>):"),
+            _t(
+                "Send global filter expression (e.g. <code>media_type == 'video'</code>):"
+            ),
             reply_markup=bot_ui.cancel_kb(),
             query=query,
         )
@@ -540,9 +554,7 @@ async def handle_control_or_menu(
 
     if data.startswith("listen:"):
         if data == "listen:stop_all":
-            for rule_id in [
-                r["chat_id"] for r in deps.bot.get_listen_rules_snapshot()
-            ]:
+            for rule_id in [r["chat_id"] for r in deps.bot.get_listen_rules_snapshot()]:
                 deps.bot.stop_listen_rule(rule_id)
         elif data.startswith("listen:stop:"):
             deps.bot.stop_listen_rule(data.split(":", 2)[2])

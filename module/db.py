@@ -17,7 +17,7 @@ from typing import Any, Iterator, Optional
 
 from loguru import logger
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
     (
@@ -193,6 +193,18 @@ _MIGRATIONS: list[tuple[int, tuple[str, ...]]] = [
                 "CREATE INDEX IF NOT EXISTS idx_media_dedup_chat_msg "
                 "ON media_dedup(chat_id, message_id)"
             ),
+        ),
+    ),
+    (
+        2,
+        (
+            "ALTER TABLE tasks ADD COLUMN media_group_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tasks ADD COLUMN file_unique_id TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tasks ADD COLUMN resume_path TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tasks ADD COLUMN resume_bytes INTEGER NOT NULL DEFAULT 0",
+            "ALTER TABLE tasks ADD COLUMN paused_by TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE tasks ADD COLUMN ad_notice_json TEXT NOT NULL DEFAULT ''",
+            "CREATE INDEX IF NOT EXISTS idx_tasks_group ON tasks(media_group_id)",
         ),
     ),
 ]

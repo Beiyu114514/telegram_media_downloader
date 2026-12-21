@@ -307,10 +307,10 @@ class DirectDownloadTestCase(_BotTestBase):
         client = mock.Mock()
         client.send_message = mock.AsyncMock()
         with mock.patch.object(
-            bot_module, "direct_download", new=mock.AsyncMock()
-        ) as direct_mock:
+            bot_module.bot_sync.dm_intake, "enqueue", new=mock.AsyncMock()
+        ) as enqueue_mock:
             _run(bot_module.download_forward_media(client, media_message))
-            direct_mock.assert_awaited_once()
+            enqueue_mock.assert_awaited_once()
 
         no_media = SimpleNamespace(media=None, from_user=SimpleNamespace(id=2))
         _run(bot_module.download_forward_media(client, no_media))
@@ -377,7 +377,10 @@ class DirectDownloadTestCase(_BotTestBase):
         ):
             _run(bot_module.download_from_link(client, message))
         client.send_message.assert_awaited_once()
-        self.assertIn("Download All", str(client.send_message.await_args.kwargs["reply_markup"].inline_keyboard))
+        self.assertIn(
+            "Download All",
+            str(client.send_message.await_args.kwargs["reply_markup"].inline_keyboard),
+        )
 
         bot_module._bot.client.get_chat = mock.AsyncMock(return_value=None)
         with mock.patch.object(
@@ -902,9 +905,7 @@ class ForwardBotTestCase(_BotTestBase):
 
         # Language inline button
         _run(bot_module.on_query_handler(client, _query("lang:ZH")))
-        bot_module._bot.app.set_language.assert_called_once_with(
-            bot_module.Language.ZH
-        )
+        bot_module._bot.app.set_language.assert_called_once_with(bot_module.Language.ZH)
 
         # Filter preset and clear
         _run(bot_module.on_query_handler(client, _query("filter:set:video")))
@@ -931,7 +932,10 @@ class ForwardBotTestCase(_BotTestBase):
 
         # Listen rule stop
         listen_node = TaskNode(
-            999, task_id=5, task_type=TaskType.ListenForward, upload_telegram_chat_id=888
+            999,
+            task_id=5,
+            task_type=TaskType.ListenForward,
+            upload_telegram_chat_id=888,
         )
         listen_node.is_running = True
         listen_node.chat_title = "News"
@@ -1017,6 +1021,7 @@ class ForwardBotTestCase(_BotTestBase):
 
         node = TaskNode(10, from_user_id=77, reply_message_id=5, task_id=3)
         node.has_protected_content = False
+
         async def _boom(*_a, **_kw):
             raise RuntimeError("<script>alert(1)</script>")
             yield  # pragma: no cover

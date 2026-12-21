@@ -17,7 +17,7 @@ from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import InlineKeyboardMarkup
 from ruamel import yaml
 
-from module import bot_sync, bot_ui, bot_wizard, subscriptions
+from module import bot_sync, bot_ui, bot_wizard, subscriptions, task_hub
 from module.app import (
     Application,
     ChatDownloadConfig,
@@ -530,7 +530,7 @@ class DownloadBot:
         self.bot.add_handler(
             MessageHandler(
                 download_forward_media,
-                filters=pyrogram.filters.media & user_filter,
+                filters=pyrogram.filters.private & pyrogram.filters.media & user_filter,
             )
         )
         self.bot.add_handler(
@@ -622,13 +622,8 @@ def _main_menu() -> Tuple[str, InlineKeyboardMarkup]:
 
 
 def _status_card() -> Tuple[str, InlineKeyboardMarkup]:
-    """Snapshot live state and render the active tasks card."""
-    _, state, total_speed = get_download_snapshot()
-    return bot_ui.build_status_payload(
-        is_paused=state is DownloadState.StopDownload,
-        total_speed=total_speed,
-        active_tasks=_bot.get_active_tasks_snapshot(),
-    )
+    """Snapshot live state and render the unified active/paused/failed card."""
+    return bot_sync.build_unified_status_card(_bot)
 
 
 def _stop_categories() -> Tuple[str, InlineKeyboardMarkup]:
@@ -670,6 +665,7 @@ async def status_command(client: pyrogram.Client, message: pyrogram.types.Messag
 async def pause_command(client: pyrogram.Client, message: pyrogram.types.Message):
     """Pause all downloads globally."""
     set_download_state(DownloadState.StopDownload)
+    task_hub.pause_all_active_for_global()
     text, keyboard = _main_menu()
     await client.send_message(
         message.chat.id,
@@ -682,6 +678,7 @@ async def pause_command(client: pyrogram.Client, message: pyrogram.types.Message
 async def resume_command(client: pyrogram.Client, message: pyrogram.types.Message):
     """Resume all downloads globally."""
     set_download_state(DownloadState.Downloading)
+    await task_hub.resume_globally_paused(_bot.app)
     text, keyboard = _main_menu()
     await client.send_message(
         message.chat.id,
@@ -757,12 +754,16 @@ async def _send_link_info(
         chat_id, message_id, topic_id = await parse_link(_bot.client, link)
     except Exception as exc:
         logger.warning(f"get_info parse_link failed: {exc}")
-        await _edit_or_send(client, target_chat_id, html.escape(fallback_msg), query=query)
+        await _edit_or_send(
+            client, target_chat_id, html.escape(fallback_msg), query=query
+        )
         return
 
     entity = await _bot.client.get_chat(chat_id) if chat_id else None
     if not entity:
-        await _edit_or_send(client, target_chat_id, html.escape(fallback_msg), query=query)
+        await _edit_or_send(
+            client, target_chat_id, html.escape(fallback_msg), query=query
+        )
         return
 
     title = bot_ui.chat_display_name(entity, chat_id)
@@ -881,21 +882,12 @@ async def direct_download(
 async def download_forward_media(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """Downloads the media from a forwarded message."""
-    user_id = _user_target_id(message)
+    """Queue media forwarded directly in a private chat (with album aggregation)."""
     if message.media and getattr(message, message.media.value):
-        title = bot_ui.chat_display_name(
-            getattr(message, "forward_from_chat", None)
-            or getattr(message, "chat", None),
-            user_id,
-        )
-        await direct_download(
-            _bot, user_id, message, message, client, chat_title=title
-        )
+        await bot_sync.dm_intake.enqueue(_bot, client, message)
         return
-
     await client.send_message(
-        user_id,
+        _user_target_id(message),
         f"1. {_t('Direct download, directly forward the message to your robot')}\n\n",
         parse_mode=pyrogram.enums.ParseMode.HTML,
     )
@@ -1447,7 +1439,9 @@ def _register_listen_node(node: TaskNode):
             scheduler.wake()
             return
         except Exception as exc:
-            logger.warning(f"Failed to persist listen rule, using monitor fallback: {exc}")
+            logger.warning(
+                f"Failed to persist listen rule, using monitor fallback: {exc}"
+            )
 
     if (
         not hasattr(_bot, "monitor_task")
@@ -1537,14 +1531,10 @@ async def _begin_wizard(
 
 async def _resolve_latest_range(chat_id_or_link: str, count: int) -> Tuple[int, int]:
     """Delegate latest-range resolution to module.bot_wizard."""
-    return await bot_wizard.resolve_latest_range(
-        _wizard_deps(), chat_id_or_link, count
-    )
+    return await bot_wizard.resolve_latest_range(_wizard_deps(), chat_id_or_link, count)
 
 
-async def handle_wizard_input(
-    client: pyrogram.Client, message: pyrogram.types.Message
-):
+async def handle_wizard_input(client: pyrogram.Client, message: pyrogram.types.Message):
     """Delegate wizard text input handling to module.bot_wizard."""
     return await bot_wizard.handle_wizard_input(_wizard_deps(), client, message)
 
@@ -1588,9 +1578,7 @@ async def _handle_wizard_callback(
     client: pyrogram.Client, query: pyrogram.types.CallbackQuery, data: str
 ):
     """Delegate wizard callback handling to module.bot_wizard."""
-    return await bot_wizard.handle_wizard_callback(
-        _wizard_deps(), client, query, data
-    )
+    return await bot_wizard.handle_wizard_callback(_wizard_deps(), client, query, data)
 
 
 async def _handle_control_or_menu(
@@ -1637,6 +1625,12 @@ async def on_query_handler(
     await _answer_query(query)
 
     if await _handle_control_or_menu(client, query, data, target_id):
+        return
+    if await bot_sync.handle_hub_callback(
+        _bot, client, query, data, target_id, _edit_or_send
+    ):
+        return
+    if await bot_sync.dm_intake.handle_callback(_bot, client, query, data):
         return
     if await bot_sync.handle_sync_callback(
         _bot, client, query, data, target_id, _edit_or_send
