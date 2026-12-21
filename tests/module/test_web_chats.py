@@ -397,7 +397,9 @@ class RuntimeChatHooksTestCase(unittest.TestCase):
                 await asyncio.sleep(5)
 
             with mock.patch.object(
-                media_downloader, "_download_single_chat", side_effect=fake_download_single
+                media_downloader,
+                "_download_single_chat",
+                side_effect=fake_download_single,
             ):
                 task = media_downloader._start_chat_runtime(None, 123, cfg, None)
                 self.assertTrue(old_node.is_stop_transmission)

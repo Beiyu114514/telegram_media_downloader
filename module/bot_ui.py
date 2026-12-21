@@ -134,9 +134,7 @@ def range_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton(
-                    _t("All (1 → 0)"), callback_data="wiz:range:1:0"
-                ),
+                InlineKeyboardButton(_t("All (1 → 0)"), callback_data="wiz:range:1:0"),
                 InlineKeyboardButton(
                     _t("Latest 50"), callback_data="wiz:range:latest:50"
                 ),
@@ -397,9 +395,7 @@ def build_listen_payload(rules: List[dict]) -> Tuple[str, InlineKeyboardMarkup]:
     ]
     if rules:
         action_row.append(
-            InlineKeyboardButton(
-                f"⏹ {_t('Stop All')}", callback_data="listen:stop_all"
-            )
+            InlineKeyboardButton(f"⏹ {_t('Stop All')}", callback_data="listen:stop_all")
         )
     buttons.append(action_row)
     buttons.append(
@@ -627,7 +623,9 @@ def build_wizard_confirm_payload(
     mode = state.get("mode", "download")
     src_label = html.escape(str(state.get("src_title") or state.get("src", "")))
     filter_expr = state.get("filter") or default_filter or ""
-    filter_label = f"<code>{html.escape(filter_expr)}</code>" if filter_expr else _t("None")
+    filter_label = (
+        f"<code>{html.escape(filter_expr)}</code>" if filter_expr else _t("None")
+    )
 
     lines = [f"<b>{_t('Start Task')}?</b>", ""]
     if mode == "download":
@@ -640,7 +638,9 @@ def build_wizard_confirm_payload(
     elif mode == "forward":
         lines.append(f"• {_t('Mode')}: ↪️ {_t('Forward')}")
         lines.append(f"• {_t('Source')}: {src_label}")
-        lines.append(f"• {_t('Target')}: <code>{html.escape(str(state.get('dst', '')))}</code>")
+        lines.append(
+            f"• {_t('Target')}: <code>{html.escape(str(state.get('dst', '')))}</code>"
+        )
         end_id = state.get("end", 0)
         lines.append(
             f"• {_t('Range')}: <code>{state.get('start', 1)} → {end_id if end_id else '∞'}</code>"
@@ -648,7 +648,9 @@ def build_wizard_confirm_payload(
     else:
         lines.append(f"• {_t('Mode')}: 📡 {_t('ListenForward')}")
         lines.append(f"• {_t('Source')}: {src_label}")
-        lines.append(f"• {_t('Target')}: <code>{html.escape(str(state.get('dst', '')))}</code>")
+        lines.append(
+            f"• {_t('Target')}: <code>{html.escape(str(state.get('dst', '')))}</code>"
+        )
 
     lines.append(f"• {_t('Filter')}: {filter_label}")
     keyboard = InlineKeyboardMarkup(

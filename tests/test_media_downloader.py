@@ -1037,6 +1037,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
     def test_main_with_bot(self, mock_logger):
         rest_app(MOCK_CONF)
         import tempfile
+
         with tempfile.TemporaryDirectory() as tmp_dir:
             old_db = getattr(app, "state_db_path", "")
             app.state_db_path = os.path.join(tmp_dir, "tmd.db")
@@ -1048,7 +1049,9 @@ class MediaDownloaderTestCase(unittest.TestCase):
                     main()
             finally:
                 app.state_db_path = old_db
-                from module import db as state_db, task_store as ts_mod
+                from module import db as state_db
+                from module import task_store as ts_mod
+
                 state_db.close_db(reset_path=True)
                 ts_mod.configure(None)
 

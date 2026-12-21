@@ -91,7 +91,7 @@ describe('ConfigPanel filter fixes', () => {
     })
     mockedApi.getFilterPresets.mockResolvedValue({
       media_presets: [{ id: 'video', label_key: 'video', media_types: ['video'], extensions: ['mp4'] }],
-      ad_packs: [{ id: 'tg_promo', label_key: 'tg_promo', default_enabled: true, rule_ids: [] }],
+      ad_packs: [{ id: 'tg_promo', label_key: 'tg_promo', default_enabled: true, rule_count: 0 }],
       ad_modes: [{ id: 'balanced', threshold: 4 }],
       ad_actions: ['skip', 'strip'],
       dedup_stats: { entries: 0, duplicates_prevented: 0 },

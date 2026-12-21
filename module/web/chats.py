@@ -171,9 +171,7 @@ def normalize_chat_id(  # pylint: disable=too-many-return-statements
     return None
 
 
-def _validate_last_read_message_id(
-    value: Any, errors: Dict[str, str]
-) -> Optional[int]:
+def _validate_last_read_message_id(value: Any, errors: Dict[str, str]) -> Optional[int]:
     """Validate last_read_message_id as a non-negative 64-bit integer."""
     if value is None:
         return 0
@@ -295,7 +293,9 @@ def _validate_payload(
 
     if "upload_telegram_chat_id" in payload:
         raw_upload = payload["upload_telegram_chat_id"]
-        if raw_upload is None or (isinstance(raw_upload, str) and not raw_upload.strip()):
+        if raw_upload is None or (
+            isinstance(raw_upload, str) and not raw_upload.strip()
+        ):
             normalized["upload_telegram_chat_id"] = None
         else:
             upload_id = normalize_chat_id(

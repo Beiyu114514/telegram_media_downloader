@@ -118,7 +118,10 @@ class WebRedesignApiTestCase(unittest.TestCase):
 
     def test_bot_console_endpoints(self):
         node = TaskNode(
-            555, task_id=3, task_type=TaskType.ListenForward, upload_telegram_chat_id=666
+            555,
+            task_id=3,
+            task_type=TaskType.ListenForward,
+            upload_telegram_chat_id=666,
         )
         node.is_running = True
         node.chat_title = "Tech News"
@@ -160,19 +163,27 @@ class WebRedesignApiTestCase(unittest.TestCase):
     def test_done_status_filter_combined_with_search(self):
         self._seed_progress(100, 1, 100, 100)
         download_stat.mark_download_finished(
-            100, 1, download_stat.TASK_STATUS_COMPLETED, file_name="/downloads/skipped_clip.mp4"
+            100,
+            1,
+            download_stat.TASK_STATUS_COMPLETED,
+            file_name="/downloads/skipped_clip.mp4",
         )
         # Ensure file_name contains "skipped" for completed task 1
         with download_stat._lock:  # pylint: disable=protected-access
             download_stat._download_result[100][1]["file_name"] = "skipped_clip.mp4"
         download_stat.mark_download_finished(
-            100, 2, download_stat.TASK_STATUS_SKIPPED, file_name="/downloads/skipped_clip_2.mp4"
+            100,
+            2,
+            download_stat.TASK_STATUS_SKIPPED,
+            file_name="/downloads/skipped_clip_2.mp4",
         )
         download_stat.mark_download_finished(
             100, 3, download_stat.TASK_STATUS_FAILED, file_name="/downloads/other.mp4"
         )
 
-        skipped_only = self.client.get("/api/v1/downloads?tab=done&status=skipped&q=clip")
+        skipped_only = self.client.get(
+            "/api/v1/downloads?tab=done&status=skipped&q=clip"
+        )
         self.assertEqual(skipped_only.status_code, 200)
         items = skipped_only.get_json()["items"]
         self.assertEqual([item["message_id"] for item in items], [2])
@@ -192,11 +203,15 @@ class WebRedesignApiTestCase(unittest.TestCase):
 
         missing = self.client.post("/api/v1/downloads/999:999/cancel")
         self.assertEqual(missing.status_code, 404)
-        self.assertEqual(len(download_stat._cancelled_tasks), 0)  # pylint: disable=protected-access
+        self.assertEqual(
+            len(download_stat._cancelled_tasks), 0
+        )  # pylint: disable=protected-access
 
         already_done = self.client.post("/api/v1/downloads/100:2/cancel")
         self.assertEqual(already_done.status_code, 404)
-        self.assertEqual(len(download_stat._cancelled_tasks), 0)  # pylint: disable=protected-access
+        self.assertEqual(
+            len(download_stat._cancelled_tasks), 0
+        )  # pylint: disable=protected-access
 
         ok = self.client.post("/api/v1/downloads/100:1/cancel")
         self.assertEqual(ok.status_code, 200)
@@ -220,7 +235,10 @@ class WebRedesignApiTestCase(unittest.TestCase):
             chat_download_config={}, loop=fake_loop
         )
         node = TaskNode(
-            555, task_id=8, task_type=TaskType.ListenForward, upload_telegram_chat_id=666
+            555,
+            task_id=8,
+            task_type=TaskType.ListenForward,
+            upload_telegram_chat_id=666,
         )
         node.is_running = True
         bot_module._bot.task_node = {8: node}
@@ -325,13 +343,25 @@ class WebRedesignApiTestCase(unittest.TestCase):
 
         # Pure read must not mutate history
         self.assertEqual(download_stat.get_speed_history(), [])
-        self.assertEqual(download_stat._last_history_ts, 0.0)  # pylint: disable=protected-access
+        self.assertEqual(
+            download_stat._last_history_ts, 0.0
+        )  # pylint: disable=protected-access
 
         download_stat.record_speed_sample(1234)
         self.assertEqual(len(download_stat.get_speed_history()), 1)
         self.assertEqual(download_stat.get_speed_history()[0]["bps"], 1234)
 
-        app_a = SimpleNamespace(chat_download_config={"a": SimpleNamespace(need_check=False, total_task=0, finish_task=0, node=None, scan_task=None)})
+        app_a = SimpleNamespace(
+            chat_download_config={
+                "a": SimpleNamespace(
+                    need_check=False,
+                    total_task=0,
+                    finish_task=0,
+                    node=None,
+                    scan_task=None,
+                )
+            }
+        )
         app_b = SimpleNamespace(chat_download_config={})
         old_streams = events_module._active_streams  # pylint: disable=protected-access
         old_payload = events_module._cache_payload  # pylint: disable=protected-access
@@ -340,11 +370,19 @@ class WebRedesignApiTestCase(unittest.TestCase):
             events_module._active_streams = 2  # pylint: disable=protected-access
             events_module._cache_payload = None  # pylint: disable=protected-access
             events_module._cache_app_id = None  # pylint: disable=protected-access
-            p1 = events_module._snapshot_payload(False, now=100.0, application=app_a)  # pylint: disable=protected-access
-            p2 = events_module._snapshot_payload(False, now=100.1, application=app_b)  # pylint: disable=protected-access
+            p1 = events_module._snapshot_payload(
+                False, now=100.0, application=app_a
+            )  # pylint: disable=protected-access
+            p2 = events_module._snapshot_payload(
+                False, now=100.1, application=app_b
+            )  # pylint: disable=protected-access
             self.assertIn('"total":1', p1)
             self.assertIn('"total":0', p2)
         finally:
-            events_module._active_streams = old_streams  # pylint: disable=protected-access
-            events_module._cache_payload = old_payload  # pylint: disable=protected-access
+            events_module._active_streams = (
+                old_streams  # pylint: disable=protected-access
+            )
+            events_module._cache_payload = (
+                old_payload  # pylint: disable=protected-access
+            )
             events_module._cache_app_id = old_app_id  # pylint: disable=protected-access
