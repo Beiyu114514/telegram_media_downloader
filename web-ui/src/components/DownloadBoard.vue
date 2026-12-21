@@ -6,9 +6,11 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleCheck,
+  CirclePause,
   Download,
   LoaderCircle,
   RefreshCw,
+  RotateCw,
   Search,
   Trash2,
   TriangleExclamationPoint,
@@ -39,10 +41,12 @@ const {
   filteredActive,
   summary,
   clearingDone,
+  retryingAll,
   setTab,
   loadDone,
   refresh,
   clearDone,
+  retryAllFailed,
   goToPage,
 } = useDownloadStore()
 
@@ -51,11 +55,22 @@ const confirmClear = ref(false)
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 const activeTotal = computed(() => summary.value?.active_count ?? 0)
+const pausedTotal = computed(() => summary.value?.paused_count ?? 0)
+const failedTotal = computed(() => summary.value?.failed_count ?? 0)
 const doneTotal = computed(() => {
   const current = summary.value
   if (!current) return 0
   return current.completed_count + current.failed_count + current.skipped_count
 })
+
+const sourceOptions = computed(() => [
+  { value: 'all', label: t('source.all') },
+  { value: 'dm_forward', label: t('source.dm_forward') },
+  { value: 'config', label: t('source.config') },
+  { value: 'bot', label: t('source.bot') },
+  { value: 'history_pull', label: t('source.history_pull') },
+  { value: 'subscription_tick', label: t('source.subscription_tick') },
+])
 
 const sortOptions = computed(() =>
   ['updated_at', 'file_name', 'progress', 'speed_bps', 'total_bytes'].map(
@@ -80,17 +95,17 @@ const statusPills = computed<Array<{ value: 'all' | TaskStatus; label: string }>
 })
 
 const loading = computed(() =>
-  query.tab === 'done' ? done.loading : refreshing.value,
+  query.tab !== 'active' ? done.loading : refreshing.value,
 )
 
 watch(
   () => query.search,
   () => {
     query.page = 1
-    if (query.tab === 'done') {
+    if (query.tab !== 'active') {
       if (searchTimer) clearTimeout(searchTimer)
       searchTimer = setTimeout(() => {
-        if (query.tab === 'done') void loadDone()
+        if (query.tab !== 'active') void loadDone()
       }, 250)
     }
   },
@@ -104,7 +119,7 @@ watch(
       clearTimeout(searchTimer)
       searchTimer = null
     }
-    if (query.tab === 'done') {
+    if (query.tab !== 'active') {
       void loadDone()
     }
   },
@@ -114,7 +129,7 @@ onBeforeUnmount(() => {
   if (searchTimer) clearTimeout(searchTimer)
 })
 
-function onTabChange(value: 'active' | 'done'): void {
+function onTabChange(value: 'active' | 'paused' | 'failed' | 'done'): void {
   confirmClear.value = false
   if (searchTimer) {
     clearTimeout(searchTimer)
@@ -123,11 +138,20 @@ function onTabChange(value: 'active' | 'done'): void {
   setTab(value)
 }
 
+function onSourceChange(value: unknown): void {
+  if (typeof value !== 'string') return
+  query.sourceFilter = value === 'all' ? '' : value
+  query.page = 1
+  if (query.tab !== 'active') {
+    void loadDone()
+  }
+}
+
 function setStatusFilter(status: 'all' | TaskStatus): void {
   if (query.statusFilter === status) return
   query.statusFilter = status
   query.page = 1
-  if (query.tab === 'done') {
+  if (query.tab !== 'active') {
     void loadDone()
   }
 }
@@ -185,6 +209,39 @@ async function confirmClearDone(): Promise<void> {
             </Badge>
           </Button>
           <Button
+            :variant="query.tab === 'paused' ? 'secondary' : 'ghost'"
+            size="sm"
+            class="gap-1.5"
+            :class="query.tab === 'paused' ? 'bg-background text-foreground shadow-sm hover:bg-background' : ''"
+            type="button"
+            :aria-pressed="query.tab === 'paused'"
+            @click="onTabChange('paused')"
+          >
+            <CirclePause class="size-4" />
+            {{ t('status.paused') }}
+            <Badge variant="secondary" class="ml-0.5 h-5 rounded-full px-1.5 font-mono text-[10px] tabular-nums">
+              {{ pausedTotal }}
+            </Badge>
+          </Button>
+          <Button
+            :variant="query.tab === 'failed' ? 'secondary' : 'ghost'"
+            size="sm"
+            class="gap-1.5"
+            :class="query.tab === 'failed' ? 'bg-background text-foreground shadow-sm hover:bg-background' : ''"
+            type="button"
+            :aria-pressed="query.tab === 'failed'"
+            @click="onTabChange('failed')"
+          >
+            <TriangleExclamationPoint class="size-4" />
+            {{ t('status.failed') }}
+            <Badge
+              :variant="failedTotal > 0 ? 'destructive' : 'secondary'"
+              class="ml-0.5 h-5 rounded-full px-1.5 font-mono text-[10px] tabular-nums"
+            >
+              {{ failedTotal }}
+            </Badge>
+          </Button>
+          <Button
             :variant="query.tab === 'done' ? 'secondary' : 'ghost'"
             size="sm"
             class="gap-1.5"
@@ -202,6 +259,19 @@ async function confirmClearDone(): Promise<void> {
         </div>
 
         <div class="flex flex-wrap items-center gap-2">
+          <Button
+            v-if="failedTotal > 0"
+            variant="outline"
+            size="sm"
+            class="gap-1.5"
+            type="button"
+            :disabled="retryingAll"
+            @click="retryAllFailed({ source: query.sourceFilter || undefined })"
+          >
+            <LoaderCircle v-if="retryingAll" class="size-3.5 animate-spin" />
+            <RotateCw v-else class="size-3.5" />
+            {{ t('action.retry_all_failed') }}
+          </Button>
           <div
             v-if="query.tab === 'done' && doneTotal > 0"
             class="flex items-center gap-1.5"
@@ -263,6 +333,28 @@ async function confirmClearDone(): Promise<void> {
             </Button>
           </div>
 
+          <Select
+            :model-value="query.sourceFilter || 'all'"
+            @update:model-value="onSourceChange"
+          >
+            <SelectTrigger
+              class="h-8 w-[125px] text-xs"
+              :aria-label="t('source.label')"
+              :title="t('source.label')"
+            >
+              <SelectValue :placeholder="t('source.label')" />
+            </SelectTrigger>
+            <SelectContent position="popper">
+              <SelectItem
+                v-for="option in sourceOptions"
+                :key="option.value"
+                :value="option.value"
+              >
+                {{ option.label }}
+              </SelectItem>
+            </SelectContent>
+          </Select>
+
           <Select :model-value="query.sort" @update:model-value="onSortChange">
             <SelectTrigger
               class="h-8 w-[140px] text-xs"
@@ -308,7 +400,7 @@ async function confirmClearDone(): Promise<void> {
         </div>
       </div>
 
-      <div class="flex flex-wrap items-center gap-1.5">
+      <div v-if="query.tab === 'active' || query.tab === 'done'" class="flex flex-wrap items-center gap-1.5">
         <Button
           v-for="pill in statusPills"
           :key="pill.value"
@@ -330,7 +422,7 @@ async function confirmClearDone(): Promise<void> {
     </div>
 
     <CardContent class="p-0">
-      <div :class="{ 'opacity-60 transition-opacity': query.tab === 'done' && done.loading && done.items.length > 0 }">
+      <div :class="{ 'opacity-60 transition-opacity': query.tab !== 'active' && done.loading && done.items.length > 0 }">
         <template v-if="query.tab === 'active'">
           <TaskTable v-if="filteredActive.length" :tasks="filteredActive" />
           <EmptyState v-else-if="query.search || query.statusFilter !== 'all'" kind="search" />

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, ref } from 'vue'
-import { Ban, Copy } from '@lucide/vue'
+import { Ban, Copy, Pause, Play, RotateCw, TriangleExclamationPoint } from '@lucide/vue'
+import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import {
   Table,
@@ -28,13 +29,18 @@ defineProps<{
   tasks: Task[]
 }>()
 
-const { busyTaskIds, cancelTask, selectTask } = useDownloadStore()
+const { busyTaskIds, cancelTask, pauseTask, resumeTask, retryTask, selectTask } = useDownloadStore()
 
 const copiedId = ref<string | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
 function isActive(task: Task): boolean {
   return task.status === 'downloading' || task.status === 'paused'
+}
+
+function sourceLabel(source?: string): string {
+  const key = source || 'config'
+  return t(`source.${key}`)
 }
 
 async function copyPath(task: Task): Promise<void> {
@@ -68,7 +74,7 @@ onBeforeUnmount(() => {
             <TableHead class="w-[95px]">{{ t('table.eta') }}</TableHead>
             <TableHead class="w-[120px]">{{ t('table.status') }}</TableHead>
             <TableHead class="w-[120px]">{{ t('table.updated') }}</TableHead>
-            <TableHead class="w-[72px] pr-5 text-right">{{ t('chats.col_actions') }}</TableHead>
+            <TableHead class="w-[110px] pr-5 text-right">{{ t('chats.col_actions') }}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -85,7 +91,19 @@ onBeforeUnmount(() => {
                   <div class="truncate text-sm font-medium" :title="task.file_name">
                     {{ task.file_name || '—' }}
                   </div>
-                  <div class="mt-1 flex items-center gap-2">
+                  <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                    <Badge variant="outline" class="h-4 px-1 text-[10px] font-normal">
+                      {{ sourceLabel(task.source) }}
+                    </Badge>
+                    <Badge
+                      v-if="task.ad_notice"
+                      variant="outline"
+                      class="h-4 gap-0.5 border-amber-500/50 px-1 text-[10px] font-normal text-amber-600 dark:text-amber-400"
+                      :title="`${t('drawer.ad_notice')}: score ${task.ad_notice.score}`"
+                    >
+                      <TriangleExclamationPoint class="size-2.5" />
+                      {{ t('badge.ad_notice') }}
+                    </Badge>
                     <span
                       class="shrink-0 rounded bg-muted px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground tabular-nums"
                       :title="task.chat_title || t('table.message')"
@@ -108,6 +126,13 @@ onBeforeUnmount(() => {
                       </span>
                     </Button>
                   </div>
+                  <p
+                    v-if="task.status === 'failed' && task.error"
+                    class="mt-1 truncate text-[11px] text-destructive"
+                    :title="task.error"
+                  >
+                    {{ task.error }}
+                  </p>
                 </div>
               </div>
             </TableCell>
@@ -136,20 +161,61 @@ onBeforeUnmount(() => {
             </TableCell>
 
             <TableCell class="pr-5 text-right">
-              <Button
-                v-if="isActive(task)"
-                variant="ghost"
-                size="icon-sm"
-                type="button"
-                class="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
-                :disabled="!!busyTaskIds[task.id]"
-                :title="t('action.cancel_task')"
-                :aria-label="t('action.cancel_task')"
-                @click.stop="cancelTask(task.id)"
-              >
-                <Ban class="size-3.5" />
-              </Button>
-              <span v-else class="text-xs text-muted-foreground">—</span>
+              <div class="inline-flex items-center justify-end gap-1">
+                <Button
+                  v-if="task.status === 'downloading'"
+                  variant="ghost"
+                  size="icon-sm"
+                  type="button"
+                  :disabled="!!busyTaskIds[task.id]"
+                  :title="t('action.pause_task')"
+                  :aria-label="t('action.pause_task')"
+                  @click.stop="pauseTask(task.id)"
+                >
+                  <Pause class="size-3.5" />
+                </Button>
+                <Button
+                  v-else-if="task.status === 'paused'"
+                  variant="ghost"
+                  size="icon-sm"
+                  type="button"
+                  :disabled="!!busyTaskIds[task.id]"
+                  :title="t('action.resume_task')"
+                  :aria-label="t('action.resume_task')"
+                  @click.stop="resumeTask(task.id)"
+                >
+                  <Play class="size-3.5" />
+                </Button>
+                <Button
+                  v-else-if="task.status === 'failed'"
+                  variant="ghost"
+                  size="icon-sm"
+                  type="button"
+                  :disabled="!!busyTaskIds[task.id]"
+                  :title="t('action.retry_task')"
+                  :aria-label="t('action.retry_task')"
+                  @click.stop="retryTask(task.id)"
+                >
+                  <RotateCw class="size-3.5" />
+                </Button>
+                <Button
+                  v-if="isActive(task)"
+                  variant="ghost"
+                  size="icon-sm"
+                  type="button"
+                  class="text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
+                  :disabled="!!busyTaskIds[task.id]"
+                  :title="t('action.cancel_task')"
+                  :aria-label="t('action.cancel_task')"
+                  @click.stop="cancelTask(task.id)"
+                >
+                  <Ban class="size-3.5" />
+                </Button>
+                <span
+                  v-if="!isActive(task) && task.status !== 'failed'"
+                  class="text-xs text-muted-foreground"
+                >—</span>
+              </div>
             </TableCell>
           </TableRow>
         </TableBody>
@@ -169,9 +235,18 @@ onBeforeUnmount(() => {
           <div class="min-w-0 flex-1">
             <div class="truncate text-sm font-medium">{{ task.file_name || '—' }}</div>
             <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground font-mono tabular-nums">
+              <Badge variant="outline" class="h-4 px-1 text-[10px] font-sans font-normal">
+                {{ sourceLabel(task.source) }}
+              </Badge>
               <span class="whitespace-nowrap">{{ task.chat_id }} : {{ task.message_id }}</span>
               <span class="whitespace-nowrap">{{ formatUpdatedAt(task.updated_at) }}</span>
             </div>
+            <p
+              v-if="task.status === 'failed' && task.error"
+              class="mt-1 truncate text-[11px] text-destructive"
+            >
+              {{ task.error }}
+            </p>
           </div>
           <StatusBadge :status="task.status" />
         </div>
@@ -189,6 +264,39 @@ onBeforeUnmount(() => {
                 · {{ formatDuration(task.eta_seconds) }}
               </template>
             </span>
+            <Button
+              v-if="task.status === 'downloading'"
+              variant="ghost"
+              size="icon-xs"
+              type="button"
+              :disabled="!!busyTaskIds[task.id]"
+              :aria-label="t('action.pause_task')"
+              @click.stop="pauseTask(task.id)"
+            >
+              <Pause class="size-3.5" />
+            </Button>
+            <Button
+              v-else-if="task.status === 'paused'"
+              variant="ghost"
+              size="icon-xs"
+              type="button"
+              :disabled="!!busyTaskIds[task.id]"
+              :aria-label="t('action.resume_task')"
+              @click.stop="resumeTask(task.id)"
+            >
+              <Play class="size-3.5" />
+            </Button>
+            <Button
+              v-else-if="task.status === 'failed'"
+              variant="ghost"
+              size="icon-xs"
+              type="button"
+              :disabled="!!busyTaskIds[task.id]"
+              :aria-label="t('action.retry_task')"
+              @click.stop="retryTask(task.id)"
+            >
+              <RotateCw class="size-3.5" />
+            </Button>
             <Button
               v-if="isActive(task)"
               variant="ghost"

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref } from 'vue'
-import { Ban, Check, Copy } from '@lucide/vue'
+import { Ban, Check, Copy, Pause, Play, RotateCw, TriangleExclamationPoint } from '@lucide/vue'
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import { t } from '../i18n'
 import { useDownloadStore } from '../stores/downloads'
@@ -17,7 +18,7 @@ import ProgressBar from './ProgressBar.vue'
 import SlideDrawer from './SlideDrawer.vue'
 import StatusBadge from './StatusBadge.vue'
 
-const { selectedTask, busyTaskIds, cancelTask, selectTask } = useDownloadStore()
+const { selectedTask, busyTaskIds, cancelTask, pauseTask, resumeTask, retryTask, selectTask } = useDownloadStore()
 
 const copied = ref(false)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
@@ -27,6 +28,11 @@ const isActive = computed(
     selectedTask.value?.status === 'downloading' ||
     selectedTask.value?.status === 'paused',
 )
+
+const isDuplicateSkipped = computed(() => {
+  const reason = (selectedTask.value?.skip_reason || '').toLowerCase()
+  return selectedTask.value?.status === 'skipped' && reason.includes('dup')
+})
 
 const categoryLabel = computed(() =>
   selectedTask.value ? t(`media.${inferMediaCategory(selectedTask.value.file_name)}`) : '—',
@@ -104,7 +110,76 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      <Alert
+        v-if="selectedTask.error"
+        variant="destructive"
+      >
+        <TriangleExclamationPoint class="size-4" />
+        <AlertTitle>{{ t('drawer.error') }}</AlertTitle>
+        <AlertDescription class="break-all font-mono text-xs">
+          {{ selectedTask.error }}
+        </AlertDescription>
+      </Alert>
+
+      <Alert
+        v-if="selectedTask.ad_notice"
+        class="border-amber-500/50 bg-amber-500/5 text-amber-800 dark:text-amber-200"
+      >
+        <TriangleExclamationPoint class="size-4" />
+        <AlertTitle>
+          {{ t('drawer.ad_notice') }} (score: {{ selectedTask.ad_notice.score }})
+        </AlertTitle>
+        <AlertDescription v-if="selectedTask.ad_notice.rules?.length" class="space-y-1 text-xs">
+          <div
+            v-for="(rule, idx) in selectedTask.ad_notice.rules"
+            :key="idx"
+            class="font-mono"
+          >
+            {{ rule.rule }}<span v-if="rule.detail">: {{ rule.detail }}</span>
+          </div>
+        </AlertDescription>
+      </Alert>
+
       <dl class="divide-y rounded-lg border text-sm">
+        <div class="flex items-center justify-between gap-4 px-4 py-2.5">
+          <dt class="text-muted-foreground">{{ t('source.label') }}</dt>
+          <dd class="font-medium">{{ t(`source.${selectedTask.source || 'config'}`) }}</dd>
+        </div>
+        <div
+          v-if="selectedTask.media_group_id"
+          class="flex items-center justify-between gap-4 px-4 py-2.5"
+        >
+          <dt class="text-muted-foreground">{{ t('drawer.media_group_id') }}</dt>
+          <dd class="font-mono text-xs tabular-nums">{{ selectedTask.media_group_id }}</dd>
+        </div>
+        <div
+          v-if="selectedTask.skip_reason"
+          class="flex items-center justify-between gap-4 px-4 py-2.5"
+        >
+          <dt class="text-muted-foreground">{{ t('drawer.skip_reason') }}</dt>
+          <dd class="font-mono text-xs">{{ selectedTask.skip_reason }}</dd>
+        </div>
+        <div
+          v-if="selectedTask.paused_by"
+          class="flex items-center justify-between gap-4 px-4 py-2.5"
+        >
+          <dt class="text-muted-foreground">{{ t('drawer.paused_by') }}</dt>
+          <dd class="font-mono text-xs">{{ selectedTask.paused_by }}</dd>
+        </div>
+        <div
+          v-if="selectedTask.resume_bytes"
+          class="flex items-center justify-between gap-4 px-4 py-2.5"
+        >
+          <dt class="text-muted-foreground">{{ t('drawer.resume_bytes') }}</dt>
+          <dd class="font-mono text-xs tabular-nums">{{ formatBytes(selectedTask.resume_bytes) }}</dd>
+        </div>
+        <div
+          v-if="selectedTask.retry_count"
+          class="flex items-center justify-between gap-4 px-4 py-2.5"
+        >
+          <dt class="text-muted-foreground">{{ t('drawer.retry_count') }}</dt>
+          <dd class="font-mono text-xs tabular-nums">{{ selectedTask.retry_count }}</dd>
+        </div>
         <div class="flex items-center justify-between gap-4 px-4 py-2.5">
           <dt class="text-muted-foreground">{{ t('drawer.media_type') }}</dt>
           <dd class="font-medium">{{ categoryLabel }}</dd>
@@ -155,7 +230,7 @@ onBeforeUnmount(() => {
     </div>
 
     <template #footer>
-      <div v-if="selectedTask" class="flex items-center justify-between gap-2">
+      <div v-if="selectedTask" class="flex flex-wrap items-center justify-between gap-2">
         <Button
           variant="outline"
           size="sm"
@@ -169,18 +244,68 @@ onBeforeUnmount(() => {
           {{ copied ? t('table.copied') : t('table.copy') }}
         </Button>
 
-        <Button
-          v-if="isActive"
-          variant="destructive"
-          size="sm"
-          type="button"
-          class="gap-1.5"
-          :disabled="!!busyTaskIds[selectedTask.id]"
-          @click="handleCancel"
-        >
-          <Ban class="size-4" />
-          {{ t('action.cancel_task') }}
-        </Button>
+        <div class="flex items-center gap-2">
+          <Button
+            v-if="selectedTask.status === 'downloading'"
+            variant="outline"
+            size="sm"
+            type="button"
+            class="gap-1.5"
+            :disabled="!!busyTaskIds[selectedTask.id]"
+            @click="pauseTask(selectedTask.id)"
+          >
+            <Pause class="size-4" />
+            {{ t('action.pause_task') }}
+          </Button>
+          <Button
+            v-else-if="selectedTask.status === 'paused'"
+            variant="outline"
+            size="sm"
+            type="button"
+            class="gap-1.5"
+            :disabled="!!busyTaskIds[selectedTask.id]"
+            @click="resumeTask(selectedTask.id)"
+          >
+            <Play class="size-4" />
+            {{ t('action.resume_task') }}
+          </Button>
+          <Button
+            v-else-if="selectedTask.status === 'failed'"
+            variant="default"
+            size="sm"
+            type="button"
+            class="gap-1.5"
+            :disabled="!!busyTaskIds[selectedTask.id]"
+            @click="retryTask(selectedTask.id)"
+          >
+            <RotateCw class="size-4" />
+            {{ t('action.retry_task') }}
+          </Button>
+          <Button
+            v-else-if="isDuplicateSkipped"
+            variant="outline"
+            size="sm"
+            type="button"
+            class="gap-1.5"
+            :disabled="!!busyTaskIds[selectedTask.id]"
+            @click="retryTask(selectedTask.id, true)"
+          >
+            <RotateCw class="size-4" />
+            {{ t('action.force_redownload') }}
+          </Button>
+          <Button
+            v-if="isActive"
+            variant="destructive"
+            size="sm"
+            type="button"
+            class="gap-1.5"
+            :disabled="!!busyTaskIds[selectedTask.id]"
+            @click="handleCancel"
+          >
+            <Ban class="size-4" />
+            {{ t('action.cancel_task') }}
+          </Button>
+        </div>
       </div>
     </template>
   </SlideDrawer>

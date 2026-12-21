@@ -143,9 +143,10 @@ async function request<T>(
 }
 
 export interface DownloadQuery {
-  tab?: 'active' | 'done' | 'all'
+  tab?: 'active' | 'paused' | 'failed' | 'done' | 'all'
   q?: string
   status?: string
+  source?: string
   page?: number
   page_size?: number
   sort?: string
@@ -180,6 +181,7 @@ export function getDownloads(params: DownloadQuery): Promise<TaskListResponse> {
   if (params.tab) search.set('tab', params.tab)
   if (params.q) search.set('q', params.q)
   if (params.status) search.set('status', params.status)
+  if (params.source) search.set('source', params.source)
   if (params.page) search.set('page', String(params.page))
   if (params.page_size) search.set('page_size', String(params.page_size))
   if (params.sort) search.set('sort', params.sort)
@@ -261,6 +263,44 @@ export function cancelDownload(taskId: string): Promise<Summary> {
   return request<Summary>(`/api/v1/downloads/${encodeURIComponent(taskId)}/cancel`, {
     method: 'POST',
     body: JSON.stringify({}),
+  })
+}
+
+export function pauseDownload(taskId: string): Promise<Summary> {
+  return request<Summary>(`/api/v1/downloads/${encodeURIComponent(taskId)}/pause`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
+}
+
+export function resumeDownload(taskId: string, force = false): Promise<Summary> {
+  return request<Summary>(`/api/v1/downloads/${encodeURIComponent(taskId)}/resume`, {
+    method: 'POST',
+    body: JSON.stringify({ force }),
+  })
+}
+
+export function retryDownload(taskId: string, force = false): Promise<Summary> {
+  return request<Summary>(`/api/v1/downloads/${encodeURIComponent(taskId)}/retry`, {
+    method: 'POST',
+    body: JSON.stringify({ force }),
+  })
+}
+
+export function retryAllFailedDownloads(payload?: {
+  chat_id?: string | number
+  source?: string
+  media_group_id?: string
+  force?: boolean
+}): Promise<{
+  retried: number
+  failed: number
+  errors: Array<{ key: string; reason: string }>
+  summary: Summary
+}> {
+  return request('/api/v1/downloads/retry-failed', {
+    method: 'POST',
+    body: JSON.stringify(payload ?? {}),
   })
 }
 

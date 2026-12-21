@@ -24,8 +24,9 @@ export type ConnectionState =
   | 'polling'
 
 export interface QueryState {
-  tab: 'active' | 'done'
+  tab: 'active' | 'paused' | 'failed' | 'done'
   statusFilter: 'all' | TaskStatus
+  sourceFilter: string
   search: string
   sort: string
   order: 'asc' | 'desc'
@@ -50,6 +51,7 @@ export const speedSamples = ref<SpeedSample[]>([])
 export const selectedTask = ref<Task | null>(null)
 export const busyTaskIds = reactive<Record<string, boolean>>({})
 export const clearingDone = ref(false)
+export const retryingAll = ref(false)
 export const connection = ref<ConnectionState>('idle')
 export const error = ref('')
 export const loginError = ref('')
@@ -59,6 +61,7 @@ export const busyControl = ref(false)
 export const query = reactive<QueryState>({
   tab: 'active',
   statusFilter: 'all',
+  sourceFilter: '',
   search: '',
   sort: 'updated_at',
   order: 'desc',
@@ -86,6 +89,9 @@ let receivedSnapshot = false
 export const filteredActive = computed(() => {
   const filtered = activeTasks.value.filter((task) => {
     if (query.statusFilter !== 'all' && task.status !== query.statusFilter) {
+      return false
+    }
+    if (query.sourceFilter && (task.source || 'config') !== query.sourceFilter) {
       return false
     }
     return matchesQuery(task, query.search)
@@ -166,8 +172,8 @@ function startPolling(): void {
       if (connection.value !== 'connected') {
         connection.value = 'polling'
       }
-      const sig = `${nextSummary.completed_count}:${nextSummary.failed_count}:${nextSummary.skipped_count}`
-      if (lastDoneSignature && sig !== lastDoneSignature && query.tab === 'done') {
+      const sig = `${nextSummary.paused_count ?? 0}:${nextSummary.completed_count}:${nextSummary.failed_count}:${nextSummary.skipped_count}`
+      if (lastDoneSignature && sig !== lastDoneSignature && query.tab !== 'active') {
         void loadDone()
       }
       lastDoneSignature = sig
@@ -189,8 +195,8 @@ function handleSnapshot(snapshot: LiveSnapshot): void {
   syncSelectedTask()
   connection.value = 'connected'
 
-  const signature = `${snapshot.summary.completed_count}:${snapshot.summary.failed_count}:${snapshot.summary.skipped_count}`
-  if (lastDoneSignature && signature !== lastDoneSignature && query.tab === 'done') {
+  const signature = `${snapshot.summary.paused_count ?? 0}:${snapshot.summary.completed_count}:${snapshot.summary.failed_count}:${snapshot.summary.skipped_count}`
+  if (lastDoneSignature && signature !== lastDoneSignature && query.tab !== 'active') {
     void loadDone()
   }
   lastDoneSignature = signature
@@ -256,6 +262,7 @@ function resetData(): void {
   busyControl.value = false
   query.tab = 'active'
   query.statusFilter = 'all'
+  query.sourceFilter = ''
   query.search = ''
   query.sort = 'updated_at'
   query.order = 'desc'
@@ -433,9 +440,10 @@ export async function loadDone(resetPage = false): Promise<void> {
   done.error = ''
   try {
     const result: TaskListResponse = await api.getDownloads({
-      tab: 'done',
+      tab: query.tab === 'active' ? 'done' : query.tab,
       q: query.search.trim(),
       status: query.statusFilter !== 'all' ? query.statusFilter : undefined,
+      source: query.sourceFilter || undefined,
       page: query.page,
       page_size: query.pageSize,
       sort: query.sort,
@@ -460,13 +468,129 @@ export async function loadDone(resetPage = false): Promise<void> {
   }
 }
 
-export function setTab(tab: 'active' | 'done'): void {
+export function setTab(tab: 'active' | 'paused' | 'failed' | 'done'): void {
   if (query.tab === tab) return
   query.tab = tab
   query.statusFilter = 'all'
   query.page = 1
-  if (tab === 'done') {
+  if (tab !== 'active') {
     void loadDone()
+  }
+}
+
+export async function pauseTask(taskId: string): Promise<boolean> {
+  if (busyTaskIds[taskId]) return false
+  const currentSession = sessionVersion
+  busyTaskIds[taskId] = true
+  error.value = ''
+  try {
+    const nextSummary = await api.pauseDownload(taskId)
+    if (currentSession !== sessionVersion) return false
+    summary.value = nextSummary
+    syncSpeedHistory(nextSummary)
+    activeTasks.value = activeTasks.value.map((item) =>
+      item.id === taskId
+        ? { ...item, status: 'paused', speed_bps: 0, eta_seconds: null, paused_by: 'task' }
+        : item,
+    )
+    if (selectedTask.value?.id === taskId) {
+      selectedTask.value = {
+        ...selectedTask.value,
+        status: 'paused',
+        speed_bps: 0,
+        eta_seconds: null,
+        paused_by: 'task',
+      }
+    }
+    if (query.tab !== 'active') void loadDone()
+    return true
+  } catch (err) {
+    if (currentSession !== sessionVersion) return false
+    if (!(err instanceof ApiError && err.status === 401)) {
+      error.value = errorKeyFor(err, 'error.control')
+    }
+    return false
+  } finally {
+    delete busyTaskIds[taskId]
+  }
+}
+
+export async function resumeTask(taskId: string, force = false): Promise<boolean> {
+  if (busyTaskIds[taskId]) return false
+  const currentSession = sessionVersion
+  busyTaskIds[taskId] = true
+  error.value = ''
+  try {
+    const nextSummary = await api.resumeDownload(taskId, force)
+    if (currentSession !== sessionVersion) return false
+    summary.value = nextSummary
+    syncSpeedHistory(nextSummary)
+    activeTasks.value = activeTasks.value.map((item) =>
+      item.id === taskId ? { ...item, status: 'downloading', paused_by: '' } : item,
+    )
+    if (selectedTask.value?.id === taskId) {
+      selectedTask.value = { ...selectedTask.value, status: 'downloading', paused_by: '' }
+    }
+    if (query.tab !== 'active') void loadDone()
+    return true
+  } catch (err) {
+    if (currentSession !== sessionVersion) return false
+    if (!(err instanceof ApiError && err.status === 401)) {
+      error.value = errorKeyFor(err, 'error.control')
+    }
+    return false
+  } finally {
+    delete busyTaskIds[taskId]
+  }
+}
+
+export async function retryTask(taskId: string, force = false): Promise<boolean> {
+  if (busyTaskIds[taskId]) return false
+  const currentSession = sessionVersion
+  busyTaskIds[taskId] = true
+  error.value = ''
+  try {
+    const nextSummary = await api.retryDownload(taskId, force)
+    if (currentSession !== sessionVersion) return false
+    summary.value = nextSummary
+    syncSpeedHistory(nextSummary)
+    if (query.tab !== 'active') void loadDone()
+    return true
+  } catch (err) {
+    if (currentSession !== sessionVersion) return false
+    if (!(err instanceof ApiError && err.status === 401)) {
+      error.value = errorKeyFor(err, 'error.control')
+    }
+    return false
+  } finally {
+    delete busyTaskIds[taskId]
+  }
+}
+
+export async function retryAllFailed(opts?: {
+  source?: string
+  media_group_id?: string
+  force?: boolean
+}): Promise<boolean> {
+  if (retryingAll.value) return false
+  const currentSession = sessionVersion
+  retryingAll.value = true
+  error.value = ''
+  try {
+    const result = await api.retryAllFailedDownloads(opts)
+    if (currentSession !== sessionVersion) return false
+    summary.value = result.summary
+    syncSpeedHistory(result.summary)
+    if (query.tab !== 'active') void loadDone()
+    return true
+  } catch (err) {
+    if (currentSession !== sessionVersion) return false
+    if (!(err instanceof ApiError && err.status === 401)) {
+      error.value = errorKeyFor(err, 'error.control')
+    }
+    return false
+  } finally {
+    retryingAll.value = false
   }
 }
 
@@ -489,7 +613,7 @@ export async function cancelTask(taskId: string): Promise<boolean> {
         eta_seconds: null,
       }
     }
-    if (query.tab === 'done') {
+    if (query.tab !== 'active') {
       void loadDone()
     }
     return true
@@ -545,7 +669,7 @@ export function selectTask(task: Task | null): void {
 export async function refresh(): Promise<void> {
   const currentSession = sessionVersion
   error.value = ''
-  if (query.tab === 'done') {
+  if (query.tab !== 'active') {
     await loadDone()
     return
   }
@@ -592,6 +716,7 @@ export function useDownloadStore() {
     selectedTask,
     busyTaskIds,
     clearingDone,
+    retryingAll,
     connection,
     error,
     loginError,
@@ -605,6 +730,10 @@ export function useDownloadStore() {
     logout,
     stopLive,
     toggleControl,
+    pauseTask,
+    resumeTask,
+    retryTask,
+    retryAllFailed,
     cancelTask,
     clearDone,
     selectTask,

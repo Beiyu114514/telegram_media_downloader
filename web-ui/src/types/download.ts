@@ -24,6 +24,17 @@ export interface BotCounts {
   listen_count: number
 }
 
+export interface AdNoticeRule {
+  rule: string
+  weight?: number
+  detail?: string
+}
+
+export interface AdNotice {
+  score: number
+  rules?: AdNoticeRule[]
+}
+
 export interface Task {
   id: string
   chat_id: string
@@ -34,10 +45,20 @@ export interface Task {
   save_path: string
   total_bytes: number
   downloaded_bytes: number
+  resume_bytes?: number
   progress: number
   speed_bps: number
   eta_seconds: number | null
   status: TaskStatus
+  source?: string
+  media_group_id?: string
+  file_unique_id?: string
+  error?: string
+  skip_reason?: string
+  retry_count?: number
+  paused_by?: string
+  ad_notice?: AdNotice | null
+  can_retry?: boolean
   started_at: number | null
   updated_at: number | null
 }
@@ -48,6 +69,7 @@ export interface Summary {
   speed_bps: number
   speed_history?: SpeedSample[]
   active_count: number
+  paused_count?: number
   completed_count: number
   failed_count: number
   skipped_count: number
