@@ -86,16 +86,16 @@ onBeforeUnmount(() => {
   <div>
     <!-- Desktop table (mount only one layout to halve DOM nodes) -->
     <div v-if="isDesktop">
-      <Table>
+      <Table class="w-full table-fixed">
         <TableHeader>
           <TableRow class="bg-muted/40 hover:bg-muted/40">
-            <TableHead class="min-w-[260px] pl-5">{{ t('table.file') }}</TableHead>
-            <TableHead class="w-[210px]">{{ t('table.progress') }}</TableHead>
-            <TableHead class="w-[105px]">{{ t('table.speed') }}</TableHead>
-            <TableHead class="w-[95px]">{{ t('table.eta') }}</TableHead>
-            <TableHead class="w-[120px]">{{ t('table.status') }}</TableHead>
-            <TableHead class="w-[120px]">{{ t('table.updated') }}</TableHead>
-            <TableHead class="w-[110px] pr-5 text-right">{{ t('chats.col_actions') }}</TableHead>
+            <TableHead class="pl-5">{{ t('table.file') }}</TableHead>
+            <TableHead class="w-[185px]">{{ t('table.progress') }}</TableHead>
+            <TableHead class="w-[95px]">{{ t('table.speed') }}</TableHead>
+            <TableHead class="w-[82px]">{{ t('table.eta') }}</TableHead>
+            <TableHead class="w-[100px]">{{ t('table.status') }}</TableHead>
+            <TableHead class="w-[106px]">{{ t('table.updated') }}</TableHead>
+            <TableHead class="w-[88px] pr-5 text-right">{{ t('chats.col_actions') }}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -105,14 +105,14 @@ onBeforeUnmount(() => {
             class="cursor-pointer transition-colors hover:bg-muted/40"
             @click="selectTask(task)"
           >
-            <TableCell class="pl-5">
-              <div class="flex items-start gap-3">
-                <MediaIcon :file-name="task.file_name" class="mt-0.5" />
-                <div class="min-w-0 flex-1">
+            <TableCell class="max-w-0 pl-5">
+              <div class="flex min-w-0 items-start gap-3">
+                <MediaIcon :file-name="task.file_name" class="mt-0.5 shrink-0" />
+                <div class="min-w-0 flex-1 overflow-hidden">
                   <div class="truncate text-sm font-medium" :title="task.file_name">
                     {{ task.file_name || '—' }}
                   </div>
-                  <div class="mt-1 flex flex-wrap items-center gap-1.5">
+                  <div class="mt-1 flex min-w-0 flex-wrap items-center gap-1.5">
                     <Badge variant="outline" class="h-4 px-1 text-[10px] font-normal">
                       {{ sourceLabel(task.source) }}
                     </Badge>
@@ -134,15 +134,15 @@ onBeforeUnmount(() => {
                     <Button
                       variant="ghost"
                       size="xs"
-                      class="h-5 min-w-0 gap-1 px-1 font-mono text-[10px] font-normal text-muted-foreground"
+                      class="h-5 max-w-full min-w-0 gap-1 overflow-hidden px-1 font-mono text-[10px] font-normal text-muted-foreground"
                       type="button"
                       :disabled="!task.save_path"
                       :title="`${copiedId === task.id ? t('table.copied') : t('table.copy')}: ${task.save_path}`"
                       :aria-label="`${copiedId === task.id ? t('table.copied') : t('table.copy')}: ${task.save_path}`"
                       @click.stop="copyPath(task)"
                     >
-                      <Copy class="size-3" />
-                      <span class="max-w-[200px] truncate">
+                      <Copy class="size-3 shrink-0" />
+                      <span class="truncate">
                         {{ copiedId === task.id ? t('table.copied') : task.save_path || '—' }}
                       </span>
                     </Button>
@@ -258,6 +258,14 @@ onBeforeUnmount(() => {
             <div class="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-muted-foreground font-mono tabular-nums">
               <Badge variant="outline" class="h-4 px-1 text-[10px] font-sans font-normal">
                 {{ sourceLabel(task.source) }}
+              </Badge>
+              <Badge
+                v-if="task.ad_notice"
+                variant="outline"
+                class="h-4 gap-0.5 border-amber-500/50 px-1 font-sans text-[10px] font-normal text-amber-600 dark:text-amber-400"
+              >
+                <TriangleExclamationPoint class="size-2.5" />
+                {{ t('badge.ad_notice') }}
               </Badge>
               <span class="whitespace-nowrap">{{ task.chat_id }} : {{ task.message_id }}</span>
               <span class="whitespace-nowrap">{{ formatUpdatedAt(task.updated_at) }}</span>

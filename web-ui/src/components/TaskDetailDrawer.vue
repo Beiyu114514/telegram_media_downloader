@@ -142,51 +142,51 @@ onBeforeUnmount(() => {
 
       <dl class="divide-y rounded-lg border text-sm">
         <div class="flex items-center justify-between gap-4 px-4 py-2.5">
-          <dt class="text-muted-foreground">{{ t('source.label') }}</dt>
-          <dd class="font-medium">{{ t(`source.${selectedTask.source || 'config'}`) }}</dd>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('source.label') }}</dt>
+          <dd class="min-w-0 text-right font-medium">{{ t(`source.${selectedTask.source || 'config'}`) }}</dd>
         </div>
         <div
           v-if="selectedTask.media_group_id"
           class="flex items-center justify-between gap-4 px-4 py-2.5"
         >
-          <dt class="text-muted-foreground">{{ t('drawer.media_group_id') }}</dt>
-          <dd class="font-mono text-xs tabular-nums">{{ selectedTask.media_group_id }}</dd>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.media_group_id') }}</dt>
+          <dd class="min-w-0 truncate font-mono text-xs tabular-nums">{{ selectedTask.media_group_id }}</dd>
         </div>
         <div
           v-if="selectedTask.skip_reason"
           class="flex items-center justify-between gap-4 px-4 py-2.5"
         >
-          <dt class="text-muted-foreground">{{ t('drawer.skip_reason') }}</dt>
-          <dd class="font-mono text-xs">{{ selectedTask.skip_reason }}</dd>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.skip_reason') }}</dt>
+          <dd class="min-w-0 truncate font-mono text-xs">{{ selectedTask.skip_reason }}</dd>
         </div>
         <div
           v-if="selectedTask.paused_by"
           class="flex items-center justify-between gap-4 px-4 py-2.5"
         >
-          <dt class="text-muted-foreground">{{ t('drawer.paused_by') }}</dt>
-          <dd class="font-mono text-xs">{{ selectedTask.paused_by }}</dd>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.paused_by') }}</dt>
+          <dd class="min-w-0 truncate font-mono text-xs">{{ selectedTask.paused_by }}</dd>
         </div>
         <div
           v-if="selectedTask.resume_bytes"
           class="flex items-center justify-between gap-4 px-4 py-2.5"
         >
-          <dt class="text-muted-foreground">{{ t('drawer.resume_bytes') }}</dt>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.resume_bytes') }}</dt>
           <dd class="font-mono text-xs tabular-nums">{{ formatBytes(selectedTask.resume_bytes) }}</dd>
         </div>
         <div
           v-if="selectedTask.retry_count"
           class="flex items-center justify-between gap-4 px-4 py-2.5"
         >
-          <dt class="text-muted-foreground">{{ t('drawer.retry_count') }}</dt>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.retry_count') }}</dt>
           <dd class="font-mono text-xs tabular-nums">{{ selectedTask.retry_count }}</dd>
         </div>
         <div class="flex items-center justify-between gap-4 px-4 py-2.5">
-          <dt class="text-muted-foreground">{{ t('drawer.media_type') }}</dt>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.media_type') }}</dt>
           <dd class="font-medium">{{ categoryLabel }}</dd>
         </div>
         <div class="flex items-center justify-between gap-4 px-4 py-2.5">
-          <dt class="text-muted-foreground">{{ t('drawer.chat') }}</dt>
-          <dd class="truncate font-mono text-xs">
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.chat') }}</dt>
+          <dd class="min-w-0 truncate text-right font-mono text-xs">
             {{
               selectedTask.chat_title
                 ? `${selectedTask.chat_title} (${selectedTask.chat_id})`
@@ -195,24 +195,24 @@ onBeforeUnmount(() => {
           </dd>
         </div>
         <div class="flex items-center justify-between gap-4 px-4 py-2.5">
-          <dt class="text-muted-foreground">{{ t('drawer.message_id') }}</dt>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.message_id') }}</dt>
           <dd class="font-mono text-xs tabular-nums">{{ selectedTask.message_id }}</dd>
         </div>
         <div
           v-if="selectedTask.task_id !== null && selectedTask.task_id !== undefined"
           class="flex items-center justify-between gap-4 px-4 py-2.5"
         >
-          <dt class="text-muted-foreground">{{ t('drawer.task_id') }}</dt>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.task_id') }}</dt>
           <dd class="font-mono text-xs tabular-nums">#{{ selectedTask.task_id }}</dd>
         </div>
         <div class="flex items-center justify-between gap-4 px-4 py-2.5">
-          <dt class="text-muted-foreground">{{ t('drawer.started_at') }}</dt>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.started_at') }}</dt>
           <dd class="font-mono text-xs tabular-nums">
             {{ formatUpdatedAt(selectedTask.started_at) }}
           </dd>
         </div>
         <div class="flex items-center justify-between gap-4 px-4 py-2.5">
-          <dt class="text-muted-foreground">{{ t('drawer.updated_at') }}</dt>
+          <dt class="shrink-0 whitespace-nowrap text-muted-foreground">{{ t('drawer.updated_at') }}</dt>
           <dd class="font-mono text-xs tabular-nums">
             {{ formatUpdatedAt(selectedTask.updated_at) }}
           </dd>

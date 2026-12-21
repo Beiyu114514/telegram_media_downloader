@@ -265,12 +265,12 @@ async function submitJob(): Promise<void> {
             placeholder="#design, #tutorial"
           />
         </div>
-        <div class="grid gap-2">
+        <div class="grid min-w-0 gap-2">
           <Label for="pull-tag-mode">{{ t('sync.tag_mode') }}</Label>
           <select
             id="pull-tag-mode"
             v-model="form.tag_mode"
-            class="h-9 rounded-md border bg-background px-3 text-sm"
+            class="h-9 w-full min-w-0 rounded-md border bg-background px-3 text-sm"
           >
             <option value="any">{{ t('sync.tag_any') }}</option>
             <option value="all">{{ t('sync.tag_all') }}</option>
@@ -315,12 +315,12 @@ async function submitJob(): Promise<void> {
           <Label for="pull-max-mb">{{ t('sync.max_size_mb') }}</Label>
           <Input id="pull-max-mb" v-model="form.max_size_mb" type="number" min="0" step="1" class="font-mono" />
         </div>
-        <div class="grid gap-2">
+        <div class="grid min-w-0 gap-2">
           <Label for="pull-ad-mode">{{ t('sync.ad_mode') }}</Label>
           <select
             id="pull-ad-mode"
             v-model="form.ad_mode"
-            class="h-9 rounded-md border bg-background px-3 text-sm"
+            class="h-9 w-full min-w-0 rounded-md border bg-background px-3 text-sm"
           >
             <option value="balanced">balanced (≥4)</option>
             <option value="lenient">lenient (≥6)</option>
@@ -370,10 +370,10 @@ async function submitJob(): Promise<void> {
               #{{ sample.message_id }} {{ sample.file_name || sample.category }}
             </span>
             <Badge
-              :variant="sample.verdict === 'matched' ? 'secondary' : 'outline'"
+              :variant="sample.verdict === 'matched' || sample.verdict === 'download' ? 'secondary' : 'outline'"
               class="shrink-0 text-[10px]"
             >
-              {{ sample.verdict === 'matched' ? sample.extension || 'ok' : sample.skip_reason }}
+              {{ sample.verdict === 'matched' || sample.verdict === 'download' ? sample.extension || 'ok' : sample.skip_reason || sample.verdict || 'skip' }}
             </Badge>
           </div>
         </div>

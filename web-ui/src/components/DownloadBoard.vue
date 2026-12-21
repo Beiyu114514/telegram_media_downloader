@@ -192,7 +192,7 @@ async function confirmClearDone(): Promise<void> {
     <div class="flex flex-col gap-3 border-b px-4 py-4 sm:px-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div
-          class="inline-flex w-fit flex-wrap items-center gap-1 rounded-lg bg-muted p-1 text-muted-foreground"
+          class="inline-flex w-full flex-wrap items-center gap-1 rounded-lg bg-muted p-1 text-muted-foreground sm:w-fit"
           role="group"
           :aria-label="`${t('tabs.active')} / ${t('tabs.queued')} / ${t('tabs.done')}`"
         >
@@ -351,70 +351,74 @@ async function confirmClearDone(): Promise<void> {
             </Button>
           </div>
 
-          <Select
-            :model-value="query.sourceFilter || 'all'"
-            @update:model-value="onSourceChange"
-          >
-            <SelectTrigger
-              class="h-8 w-[125px] text-xs"
-              :aria-label="t('source.label')"
-              :title="t('source.label')"
+          <div class="flex w-full items-center gap-2 sm:w-auto">
+            <Select
+              :model-value="query.sourceFilter || 'all'"
+              @update:model-value="onSourceChange"
             >
-              <SelectValue :placeholder="t('source.label')" />
-            </SelectTrigger>
-            <SelectContent position="popper">
-              <SelectItem
-                v-for="option in sourceOptions"
-                :key="option.value"
-                :value="option.value"
+              <SelectTrigger
+                class="h-8 min-w-0 flex-1 text-xs sm:w-[125px] sm:flex-none"
+                :aria-label="t('source.label')"
+                :title="t('source.label')"
               >
-                {{ option.label }}
-              </SelectItem>
-            </SelectContent>
-          </Select>
+                <SelectValue :placeholder="t('source.label')" />
+              </SelectTrigger>
+              <SelectContent position="popper">
+                <SelectItem
+                  v-for="option in sourceOptions"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </SelectItem>
+              </SelectContent>
+            </Select>
 
-          <Select :model-value="query.sort" @update:model-value="onSortChange">
-            <SelectTrigger
-              class="h-8 w-[140px] text-xs"
-              :aria-label="t('toolbar.sort')"
-              :title="t('toolbar.sort')"
+            <Select :model-value="query.sort" @update:model-value="onSortChange">
+              <SelectTrigger
+                class="h-8 min-w-0 flex-1 text-xs sm:w-[140px] sm:flex-none"
+                :aria-label="t('toolbar.sort')"
+                :title="t('toolbar.sort')"
+              >
+                <SelectValue :placeholder="t('toolbar.sort')" />
+              </SelectTrigger>
+              <SelectContent position="popper">
+                <SelectItem
+                  v-for="option in sortOptions"
+                  :key="option.value"
+                  :value="option.value"
+                >
+                  {{ option.label }}
+                </SelectItem>
+              </SelectContent>
+            </Select>
+
+            <Button
+              variant="outline"
+              size="icon-sm"
+              type="button"
+              class="shrink-0"
+              :title="query.order === 'asc' ? t('toolbar.order_asc') : t('toolbar.order_desc')"
+              :aria-label="query.order === 'asc' ? t('toolbar.order_asc') : t('toolbar.order_desc')"
+              @click="toggleOrder"
             >
-              <SelectValue :placeholder="t('toolbar.sort')" />
-            </SelectTrigger>
-            <SelectContent position="popper">
-              <SelectItem
-                v-for="option in sortOptions"
-                :key="option.value"
-                :value="option.value"
-              >
-                {{ option.label }}
-              </SelectItem>
-            </SelectContent>
-          </Select>
+              <ArrowUpNarrowWide v-if="query.order === 'asc'" class="size-4" />
+              <ArrowDownWideNarrow v-else class="size-4" />
+            </Button>
 
-          <Button
-            variant="outline"
-            size="icon-sm"
-            type="button"
-            :title="query.order === 'asc' ? t('toolbar.order_asc') : t('toolbar.order_desc')"
-            :aria-label="query.order === 'asc' ? t('toolbar.order_asc') : t('toolbar.order_desc')"
-            @click="toggleOrder"
-          >
-            <ArrowUpNarrowWide v-if="query.order === 'asc'" class="size-4" />
-            <ArrowDownWideNarrow v-else class="size-4" />
-          </Button>
-
-          <Button
-            variant="outline"
-            size="icon-sm"
-            type="button"
-            :disabled="loading"
-            :title="t('toolbar.refresh')"
-            :aria-label="t('toolbar.refresh')"
-            @click="doRefresh"
-          >
-            <RefreshCw class="size-4" :class="{ 'animate-spin': loading }" />
-          </Button>
+            <Button
+              variant="outline"
+              size="icon-sm"
+              type="button"
+              class="shrink-0"
+              :disabled="loading"
+              :title="t('toolbar.refresh')"
+              :aria-label="t('toolbar.refresh')"
+              @click="doRefresh"
+            >
+              <RefreshCw class="size-4" :class="{ 'animate-spin': loading }" />
+            </Button>
+          </div>
         </div>
       </div>
 
@@ -452,24 +456,27 @@ async function confirmClearDone(): Promise<void> {
           <EmptyState v-else-if="query.search || query.statusFilter !== 'all'" kind="search" />
           <EmptyState v-else kind="active" />
 
-          <div v-if="activeTotalPages > 1" class="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3">
+          <div v-if="activeTotalPages > 1" class="flex flex-nowrap items-center justify-between gap-2 border-t px-4 py-3 sm:px-5">
             <Button
               variant="outline"
               size="sm"
               type="button"
+              class="shrink-0"
               :disabled="query.page <= 1"
               @click="goToPage(query.page - 1)"
             >
               <ChevronLeft class="size-4" />
               {{ t('pagination.prev') }}
             </Button>
-            <span class="text-xs tabular-nums text-muted-foreground">
-              {{ t('pagination.info', { page: query.page, pages: activeTotalPages, total: filteredActive.length }) }}
+            <span class="truncate text-center text-xs tabular-nums text-muted-foreground">
+              <span class="sm:hidden">{{ query.page }} / {{ activeTotalPages }}</span>
+              <span class="hidden sm:inline">{{ t('pagination.info', { page: query.page, pages: activeTotalPages, total: filteredActive.length }) }}</span>
             </span>
             <Button
               variant="outline"
               size="sm"
               type="button"
+              class="shrink-0"
               :disabled="query.page >= activeTotalPages"
               @click="goToPage(query.page + 1)"
             >
@@ -498,24 +505,27 @@ async function confirmClearDone(): Promise<void> {
             <AlertDescription>{{ t(done.error) }}</AlertDescription>
           </Alert>
 
-          <div v-if="done.totalPages > 1" class="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3">
+          <div v-if="done.totalPages > 1" class="flex flex-nowrap items-center justify-between gap-2 border-t px-4 py-3 sm:px-5">
             <Button
               variant="outline"
               size="sm"
               type="button"
+              class="shrink-0"
               :disabled="query.page <= 1 || done.loading"
               @click="goToPage(query.page - 1)"
             >
               <ChevronLeft class="size-4" />
               {{ t('pagination.prev') }}
             </Button>
-            <span class="text-xs tabular-nums text-muted-foreground">
-              {{ t('pagination.info', { page: query.page, pages: done.totalPages, total: done.total }) }}
+            <span class="truncate text-center text-xs tabular-nums text-muted-foreground">
+              <span class="sm:hidden">{{ query.page }} / {{ done.totalPages }}</span>
+              <span class="hidden sm:inline">{{ t('pagination.info', { page: query.page, pages: done.totalPages, total: done.total }) }}</span>
             </span>
             <Button
               variant="outline"
               size="sm"
               type="button"
+              class="shrink-0"
               :disabled="query.page >= done.totalPages || done.loading"
               @click="goToPage(query.page + 1)"
             >

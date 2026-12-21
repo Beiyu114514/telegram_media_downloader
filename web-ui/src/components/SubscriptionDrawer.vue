@@ -289,12 +289,12 @@ async function save(): Promise<void> {
           <Label for="sub-name">{{ t('sync.sub_name') }}</Label>
           <Input id="sub-name" v-model="form.name" placeholder="Design Channel" />
         </div>
-        <div class="grid gap-2">
+        <div class="grid min-w-0 gap-2">
           <Label for="sub-kind">{{ t('sync.sub_kind') }}</Label>
           <select
             id="sub-kind"
             v-model="form.kind"
-            class="h-9 rounded-md border bg-background px-3 text-sm"
+            class="h-9 w-full min-w-0 rounded-md border bg-background px-3 text-sm"
           >
             <option value="download">{{ t('sync.kind_download') }}</option>
             <option value="forward">{{ t('sync.kind_forward') }}</option>
@@ -340,7 +340,7 @@ async function save(): Promise<void> {
           <select
             v-model="form.schedule_type"
             :aria-label="t('sync.schedule')"
-            class="h-9 rounded-md border bg-background px-3 text-sm"
+            class="h-9 w-full min-w-0 rounded-md border bg-background px-3 text-sm"
           >
             <option value="cron">Cron (5-field)</option>
             <option value="interval">Interval (min)</option>
@@ -386,17 +386,18 @@ async function save(): Promise<void> {
         </div>
       </div>
 
-      <div class="grid gap-4 sm:grid-cols-3">
-        <div class="grid gap-2 sm:col-span-2">
-          <Label for="sub-tags">{{ t('sync.hashtags') }}</Label>
-          <Input id="sub-tags" v-model="form.hashtags_text" placeholder="#news, #release" />
-        </div>
-        <div class="grid gap-2">
+      <div class="grid gap-2">
+        <Label for="sub-tags">{{ t('sync.hashtags') }}</Label>
+        <Input id="sub-tags" v-model="form.hashtags_text" placeholder="#news, #release" />
+      </div>
+
+      <div class="grid gap-4 sm:grid-cols-2">
+        <div class="grid min-w-0 gap-2">
           <Label for="sub-ad">{{ t('sync.ad_mode') }}</Label>
           <select
             id="sub-ad"
             v-model="form.ad_mode"
-            class="h-9 rounded-md border bg-background px-3 text-sm"
+            class="h-9 w-full min-w-0 rounded-md border bg-background px-3 text-sm"
           >
             <option value="balanced">balanced (≥4)</option>
             <option value="lenient">lenient (≥6)</option>
@@ -404,12 +405,12 @@ async function save(): Promise<void> {
             <option value="off">off</option>
           </select>
         </div>
-        <div class="grid gap-2">
+        <div class="grid min-w-0 gap-2">
           <Label for="sub-ad-action">{{ t('config.ad_action') }}</Label>
           <select
             id="sub-ad-action"
             v-model="form.ad_action"
-            class="h-9 rounded-md border bg-background px-3 text-sm"
+            class="h-9 w-full min-w-0 rounded-md border bg-background px-3 text-sm"
           >
             <option value="skip">{{ t('config.ad_action_skip') }}</option>
             <option value="strip">{{ t('config.ad_action_strip') }}</option>
@@ -435,12 +436,12 @@ async function save(): Promise<void> {
       </div>
 
       <div class="grid gap-4 sm:grid-cols-2">
-        <div class="grid gap-2">
+        <div class="grid min-w-0 gap-2">
           <Label for="sub-init">{{ t('sync.initial_sync') }}</Label>
           <select
             id="sub-init"
             v-model="form.initial_sync"
-            class="h-9 rounded-md border bg-background px-3 text-sm"
+            class="h-9 w-full min-w-0 rounded-md border bg-background px-3 text-sm"
           >
             <option value="new_only">{{ t('sync.init_new_only') }}</option>
             <option value="since_date">{{ t('sync.init_since_date') }}</option>

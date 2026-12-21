@@ -1142,7 +1142,7 @@ async function submit(): Promise<void> {
         <p class="text-xs text-muted-foreground">{{ t('config.readonly_note') }}</p>
       </ConfigSection>
 
-      <Card class="sticky bottom-20 z-10 gap-3 px-4 py-3 shadow-lg sm:flex-row sm:items-center sm:justify-between lg:bottom-4">
+      <Card class="gap-3 px-4 py-3 shadow-sm sm:flex-row sm:items-center sm:justify-between lg:sticky lg:bottom-4 lg:z-10 lg:shadow-lg">
         <div class="text-sm">
           <span
             v-if="dirty"

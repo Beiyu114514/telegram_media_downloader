@@ -133,6 +133,7 @@ const botReady = computed(() => Boolean(summary.value?.bot_counts?.ready))
         <CardContent class="px-4 py-0 text-xs text-muted-foreground tabular-nums">
           <div class="flex flex-wrap items-center gap-x-1.5 gap-y-0.5">
             <span class="whitespace-nowrap">{{ t('overview.bot_rules') }} {{ botListenCount }}</span>
+            <span aria-hidden="true">·</span>
             <span class="whitespace-nowrap">{{ botReady ? t('overview.bot_online') : t('overview.bot_offline') }}</span>
           </div>
         </CardContent>

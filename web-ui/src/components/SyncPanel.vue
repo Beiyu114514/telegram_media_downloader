@@ -352,7 +352,7 @@ async function openJobItems(job: SyncJob): Promise<void> {
             <div class="space-y-1 font-mono text-[11px] text-muted-foreground">
               <div>{{ scheduleLabel(sub) }}</div>
               <div v-if="sub.hashtags.length">
-                {{ sub.hashtags.map((h) => `#${h}`).join(' ') }} ({{ sub.tag_mode }})
+                {{ sub.hashtags.map((h) => `#${h.replace(/^#+/, '')}`).join(' ') }} ({{ sub.tag_mode }})
               </div>
               <div>
                 ↓{{ sub.total_downloaded }} · ↪{{ sub.total_forwarded }} · ad:{{ sub.total_skipped_ad }} · dup:{{ sub.total_skipped_dup }}

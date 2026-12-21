@@ -82,6 +82,13 @@ function loadInitialViewMode(): 'table' | 'cards' {
   } catch {
     // Ignore storage failures.
   }
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(max-width: 767px)').matches
+  ) {
+    return 'cards'
+  }
   return 'table'
 }
 
