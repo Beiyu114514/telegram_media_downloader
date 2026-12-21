@@ -79,6 +79,7 @@ export async function saveConfig(
   if (configSaving.value) return false
   // Invalidate any in-flight loadConfig() so stale reads cannot overwrite saved data.
   loadRequestId++
+  configLoading.value = false
   configSaving.value = true
   configError.value = ''
   configSaved.value = false

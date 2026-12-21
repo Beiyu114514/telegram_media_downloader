@@ -53,6 +53,7 @@ const {
 const filterInput = ref('')
 const filterDirty = ref(false)
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let skipNextActivated = false
 
 watch(
   () => botStatus.value?.default_filter,
@@ -79,12 +80,17 @@ function stopPolling(): void {
 }
 
 onMounted(() => {
+  skipNextActivated = true
   resetBotFeedback()
   void loadBotStatus()
   startPolling()
 })
 
 onActivated(() => {
+  if (skipNextActivated) {
+    skipNextActivated = false
+    return
+  }
   void loadBotStatus(true)
   startPolling()
 })

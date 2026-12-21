@@ -1,7 +1,9 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as api from '../api/client'
-import { resetBotState } from '../stores/bot'
+import { botLoading, loadBotStatus, resetBotState } from '../stores/bot'
+import { chatsLoading, loadChats, resetChatsState } from '../stores/chats'
+import { configLoading, loadConfig, resetConfigState, saveConfig } from '../stores/config'
 import BotPanel from './BotPanel.vue'
 
 vi.mock('../api/client', async () => {
@@ -12,6 +14,9 @@ vi.mock('../api/client', async () => {
     updateBotFilter: vi.fn(),
     stopBotTask: vi.fn(),
     stopBotListenRule: vi.fn(),
+    getChats: vi.fn(),
+    getConfig: vi.fn(),
+    updateConfig: vi.fn(),
   }
 })
 
@@ -157,5 +162,57 @@ describe('BotPanel', () => {
     await stopBtns[1].trigger('click')
     await flushPromises()
     expect(mockedApi.stopBotListenRule).toHaveBeenCalledWith('sub_b')
+  })
+
+  it('clears loading flags when a non-silent load is superseded by silent poll or mutation', async () => {
+    resetChatsState()
+    resetConfigState()
+
+    let resolveBot1!: (v: any) => void
+    let resolveBot2!: (v: any) => void
+    mockedApi.getBotStatus
+      .mockImplementationOnce(() => new Promise((r) => { resolveBot1 = r }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveBot2 = r }))
+    const pBot1 = loadBotStatus(false)
+    expect(botLoading.value).toBe(true)
+    const pBot2 = loadBotStatus(true)
+    resolveBot1({ ready: true, username: 'b', default_filter: '', active_tasks: [], listen_rules: [] })
+    await pBot1
+    expect(botLoading.value).toBe(true)
+    resolveBot2({ ready: true, username: 'b', default_filter: '', active_tasks: [], listen_rules: [] })
+    await pBot2
+    expect(botLoading.value).toBe(false)
+
+    let resolveChats1!: (v: any) => void
+    let resolveChats2!: (v: any) => void
+    mockedApi.getChats
+      .mockImplementationOnce(() => new Promise((r) => { resolveChats1 = r }))
+      .mockImplementationOnce(() => new Promise((r) => { resolveChats2 = r }))
+    const pChats1 = loadChats(false)
+    expect(chatsLoading.value).toBe(true)
+    const pChats2 = loadChats(true)
+    resolveChats1({ items: [], client_ready: true })
+    await pChats1
+    expect(chatsLoading.value).toBe(true)
+    resolveChats2({ items: [], client_ready: true })
+    await pChats2
+    expect(chatsLoading.value).toBe(false)
+
+    let resolveCfg!: (v: any) => void
+    mockedApi.getConfig.mockImplementationOnce(() => new Promise((r) => { resolveCfg = r }))
+    mockedApi.updateConfig.mockResolvedValueOnce({
+      values: {} as any,
+      secrets: {} as any,
+      runtime: {} as any,
+      options: {} as any,
+      restart_required: false,
+    })
+    const pCfg = loadConfig()
+    expect(configLoading.value).toBe(true)
+    await saveConfig({})
+    expect(configLoading.value).toBe(false)
+    resolveCfg({ values: {}, secrets: {}, runtime: {}, options: {} })
+    await pCfg
+    expect(configLoading.value).toBe(false)
   })
 })

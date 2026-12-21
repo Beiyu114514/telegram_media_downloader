@@ -114,7 +114,7 @@ async function loadAll(silent = false): Promise<void> {
   } finally {
     if (reqId === loadReqId) {
       loadController = null
-      if (!silent) loading.value = false
+      loading.value = false
     }
   }
 }

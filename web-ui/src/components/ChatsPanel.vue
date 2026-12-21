@@ -104,6 +104,7 @@ function setViewMode(mode: 'table' | 'cards'): void {
 }
 
 let pollTimer: ReturnType<typeof setInterval> | null = null
+let skipNextActivated = false
 
 const form = reactive({
   chat_id: '',
@@ -129,12 +130,17 @@ function stopPolling(): void {
 }
 
 onMounted(() => {
+  skipNextActivated = true
   resetChatsFeedback()
   void loadChats()
   startPolling()
 })
 
 onActivated(() => {
+  if (skipNextActivated) {
+    skipNextActivated = false
+    return
+  }
   void loadChats(true)
   startPolling()
 })

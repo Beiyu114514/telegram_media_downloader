@@ -60,7 +60,7 @@ export async function loadBotStatus(silent = false): Promise<void> {
       botError.value = mapBotError(err, 'bot.load_error')
     }
   } finally {
-    if (!silent && reqId === loadReqId) {
+    if (reqId === loadReqId) {
       botLoading.value = false
     }
   }
@@ -69,6 +69,7 @@ export async function loadBotStatus(silent = false): Promise<void> {
 export async function saveBotFilter(expr: string): Promise<boolean> {
   if (botSavingFilter.value) return false
   loadReqId++
+  botLoading.value = false
   botSavingFilter.value = true
   botError.value = ''
   botNotice.value = ''
@@ -91,6 +92,7 @@ export async function triggerStopBotTask(taskId: string | number): Promise<boole
   const key = `task:${taskId}`
   if (botBusyIds[key]) return false
   loadReqId++
+  botLoading.value = false
   botBusyIds[key] = true
   botError.value = ''
   botNotice.value = ''
@@ -113,6 +115,7 @@ export async function triggerStopListenRule(chatId: string): Promise<boolean> {
   const key = `listen:${chatId}`
   if (botBusyIds[key]) return false
   loadReqId++
+  botLoading.value = false
   botBusyIds[key] = true
   botError.value = ''
   botNotice.value = ''

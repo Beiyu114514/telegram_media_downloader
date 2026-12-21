@@ -81,7 +81,7 @@ export async function loadChats(silent = false): Promise<void> {
       chatsError.value = mapChatError(err, 'chats.load_error')
     }
   } finally {
-    if (!silent && reqId === loadRequestId) {
+    if (reqId === loadRequestId) {
       chatsLoading.value = false
     }
   }
@@ -90,6 +90,7 @@ export async function loadChats(silent = false): Promise<void> {
 export async function saveNewChat(payload: ChatPayload): Promise<boolean> {
   if (chatsSaving.value) return false
   loadRequestId++
+  chatsLoading.value = false
   chatsSaving.value = true
   chatsError.value = ''
   chatsNotice.value = ''
@@ -116,6 +117,7 @@ export async function saveEditedChat(
 ): Promise<boolean> {
   if (chatsSaving.value) return false
   loadRequestId++
+  chatsLoading.value = false
   chatsSaving.value = true
   chatsError.value = ''
   chatsNotice.value = ''
@@ -139,6 +141,7 @@ export async function saveEditedChat(
 export async function removeChat(key: string): Promise<boolean> {
   if (busyChatKeys[key]) return false
   loadRequestId++
+  chatsLoading.value = false
   busyChatKeys[key] = true
   chatsError.value = ''
   chatsNotice.value = ''
@@ -161,6 +164,7 @@ export async function removeChat(key: string): Promise<boolean> {
 export async function triggerStartChat(key: string): Promise<boolean> {
   if (busyChatKeys[key]) return false
   loadRequestId++
+  chatsLoading.value = false
   busyChatKeys[key] = true
   chatsError.value = ''
   chatsNotice.value = ''
@@ -183,6 +187,7 @@ export async function triggerStartChat(key: string): Promise<boolean> {
 export async function triggerStopChat(key: string): Promise<boolean> {
   if (busyChatKeys[key]) return false
   loadRequestId++
+  chatsLoading.value = false
   busyChatKeys[key] = true
   chatsError.value = ''
   chatsNotice.value = ''
