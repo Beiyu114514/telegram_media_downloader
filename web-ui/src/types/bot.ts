@@ -17,6 +17,10 @@ export interface BotTaskItem {
 }
 
 export interface BotListenRule {
+  sub_id?: string
+  persisted?: boolean
+  kind?: string
+  schedule?: { type?: string; interval_minutes?: number; expr?: string; time_of_day?: string }
   chat_id: string
   chat_title: string
   upload_telegram_chat_id: string

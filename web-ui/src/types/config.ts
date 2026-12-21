@@ -1,3 +1,5 @@
+import type { AdFilterPolicy, MediaFilterPolicy } from './sync'
+
 export interface ConfigValues {
   save_path: string
   media_types: string[]
@@ -11,6 +13,10 @@ export interface ConfigValues {
   max_concurrent_chats: number
   filter_advertisement_list: string[]
   replace_advertisement_list: string[]
+  ad_filter?: AdFilterPolicy
+  default_media_filter?: MediaFilterPolicy
+  dedup_enabled?: boolean
+  re_download_if_deleted?: boolean
 }
 
 export interface SecretState {

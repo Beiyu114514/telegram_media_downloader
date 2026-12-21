@@ -23,8 +23,17 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { t } from '../i18n'
+import { getFilterPresets, testFilters } from '../api/client'
 import { useConfigStore } from '../stores/config'
 import type { ConfigValues } from '../types/config'
+import type {
+  AdAction,
+  AdFilterPolicy,
+  AdMode,
+  FilterPresetsResponse,
+  FilterTestResponse,
+  MediaFilterPolicy,
+} from '../types/sync'
 import ConfigSection from './ConfigSection.vue'
 import NamingPreview from './NamingPreview.vue'
 import OrderedOptions from './OrderedOptions.vue'
@@ -50,6 +59,38 @@ const {
   resetConfigFeedback,
 } = useConfigStore()
 
+const defaultMediaFilter: MediaFilterPolicy = {
+  presets: [],
+  media_types: [],
+  include_exts: [],
+  exclude_exts: [],
+  min_size_bytes: null,
+  max_size_bytes: null,
+  min_duration_sec: null,
+  max_duration_sec: null,
+  min_width: null,
+  min_height: null,
+  skip_no_extension: false,
+}
+
+const defaultAdFilter: AdFilterPolicy = {
+  mode: 'balanced',
+  action: 'skip',
+  enabled_packs: [
+    'tg_promo',
+    'sponsor_marker',
+    'gambling_adult_scam',
+    'commercial_url',
+    'inline_promo_buttons',
+  ],
+  blacklist_keywords: [],
+  blacklist_regex: [],
+  blocked_sender_ids: [],
+  whitelist_keywords: [],
+  whitelist_domains: [],
+  whitelist_sender_ids: [],
+}
+
 const form = reactive<ConfigValues>({
   save_path: '',
   media_types: [],
@@ -63,10 +104,23 @@ const form = reactive<ConfigValues>({
   max_concurrent_chats: 0,
   filter_advertisement_list: [],
   replace_advertisement_list: [],
+  ad_filter: { ...defaultAdFilter },
+  default_media_filter: { ...defaultMediaFilter },
+  dedup_enabled: true,
+  re_download_if_deleted: false,
 })
 
 const filterText = ref('')
 const replaceText = ref('')
+const adRegexText = ref('')
+const whitelistKeywordsText = ref('')
+const whitelistDomainsText = ref('')
+const excludeExtsText = ref('')
+const filterPresets = ref<FilterPresetsResponse | null>(null)
+const sampleText = ref('')
+const sampleFileName = ref('video.mp4')
+const sampleResult = ref<FilterTestResponse | null>(null)
+const testingFilter = ref(false)
 const baseline = ref('')
 
 function splitLines(value: string): string[] {
@@ -77,6 +131,8 @@ function splitLines(value: string): string[] {
 }
 
 function buildPayload(): ConfigValues {
+  const ad = form.ad_filter ?? defaultAdFilter
+  const mf = form.default_media_filter ?? defaultMediaFilter
   return {
     ...form,
     media_types: [...form.media_types],
@@ -84,6 +140,24 @@ function buildPayload(): ConfigValues {
     file_name_prefix: [...form.file_name_prefix],
     filter_advertisement_list: splitLines(filterText.value),
     replace_advertisement_list: splitLines(replaceText.value),
+    ad_filter: {
+      ...ad,
+      enabled_packs: [...ad.enabled_packs],
+      blacklist_keywords: splitLines(filterText.value),
+      blacklist_regex: splitLines(adRegexText.value),
+      whitelist_keywords: splitLines(whitelistKeywordsText.value),
+      whitelist_domains: splitLines(whitelistDomainsText.value),
+    },
+    default_media_filter: {
+      ...mf,
+      presets: [...mf.presets],
+      exclude_exts: excludeExtsText.value
+        .split(/[\s,;]+/)
+        .map((item) => item.trim().toLowerCase().replace(/^\./, ''))
+        .filter(Boolean),
+    },
+    dedup_enabled: form.dedup_enabled !== false,
+    re_download_if_deleted: Boolean(form.re_download_if_deleted),
   }
 }
 
@@ -108,6 +182,18 @@ function applyFromConfig(): void {
   form.replace_advertisement_list = [...values.replace_advertisement_list]
   filterText.value = values.filter_advertisement_list.join('\n')
   replaceText.value = values.replace_advertisement_list.join('\n')
+  form.ad_filter = values.ad_filter
+    ? { ...defaultAdFilter, ...values.ad_filter, enabled_packs: [...values.ad_filter.enabled_packs] }
+    : { ...defaultAdFilter, enabled_packs: [...defaultAdFilter.enabled_packs] }
+  form.default_media_filter = values.default_media_filter
+    ? { ...defaultMediaFilter, ...values.default_media_filter, presets: [...values.default_media_filter.presets] }
+    : { ...defaultMediaFilter, presets: [] }
+  form.dedup_enabled = values.dedup_enabled !== false
+  form.re_download_if_deleted = Boolean(values.re_download_if_deleted)
+  adRegexText.value = (form.ad_filter.blacklist_regex || []).join('\n')
+  whitelistKeywordsText.value = (form.ad_filter.whitelist_keywords || []).join('\n')
+  whitelistDomainsText.value = (form.ad_filter.whitelist_domains || []).join('\n')
+  excludeExtsText.value = (form.default_media_filter.exclude_exts || []).join(', ')
   baseline.value = serialize()
 }
 
@@ -116,7 +202,61 @@ watch(config, applyFromConfig, { immediate: true })
 onMounted(() => {
   resetConfigFeedback()
   void loadConfig()
+  void getFilterPresets()
+    .then((res) => {
+      filterPresets.value = res
+    })
+    .catch(() => {})
 })
+
+function toggleDefaultPreset(presetId: string, checked: boolean): void {
+  if (!form.default_media_filter) form.default_media_filter = { ...defaultMediaFilter }
+  const cur = form.default_media_filter.presets
+  if (checked && !cur.includes(presetId)) {
+    form.default_media_filter.presets = [...cur, presetId]
+  } else if (!checked) {
+    form.default_media_filter.presets = cur.filter((id) => id !== presetId)
+  }
+}
+
+function toggleAdPack(packId: string, checked: boolean): void {
+  if (!form.ad_filter) form.ad_filter = { ...defaultAdFilter }
+  const cur = form.ad_filter.enabled_packs
+  if (checked && !cur.includes(packId)) {
+    form.ad_filter.enabled_packs = [...cur, packId]
+  } else if (!checked) {
+    form.ad_filter.enabled_packs = cur.filter((id) => id !== packId)
+  }
+}
+
+function setAdMode(mode: string): void {
+  if (!form.ad_filter) form.ad_filter = { ...defaultAdFilter }
+  form.ad_filter.mode = mode as AdMode
+}
+
+function setAdAction(action: string): void {
+  if (!form.ad_filter) form.ad_filter = { ...defaultAdFilter }
+  form.ad_filter.action = action as AdAction
+}
+
+async function runFilterTest(): Promise<void> {
+  testingFilter.value = true
+  try {
+    const payload = buildPayload()
+    sampleResult.value = await testFilters({
+      sample: {
+        text: sampleText.value,
+        file_name: sampleFileName.value,
+        media_type: 'document',
+        size_bytes: 1024 * 1024,
+      },
+      media_filter: payload.default_media_filter,
+      ad_policy: payload.ad_filter,
+    })
+  } finally {
+    testingFilter.value = false
+  }
+}
 
 const sectionTabs = computed(() => [
   { id: 'storage' as ConfigTab, label: t('config.section_storage'), icon: FolderCog },
@@ -620,6 +760,169 @@ async function submit(): Promise<void> {
             <p v-else class="text-xs text-muted-foreground">
               {{ t('config.replace_advertisement_list_hint') }}
             </p>
+          </div>
+        </div>
+
+        <!-- Layered Ad Filter & Built-in Media Filter -->
+        <div v-if="form.ad_filter && form.default_media_filter" class="space-y-5 border-t pt-5">
+          <div class="grid gap-4 md:grid-cols-2">
+            <div class="grid gap-2">
+              <Label for="config-ad-mode">{{ t('config.ad_mode') }}</Label>
+              <select
+                id="config-ad-mode"
+                :value="form.ad_filter.mode"
+                class="h-9 rounded-md border bg-background px-3 text-sm"
+                @change="setAdMode(($event.target as HTMLSelectElement).value)"
+              >
+                <option value="balanced">balanced (≥4)</option>
+                <option value="lenient">lenient (≥6)</option>
+                <option value="strict">strict (≥2)</option>
+                <option value="off">off</option>
+              </select>
+            </div>
+            <div class="grid gap-2">
+              <Label for="config-ad-action">{{ t('config.ad_action') }}</Label>
+              <select
+                id="config-ad-action"
+                :value="form.ad_filter.action"
+                class="h-9 rounded-md border bg-background px-3 text-sm"
+                @change="setAdAction(($event.target as HTMLSelectElement).value)"
+              >
+                <option value="skip">{{ t('config.ad_action_skip') }}</option>
+                <option value="strip">{{ t('config.ad_action_strip') }}</option>
+              </select>
+            </div>
+          </div>
+
+          <div v-if="filterPresets?.ad_packs.length" class="grid gap-2">
+            <Label>{{ t('config.ad_packs') }}</Label>
+            <div class="flex flex-wrap gap-2">
+              <Label
+                v-for="pack in filterPresets.ad_packs"
+                :key="pack.id"
+                class="flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs font-normal"
+              >
+                <Checkbox
+                  :model-value="form.ad_filter.enabled_packs.includes(pack.id)"
+                  @update:model-value="(val) => toggleAdPack(pack.id, val === true)"
+                />
+                <span>{{ pack.id }}</span>
+              </Label>
+            </div>
+          </div>
+
+          <div v-if="filterPresets?.media_presets.length" class="grid gap-2">
+            <Label>{{ t('config.default_media_presets') }}</Label>
+            <div class="flex flex-wrap gap-2">
+              <Label
+                v-for="preset in filterPresets.media_presets"
+                :key="preset.id"
+                class="flex cursor-pointer items-center gap-2 rounded-md border px-2.5 py-1.5 text-xs font-normal"
+              >
+                <Checkbox
+                  :model-value="form.default_media_filter.presets.includes(preset.id)"
+                  @update:model-value="(val) => toggleDefaultPreset(preset.id, val === true)"
+                />
+                <span>{{ preset.id }}</span>
+              </Label>
+            </div>
+          </div>
+
+          <div class="grid gap-4 md:grid-cols-2">
+            <div class="grid gap-2">
+              <Label for="config-exc-exts">{{ t('sync.exclude_exts') }}</Label>
+              <Input
+                id="config-exc-exts"
+                v-model="excludeExtsText"
+                class="font-mono text-xs"
+                placeholder="apk, exe, bat, url"
+              />
+            </div>
+            <div class="grid gap-2">
+              <Label for="config-wl-domains">{{ t('config.whitelist_domains') }}</Label>
+              <Input
+                id="config-wl-domains"
+                v-model="whitelistDomainsText"
+                class="font-mono text-xs"
+                placeholder="github.com"
+              />
+            </div>
+          </div>
+
+          <div class="grid gap-4 md:grid-cols-2">
+            <div class="grid gap-2">
+              <Label for="config-ad-regex">{{ t('config.blacklist_regex') }}</Label>
+              <Textarea
+                id="config-ad-regex"
+                v-model="adRegexText"
+                class="min-h-[96px] font-mono text-xs"
+                rows="4"
+                spellcheck="false"
+              />
+            </div>
+            <div class="grid gap-2">
+              <Label for="config-wl-kw">{{ t('config.whitelist_keywords') }}</Label>
+              <Textarea
+                id="config-wl-kw"
+                v-model="whitelistKeywordsText"
+                class="min-h-[96px] font-mono text-xs"
+                rows="4"
+                spellcheck="false"
+              />
+            </div>
+          </div>
+
+          <div class="flex flex-col gap-3">
+            <ToggleField
+              :model-value="form.dedup_enabled !== false"
+              :label="t('config.dedup_enabled')"
+              :hint="t('config.dedup_enabled_hint')"
+              @update:model-value="(val) => (form.dedup_enabled = val)"
+            />
+            <ToggleField
+              :model-value="Boolean(form.re_download_if_deleted)"
+              :label="t('config.redownload_deleted')"
+              :hint="t('config.redownload_deleted_hint')"
+              @update:model-value="(val) => (form.re_download_if_deleted = val)"
+            />
+          </div>
+
+          <div class="space-y-3 rounded-lg border bg-muted/30 p-4">
+            <div class="flex flex-wrap items-center justify-between gap-2">
+              <Label class="font-semibold">{{ t('config.rule_sandbox') }}</Label>
+              <Button
+                variant="outline"
+                size="xs"
+                type="button"
+                :disabled="testingFilter"
+                @click="runFilterTest"
+              >
+                {{ t('config.run_test') }}
+              </Button>
+            </div>
+            <div class="grid gap-3 md:grid-cols-3">
+              <Input
+                v-model="sampleFileName"
+                class="font-mono text-xs"
+                placeholder="sample.mp4"
+              />
+              <Input
+                v-model="sampleText"
+                class="md:col-span-2 text-xs"
+                placeholder="Sample caption text..."
+              />
+            </div>
+            <div v-if="sampleResult" class="flex flex-wrap gap-2 text-xs font-mono">
+              <Badge :variant="sampleResult.media.allowed ? 'secondary' : 'destructive'">
+                media: {{ sampleResult.media.allowed ? `allow (${sampleResult.media.extension})` : sampleResult.media.reason }}
+              </Badge>
+              <Badge :variant="sampleResult.ad.matched ? 'destructive' : 'secondary'">
+                ad: {{ sampleResult.ad.action }} (score={{ sampleResult.ad.score }})
+              </Badge>
+              <span v-if="sampleResult.ad.reasons.length" class="text-muted-foreground">
+                {{ sampleResult.ad.reasons.map((r) => `${r.rule_id}(+${r.score})`).join(', ') }}
+              </span>
+            </div>
           </div>
         </div>
       </ConfigSection>

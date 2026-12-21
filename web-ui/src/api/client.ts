@@ -12,6 +12,20 @@ import type {
   ConfigValues,
 } from '../types/config'
 import type { Meta, Summary, TaskListResponse } from '../types/download'
+import type {
+  AdFilterPolicy,
+  CronValidationResponse,
+  FilterPresetsResponse,
+  FilterTestResponse,
+  HistoryPreviewResponse,
+  HistoryQueryPayload,
+  JobItem,
+  MediaFilterPolicy,
+  ScheduleSpec,
+  SubscriptionItem,
+  SubscriptionPayload,
+  SyncJob,
+} from '../types/sync'
 
 export class ApiError extends Error {
   status: number
@@ -288,4 +302,153 @@ export function stopBotListenRule(chatId: string): Promise<BotStatusResponse> {
       method: 'DELETE',
     },
   )
+}
+
+export function getFilterPresets(): Promise<FilterPresetsResponse> {
+  return request<FilterPresetsResponse>('/api/v1/filters/presets')
+}
+
+export function testFilters(payload: {
+  sample: Record<string, unknown>
+  media_filter?: Partial<MediaFilterPolicy>
+  ad_policy?: Partial<AdFilterPolicy>
+}): Promise<FilterTestResponse> {
+  return request<FilterTestResponse>('/api/v1/filters/test', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function previewHistory(
+  payload: HistoryQueryPayload,
+): Promise<HistoryPreviewResponse> {
+  return request<HistoryPreviewResponse>(
+    '/api/v1/history/preview',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    65_000,
+  )
+}
+
+export function getJobs(params?: {
+  status?: string
+  job_type?: string
+  limit?: number
+}): Promise<{ items: SyncJob[] }> {
+  const search = new URLSearchParams()
+  if (params?.status) search.set('status', params.status)
+  if (params?.job_type) search.set('job_type', params.job_type)
+  if (params?.limit) search.set('limit', String(params.limit))
+  const qs = search.toString()
+  return request<{ items: SyncJob[] }>(`/api/v1/jobs${qs ? `?${qs}` : ''}`)
+}
+
+export function createJob(payload: HistoryQueryPayload): Promise<{ item: SyncJob }> {
+  return request<{ item: SyncJob }>('/api/v1/jobs', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function getJobItems(
+  jobId: string,
+  status?: string,
+): Promise<{ items: JobItem[] }> {
+  const qs = status ? `?status=${encodeURIComponent(status)}` : ''
+  return request<{ items: JobItem[] }>(
+    `/api/v1/jobs/${encodeURIComponent(jobId)}/items${qs}`,
+  )
+}
+
+export function cancelJob(jobId: string): Promise<{ item: SyncJob }> {
+  return request<{ item: SyncJob }>(`/api/v1/jobs/${encodeURIComponent(jobId)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
+}
+
+export function deleteJob(jobId: string): Promise<{ deleted: string }> {
+  return request<{ deleted: string }>(`/api/v1/jobs/${encodeURIComponent(jobId)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function getSubscriptions(): Promise<{
+  items: SubscriptionItem[]
+  scheduler_ready: boolean
+}> {
+  return request<{ items: SubscriptionItem[]; scheduler_ready: boolean }>(
+    '/api/v1/subscriptions',
+  )
+}
+
+export function createSubscription(
+  payload: SubscriptionPayload,
+): Promise<{ item: SubscriptionItem; items: SubscriptionItem[] }> {
+  return request<{ item: SubscriptionItem; items: SubscriptionItem[] }>(
+    '/api/v1/subscriptions',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function updateSubscription(
+  id: string,
+  payload: SubscriptionPayload,
+): Promise<{ item: SubscriptionItem; items: SubscriptionItem[] }> {
+  return request<{ item: SubscriptionItem; items: SubscriptionItem[] }>(
+    `/api/v1/subscriptions/${encodeURIComponent(id)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    },
+  )
+}
+
+export function deleteSubscription(
+  id: string,
+): Promise<{ deleted: string; items: SubscriptionItem[] }> {
+  return request<{ deleted: string; items: SubscriptionItem[] }>(
+    `/api/v1/subscriptions/${encodeURIComponent(id)}`,
+    {
+      method: 'DELETE',
+    },
+  )
+}
+
+export function toggleSubscription(
+  id: string,
+): Promise<{ item: SubscriptionItem; items: SubscriptionItem[] }> {
+  return request<{ item: SubscriptionItem; items: SubscriptionItem[] }>(
+    `/api/v1/subscriptions/${encodeURIComponent(id)}/toggle`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  )
+}
+
+export function runSubscription(
+  id: string,
+): Promise<{ triggered: boolean; item: SubscriptionItem }> {
+  return request<{ triggered: boolean; item: SubscriptionItem }>(
+    `/api/v1/subscriptions/${encodeURIComponent(id)}/run`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  )
+}
+
+export function validateCron(
+  schedule: ScheduleSpec,
+): Promise<CronValidationResponse> {
+  return request<CronValidationResponse>('/api/v1/subscriptions/validate-cron', {
+    method: 'POST',
+    body: JSON.stringify({ schedule }),
+  })
 }

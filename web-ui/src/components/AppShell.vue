@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import {
   Bot,
+  CalendarClock,
   Download,
   Languages,
   LogOut,
@@ -24,6 +25,7 @@ import ChatsPanel from './ChatsPanel.vue'
 import ConfigPanel from './ConfigPanel.vue'
 import DownloadBoard from './DownloadBoard.vue'
 import SummaryBar from './SummaryBar.vue'
+import SyncPanel from './SyncPanel.vue'
 
 const {
   meta,
@@ -53,9 +55,10 @@ const connectionDotClass = computed(() => {
   return 'animate-pulse motion-reduce:animate-none bg-muted-foreground'
 })
 
-type AppView = 'downloads' | 'chats' | 'bot' | 'settings'
+type AppView = 'downloads' | 'sync' | 'chats' | 'bot' | 'settings'
 
 function viewFromHash(hash: string): AppView {
+  if (hash === '#/sync') return 'sync'
   if (hash === '#/chats') return 'chats'
   if (hash === '#/bot') return 'bot'
   if (hash === '#/settings') return 'settings'
@@ -94,6 +97,13 @@ const navItems = computed(() => [
     label: t('nav.downloads'),
     icon: Download,
     badge: summary.value?.active_count || 0,
+    dot: false,
+  },
+  {
+    id: 'sync' as AppView,
+    label: t('nav.sync'),
+    icon: CalendarClock,
+    badge: 0,
     dot: false,
   },
   {
@@ -318,6 +328,9 @@ const navItems = computed(() => [
           <SummaryBar />
           <DownloadBoard />
         </template>
+        <KeepAlive v-else-if="view === 'sync'">
+          <SyncPanel />
+        </KeepAlive>
         <KeepAlive v-else-if="view === 'chats'">
           <ChatsPanel />
         </KeepAlive>

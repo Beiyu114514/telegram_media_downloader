@@ -109,6 +109,8 @@ const commandGroups = computed(() => [
     title: t('bot.cmd_group_transfer'),
     items: [
       { cmd: '/download [url N M]', desc: t('bot.cmd_download') },
+      { cmd: '/pull url [--from --to --tag]', desc: t('bot.cmd_pull') },
+      { cmd: '/sub [list|add|run|del]', desc: t('bot.cmd_sub') },
       { cmd: '/forward [src dst N M]', desc: t('bot.cmd_forward') },
       { cmd: '/listen_forward [src dst]', desc: t('bot.cmd_listen') },
       { cmd: '/forward_to_comments', desc: t('bot.cmd_comments') },
@@ -345,7 +347,12 @@ async function clearFilter(): Promise<void> {
               class="flex items-start justify-between gap-3 px-5 py-3.5"
             >
               <div class="min-w-0 flex-1 space-y-1">
-                <div class="truncate text-sm font-medium">{{ rule.chat_title }}</div>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span class="truncate text-sm font-medium">{{ rule.chat_title }}</span>
+                  <Badge v-if="rule.persisted" variant="secondary" class="h-4 px-1.5 text-[10px] font-normal">
+                    SQLite
+                  </Badge>
+                </div>
                 <div class="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
                   <span class="font-mono">{{ t('bot.target') }}: {{ rule.upload_telegram_chat_id }}</span>
                   <span>·</span>
