@@ -1,19 +1,23 @@
 """Bot for media downloader"""
 
 import asyncio
+import html
 import os
+import secrets
 import tempfile
+import threading
+import time
+from collections import OrderedDict
 from datetime import datetime
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 import pyrogram
 from loguru import logger
-from pyrogram import types
 from pyrogram.handlers import CallbackQueryHandler, MessageHandler
-from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from pyrogram.types import InlineKeyboardMarkup
 from ruamel import yaml
 
-import utils
+from module import bot_ui, bot_wizard
 from module.app import (
     Application,
     ChatDownloadConfig,
@@ -23,6 +27,11 @@ from module.app import (
     TaskNode,
     TaskType,
     UploadStatus,
+)
+from module.download_stat import (
+    DownloadState,
+    get_download_snapshot,
+    set_download_state,
 )
 from module.filter import Filter
 from module.get_chat_history_v2 import get_chat_history_v2
@@ -40,7 +49,84 @@ from module.pyrogram_extension import (
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
-# pylint: disable = C0301, R0902
+# pylint: disable = C0301, R0902, R0904, R0912, R0914, R0915, W0718
+
+MAX_LINK_CACHE = 128
+MAX_USER_STATES = 256
+USER_STATE_TTL_SECONDS = 1800.0
+
+
+def _build_validation_filter() -> Filter:
+    """Create a Filter seeded with typed sample values for all MetaData fields."""
+    validator = Filter()
+    validator.set_meta_data(
+        MetaData(
+            message_date=cast(Any, datetime(2022, 8, 5, 14, 35, 12)),
+            message_id=0,
+            message_caption="",
+            media_file_size=0,
+            media_width=0,
+            media_height=0,
+            media_file_name="",
+            media_duration=0,
+            media_type="video",
+            file_extension="mp4",
+            sender_id=0,
+            sender_name="",
+            reply_to_message_id=0,
+            message_thread_id=0,
+        )
+    )
+    return validator
+
+
+def _user_target_id(message: Any):
+    """Return the user/chat id to reply to for a Pyrogram message."""
+    from_user = getattr(message, "from_user", None)
+    if from_user is not None and getattr(from_user, "id", None) is not None:
+        return from_user.id
+    chat = getattr(message, "chat", None)
+    return getattr(chat, "id", None)
+
+
+def _callback_user_id(query: Any):
+    """Return the acting user id for a callback query (falls back to chat id)."""
+    from_user = getattr(query, "from_user", None)
+    if from_user is not None and getattr(from_user, "id", None) is not None:
+        return from_user.id
+    msg = getattr(query, "message", None)
+    chat = getattr(msg, "chat", None) if msg is not None else None
+    return getattr(chat, "id", None)
+
+
+def _callback_chat_id(query: Any):
+    """Return the chat id of a callback query message when present."""
+    msg = getattr(query, "message", None)
+    chat = getattr(msg, "chat", None) if msg is not None else None
+    return getattr(chat, "id", None)
+
+
+def _decode_callback_data(raw_data: Any) -> str:
+    """Normalize callback query data bytes/str to str."""
+    if isinstance(raw_data, bytes):
+        return raw_data.decode("utf-8", errors="replace")
+    return str(raw_data or "")
+
+
+def _reply_kwargs(
+    reply_to_message_id: Optional[int] = None,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    parse_mode: Optional[pyrogram.enums.ParseMode] = None,
+) -> Dict[str, Any]:
+    """Build optional send_message kwargs without passing None to strict stubs."""
+    kwargs: Dict[str, Any] = {}
+    if parse_mode is not None:
+        kwargs["parse_mode"] = parse_mode
+    if reply_to_message_id is not None:
+        kwargs["reply_to_message_id"] = int(reply_to_message_id)
+    if reply_markup is not None:
+        kwargs["reply_markup"] = reply_markup
+    return kwargs
 
 
 class DownloadBot:
@@ -57,22 +143,29 @@ class DownloadBot:
         self._yaml = yaml.YAML()
         self.config_path = os.path.join(os.path.abspath("."), "bot.yaml")
         self.download_command: dict = {}
-        self.filter = Filter()
-        self._validation_filter = Filter()
+        self.filter = _build_validation_filter()
+        self._validation_filter = _build_validation_filter()
         self.bot_info = None
         self.task_node: dict = {}
         self.is_running = True
         self.allowed_user_ids: List[Union[int, str]] = []
         self.monitor_task = None
         self._config_loaded = False
-
-        meta = MetaData(datetime(2022, 8, 5, 14, 35, 12), 0, "", 0, 0, 0, "", 0)
-        self.filter.set_meta_data(meta)
-        self._validation_filter.set_meta_data(meta)
+        self._state_lock = threading.RLock()
+        self.user_states: Dict[Any, dict] = {}
+        self.link_cache: OrderedDict = OrderedDict()
 
         self.download_filter: str = ""
         self.task_id: int = 0
         self.reply_task = None
+
+    def _get_state_lock(self) -> threading.RLock:
+        """Return the bot state lock, creating it lazily for legacy/cloned instances."""
+        lock = getattr(self, "_state_lock", None)
+        if lock is None:
+            lock = threading.RLock()
+            self._state_lock = lock
+        return lock
 
     def gen_task_id(self) -> int:
         """Gen task id"""
@@ -81,29 +174,216 @@ class DownloadBot:
 
     def add_task_node(self, node: TaskNode):
         """Add task node"""
-        self.task_node[node.task_id] = node
+        with self._get_state_lock():
+            self.task_node[node.task_id] = node
 
     def remove_task_node(self, task_id: int):
         """Remove task node"""
-        self.task_node.pop(task_id, None)
+        with self._get_state_lock():
+            self.task_node.pop(task_id, None)
+
+    def clear_user_state(self, user_id: Any):
+        """Clear any active interactive wizard state for user_id."""
+        with self._get_state_lock():
+            self.user_states.pop(user_id, None)
+
+    def prune_user_states(self, now: Optional[float] = None) -> int:
+        """Drop expired wizard sessions and enforce MAX_USER_STATES cap."""
+        ts = time.monotonic() if now is None else now
+        removed = 0
+        with self._get_state_lock():
+            expired = [
+                key
+                for key, state in self.user_states.items()
+                if isinstance(state, dict)
+                and ts - float(state.get("_updated_at", ts)) > USER_STATE_TTL_SECONDS
+            ]
+            for key in expired:
+                self.user_states.pop(key, None)
+                removed += 1
+            if len(self.user_states) > MAX_USER_STATES:
+                ordered = sorted(
+                    self.user_states.items(),
+                    key=lambda kv: (
+                        float(kv[1].get("_updated_at", 0.0))
+                        if isinstance(kv[1], dict)
+                        else 0.0
+                    ),
+                )
+                overflow = len(self.user_states) - MAX_USER_STATES
+                for key, _ in ordered[:overflow]:
+                    self.user_states.pop(key, None)
+                    removed += 1
+        return removed
+
+    def set_user_state(
+        self, user_id: Any, state: dict, now: Optional[float] = None
+    ) -> None:
+        """Store or refresh a user's wizard state with TTL timestamping."""
+        ts = time.monotonic() if now is None else now
+        state["_updated_at"] = ts
+        with self._get_state_lock():
+            self.user_states[user_id] = state
+            self.prune_user_states(now=ts)
+
+    def get_user_state(
+        self, user_id: Any, now: Optional[float] = None
+    ) -> Optional[dict]:
+        """Return a non-expired wizard state for user_id, pruning stale entries."""
+        ts = time.monotonic() if now is None else now
+        with self._get_state_lock():
+            self.prune_user_states(now=ts)
+            state = self.user_states.get(user_id)
+            if isinstance(state, dict):
+                state["_updated_at"] = ts
+            return state
+
+    def store_link_context(
+        self,
+        url: str,
+        chat_id: Any,
+        message_id: Optional[int] = None,
+        topic_id: Optional[int] = None,
+        title: str = "",
+    ) -> str:
+        """Store a parsed Telegram link under a compact callback token."""
+        if not hasattr(self, "link_cache") or not isinstance(
+            self.link_cache, OrderedDict
+        ):
+            self.link_cache = OrderedDict()
+        token = secrets.token_hex(4)
+        self.link_cache[token] = {
+            "url": url,
+            "chat_id": chat_id,
+            "message_id": message_id,
+            "topic_id": topic_id,
+            "title": title or str(chat_id),
+        }
+        while len(self.link_cache) > MAX_LINK_CACHE:
+            self.link_cache.popitem(last=False)
+        return token
+
+    def get_link_context(self, token: str) -> Optional[dict]:
+        """Retrieve a cached link context by token."""
+        cache = getattr(self, "link_cache", None)
+        if not isinstance(cache, OrderedDict):
+            return None
+        return cache.get(token)
+
+    def get_active_tasks_snapshot(self) -> List[dict]:
+        """Return JSON-friendly active bot tasks for bot UI and web API."""
+        items: List[dict] = []
+        with self._get_state_lock():
+            entries = list(self.task_node.items())
+        for task_id, node in entries:
+            is_finished = False
+            checker = getattr(node, "is_finish", None)
+            if callable(checker):
+                try:
+                    is_finished = bool(checker())
+                except Exception:
+                    is_finished = False
+            if is_finished:
+                continue
+            task_type_obj = getattr(node, "task_type", None)
+            task_type_name = getattr(task_type_obj, "name", "Download")
+            items.append(
+                {
+                    "task_id": int(task_id),
+                    "task_type": str(task_type_name),
+                    "chat_id": str(getattr(node, "chat_id", "")),
+                    "chat_title": str(
+                        getattr(node, "chat_title", "") or getattr(node, "chat_id", "")
+                    ),
+                    "upload_telegram_chat_id": (
+                        ""
+                        if getattr(node, "upload_telegram_chat_id", None) is None
+                        else str(node.upload_telegram_chat_id)
+                    ),
+                    "download_filter": str(getattr(node, "download_filter", "") or ""),
+                    "total_task": int(getattr(node, "total_task", 0) or 0),
+                    "total_download_task": int(
+                        getattr(node, "total_download_task", 0) or 0
+                    ),
+                    "success_download_task": int(
+                        getattr(node, "success_download_task", 0) or 0
+                    ),
+                    "failed_download_task": int(
+                        getattr(node, "failed_download_task", 0) or 0
+                    ),
+                    "skip_download_task": int(
+                        getattr(node, "skip_download_task", 0) or 0
+                    ),
+                    "total_forward_task": int(
+                        getattr(node, "total_forward_task", 0) or 0
+                    ),
+                    "success_forward_task": int(
+                        getattr(node, "success_forward_task", 0) or 0
+                    ),
+                    "total_download_byte": int(
+                        getattr(node, "total_download_byte", 0) or 0
+                    ),
+                    "is_running": bool(getattr(node, "is_running", False)),
+                }
+            )
+        return items
+
+    def get_listen_rules_snapshot(self) -> List[dict]:
+        """Return active listen_forward rules for bot UI and web API."""
+        items: List[dict] = []
+        with self._get_state_lock():
+            entries = list(self.listen_forward_chat.items())
+        for chat_id, node in entries:
+            if getattr(node, "is_stop_transmission", False):
+                continue
+            items.append(
+                {
+                    "chat_id": str(chat_id),
+                    "chat_title": str(getattr(node, "chat_title", "") or chat_id),
+                    "upload_telegram_chat_id": str(
+                        getattr(node, "upload_telegram_chat_id", "") or ""
+                    ),
+                    "download_filter": str(getattr(node, "download_filter", "") or ""),
+                    "task_id": int(getattr(node, "task_id", 0) or 0),
+                    "forwarded_count": int(
+                        getattr(node, "success_forward_task", 0) or 0
+                    ),
+                    "total_forward_task": int(
+                        getattr(node, "total_forward_task", 0) or 0
+                    ),
+                }
+            )
+        return items
+
+    def stop_listen_rule(self, chat_id_str: str) -> bool:
+        """Stop an active listen_forward rule by chat id string."""
+        with self._get_state_lock():
+            for key, node in list(self.listen_forward_chat.items()):
+                if str(key) == str(chat_id_str):
+                    node.stop_transmission()
+                    self.listen_forward_chat.pop(key, None)
+                    self.task_node.pop(node.task_id, None)
+                    return True
+        return False
 
     def stop_task(self, task_id: str):
         """Stop task"""
-        if task_id == "all":
-            for value in self.task_node.values():
-                value.stop_transmission()
-        else:
-            try:
-                task = self.task_node.get(int(task_id))
-                if task:
-                    task.stop_transmission()
-            except Exception:
-                pass
+        with self._get_state_lock():
+            if task_id == "all":
+                for value in list(self.task_node.values()):
+                    value.stop_transmission()
+            else:
+                try:
+                    task = self.task_node.get(int(task_id))
+                    if task:
+                        task.stop_transmission()
+                except Exception:
+                    pass
 
     async def update_reply_message(self):
         """Update reply message"""
         while self.is_running:
-            for key, value in self.task_node.copy().items():
+            for _, value in self.task_node.copy().items():
                 if value.is_running:
                     await report_bot_status(self.bot, value)
 
@@ -113,23 +393,11 @@ class DownloadBot:
             await asyncio.sleep(3)
 
     def assign_config(self, _config: dict):
-        """assign config from str.
-
-        Parameters
-        ----------
-        _config: dict
-            application config dict
-
-        Returns
-        -------
-        bool
-        """
-
+        """assign config from dict."""
         download_filter = _config.get("download_filter", self.download_filter)
         if isinstance(download_filter, list):
             download_filter = download_filter[0] if download_filter else ""
         self.download_filter = download_filter or ""
-
         return True
 
     def update_config(self):
@@ -170,44 +438,11 @@ class DownloadBot:
             proxy=app.proxy,
         )
 
-        # Command list
-        commands = [
-            types.BotCommand("help", _t("Help")),
-            types.BotCommand(
-                "get_info", _t("Get group and user info from message link")
-            ),
-            types.BotCommand(
-                "download",
-                _t(
-                    "To download the video, use the method to directly enter /download to view"
-                ),
-            ),
-            types.BotCommand(
-                "forward",
-                _t("Forward video, use the method to directly enter /forward to view"),
-            ),
-            types.BotCommand(
-                "listen_forward",
-                _t(
-                    "Listen forward, use the method to directly enter /listen_forward to view"
-                ),
-            ),
-            types.BotCommand(
-                "add_filter",
-                _t(
-                    "Add download filter, use the method to directly enter /add_filter to view"
-                ),
-            ),
-            types.BotCommand("set_language", _t("Set language")),
-            types.BotCommand("stop", _t("Stop bot download or forward")),
-        ]
-
         self.app = app
         self.client = client
         self.add_download_task = add_download_task
         self.download_chat_task = download_chat_task
 
-        # load config
         if os.path.exists(self.config_path):
             with open(self.config_path, encoding="utf-8") as f:
                 config = self._yaml.load(f.read())
@@ -217,7 +452,6 @@ class DownloadBot:
         self._config_loaded = True
 
         await self.bot.start()
-
         self.bot_info = await self.bot.get_me()
 
         for allowed_user_id in self.app.allowed_user_ids:
@@ -230,91 +464,108 @@ class DownloadBot:
         admin = await self.client.get_me()
         self.allowed_user_ids.append(admin.id)
 
-        await self.bot.set_bot_commands(commands)
+        await self.bot.set_bot_commands(bot_ui.bot_commands())
 
+        user_filter = pyrogram.filters.user(self.allowed_user_ids)
+        self.bot.add_handler(
+            MessageHandler(
+                help_command,
+                filters=pyrogram.filters.command(["start", "help"]) & user_filter,
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                status_command,
+                filters=pyrogram.filters.command(["status"]) & user_filter,
+            )
+        )
         self.bot.add_handler(
             MessageHandler(
                 download_from_bot,
-                filters=pyrogram.filters.command(["download"])
-                & pyrogram.filters.user(self.allowed_user_ids),
+                filters=pyrogram.filters.command(["download"]) & user_filter,
             )
         )
         self.bot.add_handler(
             MessageHandler(
                 forward_messages,
-                filters=pyrogram.filters.command(["forward"])
-                & pyrogram.filters.user(self.allowed_user_ids),
+                filters=pyrogram.filters.command(["forward"]) & user_filter,
             )
         )
         self.bot.add_handler(
             MessageHandler(
-                download_forward_media,
-                filters=pyrogram.filters.media
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
-        self.bot.add_handler(
-            MessageHandler(
-                download_from_link,
-                filters=pyrogram.filters.regex(r"^https://t\.me(/|$)")
-                & pyrogram.filters.user(self.allowed_user_ids),
+                forward_to_comments,
+                filters=pyrogram.filters.command(["forward_to_comments"]) & user_filter,
             )
         )
         self.bot.add_handler(
             MessageHandler(
                 set_listen_forward_msg,
-                filters=pyrogram.filters.command(["listen_forward"])
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
-        self.bot.add_handler(
-            MessageHandler(
-                help_command,
-                filters=pyrogram.filters.command(["help"])
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
-        self.bot.add_handler(
-            MessageHandler(
-                get_info,
-                filters=pyrogram.filters.command(["get_info"])
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
-        self.bot.add_handler(
-            MessageHandler(
-                help_command,
-                filters=pyrogram.filters.command(["start"])
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
-        self.bot.add_handler(
-            MessageHandler(
-                set_language,
-                filters=pyrogram.filters.command(["set_language"])
-                & pyrogram.filters.user(self.allowed_user_ids),
+                filters=pyrogram.filters.command(["listen_forward"]) & user_filter,
             )
         )
         self.bot.add_handler(
             MessageHandler(
                 add_filter,
-                filters=pyrogram.filters.command(["add_filter"])
-                & pyrogram.filters.user(self.allowed_user_ids),
+                filters=pyrogram.filters.command(["add_filter"]) & user_filter,
             )
         )
-
+        self.bot.add_handler(
+            MessageHandler(
+                set_language,
+                filters=pyrogram.filters.command(["set_language"]) & user_filter,
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                pause_command,
+                filters=pyrogram.filters.command(["pause"]) & user_filter,
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                resume_command,
+                filters=pyrogram.filters.command(["resume"]) & user_filter,
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                get_info,
+                filters=pyrogram.filters.command(["get_info"]) & user_filter,
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                cancel_command,
+                filters=pyrogram.filters.command(["cancel"]) & user_filter,
+            )
+        )
         self.bot.add_handler(
             MessageHandler(
                 stop,
-                filters=pyrogram.filters.command(["stop"])
-                & pyrogram.filters.user(self.allowed_user_ids),
+                filters=pyrogram.filters.command(["stop"]) & user_filter,
             )
         )
-
         self.bot.add_handler(
-            CallbackQueryHandler(
-                on_query_handler, filters=pyrogram.filters.user(self.allowed_user_ids)
+            MessageHandler(
+                download_forward_media,
+                filters=pyrogram.filters.media & user_filter,
             )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                download_from_link,
+                filters=pyrogram.filters.regex(r"^https://t\.me(/|$)") & user_filter,
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                handle_wizard_input,
+                filters=pyrogram.filters.text & user_filter,
+            ),
+            group=1,
+        )
+        self.bot.add_handler(
+            CallbackQueryHandler(on_query_handler, filters=user_filter)
         )
 
         try:
@@ -323,14 +574,6 @@ class DownloadBot:
             pass
 
         self.reply_task = _bot.app.loop.create_task(_bot.update_reply_message())
-
-        self.bot.add_handler(
-            MessageHandler(
-                forward_to_comments,
-                filters=pyrogram.filters.command(["forward_to_comments"])
-                & pyrogram.filters.user(self.allowed_user_ids),
-            )
-        )
 
 
 _bot = DownloadBot()
@@ -361,209 +604,242 @@ async def stop_download_bot():
         _bot.monitor_task = None
 
 
+async def _edit_or_send(
+    client: pyrogram.Client,
+    chat_id: Any,
+    text: str,
+    reply_markup: Optional[InlineKeyboardMarkup] = None,
+    query: Any = None,
+):
+    """Edit the callback message when available, otherwise send a new message."""
+    kwargs = _reply_kwargs(
+        reply_markup=reply_markup, parse_mode=pyrogram.enums.ParseMode.HTML
+    )
+    if query is not None and getattr(query, "message", None) is not None:
+        try:
+            return await client.edit_message_text(
+                query.message.chat.id, query.message.id, text, **kwargs
+            )
+        except Exception as exc:
+            if "MESSAGE_NOT_MODIFIED" in str(exc).upper():
+                return None
+            logger.debug(f"edit_message_text fallback to send_message: {exc}")
+    return await client.send_message(chat_id, text, **kwargs)
+
+
+def _main_menu() -> Tuple[str, InlineKeyboardMarkup]:
+    """Snapshot live state and render the Control Center card."""
+    _, state, total_speed = get_download_snapshot()
+    return bot_ui.build_main_menu_payload(
+        is_paused=state is DownloadState.StopDownload,
+        total_speed=total_speed,
+        active_count=len(_bot.get_active_tasks_snapshot()),
+        listen_count=len(_bot.get_listen_rules_snapshot()),
+        download_filter=_bot.download_filter,
+    )
+
+
+def _status_card() -> Tuple[str, InlineKeyboardMarkup]:
+    """Snapshot live state and render the active tasks card."""
+    _, state, total_speed = get_download_snapshot()
+    return bot_ui.build_status_payload(
+        is_paused=state is DownloadState.StopDownload,
+        total_speed=total_speed,
+        active_tasks=_bot.get_active_tasks_snapshot(),
+    )
+
+
+def _stop_categories() -> Tuple[str, InlineKeyboardMarkup]:
+    """Count active tasks per category and build the /stop keyboard."""
+    counts = {TaskType.Download: 0, TaskType.Forward: 0, TaskType.ListenForward: 0}
+    for value in _bot.task_node.copy().values():
+        if not value.is_finish() and value.task_type in counts:
+            counts[value.task_type] += 1
+    return bot_ui.build_stop_category_payload(counts)
+
+
 async def send_help_str(client: pyrogram.Client, chat_id):
-    """
-    Sends a help string to the specified chat ID using the provided client.
-
-    Parameters:
-        client (pyrogram.Client): The Pyrogram client used to send the message.
-        chat_id: The ID of the chat to which the message will be sent.
-
-    Returns:
-        str: The help string that was sent.
-
-    Note:
-        The help string includes information about the Telegram Media Downloader bot,
-        its version, and the available commands.
-    """
-
-    update_keyboard = InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "Github",
-                    url="https://github.com/tangyoha/telegram_media_downloader/releases",
-                ),
-                InlineKeyboardButton(
-                    "Join us", url="https://t.me/TeegramMediaDownload"
-                ),
-            ]
-        ]
+    """Send the redesigned Control Center menu card."""
+    text, keyboard = _main_menu()
+    await client.send_message(
+        chat_id,
+        text,
+        parse_mode=pyrogram.enums.ParseMode.HTML,
+        reply_markup=keyboard,
     )
-    latest_release_str = ""
-    # try:
-    #     latest_release = get_latest_release(_bot.app.proxy)
-
-    #     latest_release_str = (
-    #         f"{_t('New Version')}: [{latest_release['name']}]({latest_release['html_url']})\an"
-    #         if latest_release
-    #         else ""
-    #     )
-    # except Exception:
-    #     latest_release_str = ""
-
-    msg = (
-        f"`\n🤖 {_t('Telegram Media Downloader')}\n"
-        f"🌐 {_t('Version')}: {utils.__version__}`\n"
-        f"{latest_release_str}\n"
-        f"{_t('Available commands:')}\n"
-        f"/help - {_t('Show available commands')}\n"
-        f"/get_info - {_t('Get group and user info from message link')}\n"
-        f"/download - {_t('Download messages')}\n"
-        f"/forward - {_t('Forward messages')}\n"
-        f"/listen_forward - {_t('Listen for forwarded messages')}\n"
-        f"/forward_to_comments - {_t('Forward a specific media to a comment section')}\n"
-        f"/set_language - {_t('Set language')}\n"
-        f"/stop - {_t('Stop bot download or forward')}\n\n"
-        # f"/add_replace_ad - {_t('Add replace advertisement filter')}\n"
-        # f"/remove_replace_ad - {_t('Remove replace advertisement filter')}\n"
-        # f"/add_filter_ad - {_t('Add filter advertisement filter')}\n"
-        # f"/remove_filter_ad - {_t('Remove filter advertisement filter')}\n\n"
-        # f"/set_add_ad - {_t('Set add advertisement')}\n\n"
-        f"{_t('**Note**: 1 means the start of the entire chat')},"
-        f"{_t('0 means the end of the entire chat')}\n"
-        f"`[` `]` {_t('means optional, not required')}\n"
-    )
-
-    await client.send_message(chat_id, msg, reply_markup=update_keyboard)
 
 
 async def help_command(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Sends a message with the available commands and their usage.
-
-    Parameters:
-        client (pyrogram.Client): The client instance.
-        message (pyrogram.types.Message): The message object.
-
-    Returns:
-        None
-    """
-
+    """Handle /start and /help by displaying the interactive Control Center."""
     await send_help_str(client, message.chat.id)
 
 
-async def set_language(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Set the language of the bot.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-
-    Returns:
-        None
-    """
-
-    if not message.text or len(message.text.split()) != 2:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /set_language en/ru/zh/ua"),
-        )
-        return
-
-    language_str = message.text.split()[1]
-
-    try:
-        language = Language[language_str.upper()]
-        _bot.app.set_language(language)
-        await client.send_message(
-            message.from_user.id, f"{_t('Language set to')} {language.name}"
-        )
-    except KeyError:
-        await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /set_language en/ru/zh/ua"),
-        )
-
-
-async def get_info(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Async function that retrieves information from a group message link.
-    """
-
-    msg = _t("Invalid command format. Please use /get_info group_message_link")
-
-    if not message.text:
-        await client.send_message(message.from_user.id, msg)
-        return
-
-    args = message.text.split()
-    if len(args) != 2:
-        await client.send_message(
-            message.from_user.id,
-            msg,
-        )
-        return
-
-    try:
-        chat_id, message_id, _ = await parse_link(_bot.client, args[1])
-    except Exception as exc:
-        logger.warning(f"get_info parse_link failed: {exc}")
-        await client.send_message(message.from_user.id, msg)
-        return
-
-    entity = None
-    if chat_id:
-        entity = await _bot.client.get_chat(chat_id)
-
-    if entity:
-        if message_id:
-            _message = await retry(_bot.client.get_messages, args=(chat_id, message_id))
-            if _message:
-                meta_data = MetaData()
-                set_meta_data(meta_data, _message)
-                msg = (
-                    f"`\n"
-                    f"{_t('Group/Channel')}\n"
-                    f"├─ {_t('id')}: {entity.id}\n"
-                    f"├─ {_t('first name')}: {entity.first_name}\n"
-                    f"├─ {_t('last name')}: {entity.last_name}\n"
-                    f"└─ {_t('name')}: {entity.username}\n"
-                    f"{_t('Message')}\n"
-                )
-
-                for key, value in meta_data.data().items():
-                    if key == "send_name":
-                        msg += f"└─ {key}: {value or None}\n"
-                    else:
-                        msg += f"├─ {key}: {value or None}\n"
-
-                msg += "`"
+async def status_command(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Handle /status by displaying active tasks and global controls."""
+    text, keyboard = _status_card()
     await client.send_message(
-        message.from_user.id,
-        msg,
+        message.chat.id,
+        text,
+        parse_mode=pyrogram.enums.ParseMode.HTML,
+        reply_markup=keyboard,
     )
 
 
+async def pause_command(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Pause all downloads globally."""
+    set_download_state(DownloadState.StopDownload)
+    text, keyboard = _main_menu()
+    await client.send_message(
+        message.chat.id,
+        f"⏸ <b>{_t('Downloads paused globally')}</b>\n\n{text}",
+        parse_mode=pyrogram.enums.ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+
+
+async def resume_command(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Resume all downloads globally."""
+    set_download_state(DownloadState.Downloading)
+    text, keyboard = _main_menu()
+    await client.send_message(
+        message.chat.id,
+        f"▶️ <b>{_t('Downloads resumed globally')}</b>\n\n{text}",
+        parse_mode=pyrogram.enums.ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+
+
+async def cancel_command(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Cancel any active interactive wizard session for the user."""
+    user_id = _user_target_id(message)
+    _bot.clear_user_state(user_id)
+    text, keyboard = _main_menu()
+    await client.send_message(
+        user_id,
+        f"✅ {_t('Cancelled')}\n\n{text}",
+        parse_mode=pyrogram.enums.ParseMode.HTML,
+        reply_markup=keyboard,
+    )
+
+
+async def set_language(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Set bot language directly with an argument or show an inline picker."""
+    user_id = _user_target_id(message)
+    if not message.text or len(message.text.split()) == 1:
+        text, keyboard = bot_ui.build_language_payload()
+        await client.send_message(
+            user_id,
+            text,
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+        return
+
+    parts = message.text.split()
+    if len(parts) != 2:
+        await client.send_message(
+            user_id,
+            _t("Invalid command format. Please use /set_language en/ru/zh/ua"),
+        )
+        return
+
+    try:
+        language = Language[parts[1].upper()]
+        _bot.app.set_language(language)
+        if hasattr(client, "set_bot_commands") and callable(client.set_bot_commands):
+            try:
+                await client.set_bot_commands(bot_ui.bot_commands())
+            except Exception as exc:
+                logger.debug(f"set_bot_commands after language change failed: {exc}")
+        await client.send_message(
+            user_id,
+            f"✅ {_t('Language set to')} <b>{html.escape(language.name)}</b>",
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+        )
+    except KeyError:
+        await client.send_message(
+            user_id,
+            _t("Invalid command format. Please use /set_language en/ru/zh/ua"),
+        )
+
+
+async def _send_link_info(
+    client: pyrogram.Client,
+    target_chat_id: Any,
+    link: str,
+    query: Any = None,
+):
+    """Inspect a Telegram link and render a formatted HTML metadata card."""
+    fallback_msg = _t("Invalid command format. Please use /get_info group_message_link")
+    try:
+        chat_id, message_id, topic_id = await parse_link(_bot.client, link)
+    except Exception as exc:
+        logger.warning(f"get_info parse_link failed: {exc}")
+        await _edit_or_send(client, target_chat_id, html.escape(fallback_msg), query=query)
+        return
+
+    entity = await _bot.client.get_chat(chat_id) if chat_id else None
+    if not entity:
+        await _edit_or_send(client, target_chat_id, html.escape(fallback_msg), query=query)
+        return
+
+    title = bot_ui.chat_display_name(entity, chat_id)
+    meta_items = None
+    if message_id:
+        _message = await retry(_bot.client.get_messages, args=(chat_id, message_id))
+        if _message:
+            meta_data = MetaData()
+            set_meta_data(meta_data, _message)
+            meta_items = meta_data.data()
+
+    token = _bot.store_link_context(link, chat_id, message_id, topic_id, title)
+    card_text, keyboard = bot_ui.build_link_info_payload(
+        entity=entity,
+        chat_id=chat_id,
+        title=title,
+        token=token,
+        message_id=message_id,
+        topic_id=topic_id,
+        meta_items=meta_items,
+    )
+    await _edit_or_send(
+        client, target_chat_id, card_text, reply_markup=keyboard, query=query
+    )
+
+
+async def get_info(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Retrieve formatted info from a Telegram link."""
+    user_id = _user_target_id(message)
+    msg = _t("Invalid command format. Please use /get_info group_message_link")
+    if not message.text or len(message.text.split()) != 2:
+        await client.send_message(user_id, msg)
+        return
+    await _send_link_info(client, user_id, message.text.split()[1])
+
+
 async def add_filter(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Set the download filter of the bot.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-
-    Returns:
-        None
-    """
-
+    """Set global download filter directly or open the interactive filter card."""
+    user_id = _user_target_id(message)
     if not message.text:
         await client.send_message(
-            message.from_user.id,
+            user_id,
             _t("Invalid command format. Please use /add_filter your filter"),
         )
         return
 
     args = message.text.split(maxsplit=1)
     if len(args) != 2:
+        text, keyboard = bot_ui.build_filter_payload(_bot.download_filter)
         await client.send_message(
-            message.from_user.id,
-            _t("Invalid command format. Please use /add_filter your filter"),
+            user_id,
+            text,
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+            reply_markup=keyboard,
         )
         return
 
-    filter_str = replace_date_time(args[1])
+    raw_expr = args[1]
+    filter_str = replace_date_time(raw_expr)
     res, err = _bot._validation_filter.check_filter(  # pylint: disable=protected-access
         filter_str
     )
@@ -571,13 +847,16 @@ async def add_filter(client: pyrogram.Client, message: pyrogram.types.Message):
         _bot.download_filter = filter_str
         _bot.update_config()
         await client.send_message(
-            message.from_user.id, f"{_t('Add download filter')} : {args[1]}"
+            user_id,
+            f"✅ {_t('Add download filter')}: <code>{html.escape(raw_expr)}</code>",
+            parse_mode=pyrogram.enums.ParseMode.HTML,
         )
     else:
         await client.send_message(
-            message.from_user.id, f"{err}\n{_t('Check error, please add again!')}"
+            user_id,
+            f"❌ {html.escape(str(err))}\n{_t('Check error, please add again!')}",
+            parse_mode=pyrogram.enums.ParseMode.HTML,
         )
-    return
 
 
 async def direct_download(
@@ -586,172 +865,131 @@ async def direct_download(
     message: pyrogram.types.Message,
     download_message: pyrogram.types.Message,
     client: Optional[pyrogram.Client] = None,
+    chat_title: str = "",
 ):
     """Direct Download"""
-
-    replay_message = "Direct download..."
+    user_id = _user_target_id(message)
+    replay_message = f"📥 {_t('Downloading')}..."
     last_reply_message = await download_bot.bot.send_message(
-        message.from_user.id, replay_message, reply_to_message_id=message.id
+        user_id,
+        replay_message,
+        **_reply_kwargs(
+            reply_to_message_id=getattr(message, "id", None),
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+        ),
     )
 
     node = TaskNode(
         chat_id=chat_id,
-        from_user_id=message.from_user.id,
+        from_user_id=user_id,
         reply_message_id=last_reply_message.id,
         replay_message=replay_message,
         limit=1,
         bot=download_bot.bot,
         task_id=_bot.gen_task_id(),
     )
-
+    node.chat_title = chat_title or str(chat_id)
     node.client = client
 
     _bot.add_task_node(node)
-
-    await _bot.add_download_task(
-        download_message,
-        node,
-    )
-
+    await _bot.add_download_task(download_message, node)
     node.is_running = True
 
 
 async def download_forward_media(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
-    """
-    Downloads the media from a forwarded message.
-
-    Parameters:
-        client (pyrogram.Client): The client instance.
-        message (pyrogram.types.Message): The message object.
-
-    Returns:
-        None
-    """
-
+    """Downloads the media from a forwarded message."""
+    user_id = _user_target_id(message)
     if message.media and getattr(message, message.media.value):
-        await direct_download(_bot, message.from_user.id, message, message, client)
+        title = bot_ui.chat_display_name(
+            getattr(message, "forward_from_chat", None)
+            or getattr(message, "chat", None),
+            user_id,
+        )
+        await direct_download(
+            _bot, user_id, message, message, client, chat_title=title
+        )
         return
 
     await client.send_message(
-        message.from_user.id,
+        user_id,
         f"1. {_t('Direct download, directly forward the message to your robot')}\n\n",
         parse_mode=pyrogram.enums.ParseMode.HTML,
     )
 
 
 async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Downloads a single message from a Telegram link.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the Telegram link.
-
-    Returns:
-        None
-    """
-
+    """Present a Quick Action Card for any sent Telegram link (message or channel)."""
     if not message.text or not message.text.startswith("https://t.me"):
         return
 
+    user_id = _user_target_id(message)
     msg = (
         f"1. {_t('Directly download a single message')}\n"
         "<i>https://t.me/12000000/1</i>\n\n"
     )
-
     text = message.text.split()
     if len(text) != 1:
         await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+            user_id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
         )
         return
 
+    url = text[0]
     try:
-        chat_id, message_id, _ = await parse_link(_bot.client, text[0])
+        chat_id, message_id, topic_id = await parse_link(_bot.client, url)
     except Exception as exc:
         logger.warning(f"download_from_link parse_link failed: {exc}")
         await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+            user_id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
         )
         return
 
-    entity = None
-    if chat_id:
-        entity = await _bot.client.get_chat(chat_id)
-    if entity:
-        if message_id:
-            download_message = await retry(
-                _bot.client.get_messages, args=(chat_id, message_id)
-            )
-            if download_message:
-                await direct_download(_bot, entity.id, message, download_message)
-            else:
-                await client.send_message(
-                    message.from_user.id,
-                    f"{_t('From')} {entity.title} {_t('download')} {message_id} {_t('error')}!",
-                    reply_to_message_id=message.id,
-                )
+    entity = await _bot.client.get_chat(chat_id) if chat_id else None
+    if not entity:
+        await client.send_message(
+            user_id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+        )
         return
 
+    title = bot_ui.chat_display_name(entity, chat_id)
+    token = _bot.store_link_context(url, entity.id, message_id, topic_id, title)
+    card_text, keyboard = bot_ui.build_link_card_payload(
+        url, title, token, message_id=message_id, topic_id=topic_id
+    )
     await client.send_message(
-        message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+        user_id,
+        card_text,
+        **_reply_kwargs(
+            reply_to_message_id=getattr(message, "id", None),
+            reply_markup=keyboard,
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+        ),
     )
 
 
-# pylint: disable = R0912, R0915,R0914
-
-
-async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Message):
-    """Download from bot"""
-
-    msg = (
-        f"{_t('Parameter error, please enter according to the reference format')}:\n\n"
-        f"1. {_t('Download all messages of common group')}\n"
-        "<i>/download https://t.me/fkdhlg 1 0</i>\n\n"
-        f"{_t('The private group (channel) link is a random group message link')}\n\n"
-        f"2. {_t('The download starts from the N message to the end of the M message')}. "
-        f"{_t('When M is 0, it means the last message. The filter is optional')}\n"
-        f"<i>/download https://t.me/12000000 N M [filter]</i>\n\n"
-    )
-
-    if not message.text:
-        await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
-        )
-        return
-
-    args = message.text.split(maxsplit=4)
-    if len(args) < 4:
-        await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
-        )
-        return
-
-    url = args[1]
-    try:
-        start_offset_id = int(args[2])
-        end_offset_id = int(args[3])
-    except Exception:
-        await client.send_message(
-            message.from_user.id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
-        )
-        return
-
+async def _start_range_download(
+    client: pyrogram.Client,
+    user_id: Any,
+    url: str,
+    start_offset_id: int,
+    end_offset_id: int,
+    download_filter: Optional[str] = None,
+    reply_to_message_id: Optional[int] = None,
+):
+    """Create and schedule a TaskNode for a chat range download."""
     limit = 0
     if end_offset_id:
         if end_offset_id < start_offset_id:
             await client.send_message(
-                message.from_user.id,
+                user_id,
                 f"end_offset_id({end_offset_id}) < start_offset_id({start_offset_id})",
-                reply_to_message_id=message.id,
+                **_reply_kwargs(reply_to_message_id=reply_to_message_id),
             )
             return
-
         limit = end_offset_id - start_offset_id + 1
 
-    download_filter: Optional[str] = args[4] if len(args) > 4 else None
     if not download_filter:
         download_filter = _bot.download_filter or None
 
@@ -764,62 +1002,121 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
         )
         if not res:
             await client.send_message(
-                message.from_user.id, err, reply_to_message_id=message.id
+                user_id,
+                f"❌ {html.escape(str(err))}",
+                **_reply_kwargs(
+                    reply_to_message_id=reply_to_message_id,
+                    parse_mode=pyrogram.enums.ParseMode.HTML,
+                ),
             )
             return
+
     try:
-        entity = None
         chat_id, _, _ = await parse_link(_bot.client, url)
-        if chat_id:
-            entity = await _bot.client.get_chat(chat_id)
-        if entity:
-            chat_title = entity.title
-            reply_message = f"from {chat_title} "
-            chat_download_config = ChatDownloadConfig()
-            chat_download_config.last_read_message_id = start_offset_id
-            chat_download_config.download_filter = download_filter
-            reply_message += (
-                f"download message id = {start_offset_id} - {end_offset_id} !"
+        entity = await _bot.client.get_chat(chat_id) if chat_id else None
+        if not entity:
+            await client.send_message(
+                user_id,
+                _t("Invalid chat link"),
+                **_reply_kwargs(reply_to_message_id=reply_to_message_id),
             )
-            last_reply_message = await client.send_message(
-                message.from_user.id, reply_message, reply_to_message_id=message.id
-            )
-            node = TaskNode(
-                chat_id=entity.id,
-                from_user_id=message.from_user.id,
-                reply_message_id=last_reply_message.id,
-                replay_message=reply_message,
-                limit=limit,
-                start_offset_id=start_offset_id,
-                end_offset_id=end_offset_id,
-                bot=_bot.bot,
-                task_id=_bot.gen_task_id(),
-            )
-            _bot.add_task_node(node)
-            task = _bot.app.loop.create_task(
-                _bot.download_chat_task(_bot.client, chat_download_config, node)
-            )
+            return
+        chat_title = bot_ui.chat_display_name(entity, chat_id)
+        end_label = str(end_offset_id) if end_offset_id else "∞"
+        reply_message = (
+            f"📥 <b>{html.escape(chat_title)}</b>\n"
+            f"{_t('Message ID')}: <code>{start_offset_id} → {end_label}</code>"
+        )
+        chat_download_config = ChatDownloadConfig()
+        chat_download_config.last_read_message_id = start_offset_id
+        chat_download_config.download_filter = download_filter
+        last_reply_message = await client.send_message(
+            user_id,
+            reply_message,
+            **_reply_kwargs(
+                reply_to_message_id=reply_to_message_id,
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+            ),
+        )
+        node = TaskNode(
+            chat_id=entity.id,
+            from_user_id=user_id,
+            reply_message_id=last_reply_message.id,
+            replay_message=reply_message,
+            limit=limit,
+            start_offset_id=start_offset_id,
+            end_offset_id=end_offset_id,
+            bot=_bot.bot,
+            task_id=_bot.gen_task_id(),
+        )
+        node.chat_title = chat_title
+        _bot.add_task_node(node)
+        task = _bot.app.loop.create_task(
+            _bot.download_chat_task(_bot.client, chat_download_config, node)
+        )
 
-            def _on_download_done(fut):
-                try:
-                    exc = fut.exception()
-                except (asyncio.CancelledError, AttributeError):
-                    return
-                if exc:
-                    logger.error(f"Bot download task {node.task_id} failed: {exc}")
-                    node.stop_transmission()
-                    _bot.remove_task_node(node.task_id)
+        def _on_download_done(fut):
+            try:
+                exc = fut.exception()
+            except (asyncio.CancelledError, AttributeError):
+                return
+            if exc:
+                logger.error(f"Bot download task {node.task_id} failed: {exc}")
+                node.stop_transmission()
+                _bot.remove_task_node(node.task_id)
 
-            if hasattr(task, "add_done_callback"):
-                task.add_done_callback(_on_download_done)
+        if hasattr(task, "add_done_callback"):
+            task.add_done_callback(_on_download_done)
     except Exception as e:
         await client.send_message(
-            message.from_user.id,
-            f"{_t('chat input error, please enter the channel or group link')}\n\n"
-            f"{_t('Error type')}: {e.__class__}"
-            f"{_t('Exception message')}: {e}",
+            user_id,
+            f"⚠️ {_t('chat input error, please enter the channel or group link')}\n\n"
+            f"<code>{html.escape(str(e))}</code>",
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+        )
+
+
+async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Handle /download with CLI args or launch the guided download wizard."""
+    user_id = _user_target_id(message)
+    if not message.text or len(message.text.split()) == 1:
+        await _begin_wizard(client, user_id, "download")
+        return
+
+    msg = (
+        f"{_t('Parameter error, please enter according to the reference format')}:\n\n"
+        f"1. {_t('Download all messages of common group')}\n"
+        "<i>/download https://t.me/fkdhlg 1 0</i>\n\n"
+        f"{_t('The private group (channel) link is a random group message link')}\n\n"
+        f"2. {_t('The download starts from the N message to the end of the M message')}. "
+        f"{_t('When M is 0, it means the last message. The filter is optional')}\n"
+        f"<i>/download https://t.me/12000000 N M [filter]</i>\n\n"
+    )
+    args = message.text.split(maxsplit=4)
+    if len(args) < 4:
+        await client.send_message(
+            user_id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
         )
         return
+
+    try:
+        start_offset_id = int(args[2])
+        end_offset_id = int(args[3])
+    except Exception:
+        await client.send_message(
+            user_id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
+        )
+        return
+
+    await _start_range_download(
+        client,
+        user_id,
+        args[1],
+        start_offset_id,
+        end_offset_id,
+        download_filter=args[4] if len(args) > 4 else None,
+        reply_to_message_id=getattr(message, "id", None),
+    )
 
 
 async def get_forward_task_node(
@@ -834,28 +1131,28 @@ async def get_forward_task_node(
     reply_comment: bool = False,
 ):
     """Get task node"""
+    user_id = _user_target_id(message)
+    reply_to_id = getattr(message, "id", None)
     limit: int = 0
 
     if end_offset_id:
         if end_offset_id < offset_id:
             await client.send_message(
-                message.from_user.id,
+                user_id,
                 f" end_offset_id({end_offset_id}) < start_offset_id({offset_id}),"
-                f" end_offset_id{_t('must be greater than')} offset_id",
+                f" end_offset_id {_t('must be greater than')} offset_id",
             )
             return None
-
         limit = end_offset_id - offset_id + 1
 
     src_chat_id, _, _ = await parse_link(_bot.client, src_chat_link)
     dst_chat_id, target_msg_id, topic_id = await parse_link(_bot.client, dst_chat_link)
-
     if not src_chat_id or not dst_chat_id:
         logger.info(f"{src_chat_id} {dst_chat_id}")
         await client.send_message(
-            message.from_user.id,
-            _t("Invalid chat link") + f"{src_chat_id} {dst_chat_id}",
-            reply_to_message_id=message.id,
+            user_id,
+            _t("Invalid chat link") + f" {src_chat_id} {dst_chat_id}",
+            **_reply_kwargs(reply_to_message_id=reply_to_id),
         )
         return None
 
@@ -864,20 +1161,22 @@ async def get_forward_task_node(
         dst_chat = await _bot.client.get_chat(dst_chat_id)
     except Exception as e:
         await client.send_message(
-            message.from_user.id,
-            f"{_t('Invalid chat link')} {e}",
-            reply_to_message_id=message.id,
+            user_id,
+            f"{_t('Invalid chat link')} <code>{html.escape(str(e))}</code>",
+            **_reply_kwargs(
+                reply_to_message_id=reply_to_id,
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+            ),
         )
         logger.exception(f"get chat error: {e}")
         return None
 
     me = await client.get_me()
     if dst_chat.id == me.id:
-        # TODO: when bot receive message judge if download
         await client.send_message(
-            message.from_user.id,
+            user_id,
             _t("Cannot be forwarded to this bot, will cause an infinite loop"),
-            reply_to_message_id=message.id,
+            **_reply_kwargs(reply_to_message_id=reply_to_id),
         )
         return None
 
@@ -892,19 +1191,19 @@ async def get_forward_task_node(
         )
         if not res:
             await client.send_message(
-                message.from_user.id, err, reply_to_message_id=message.id
+                user_id, err, **_reply_kwargs(reply_to_message_id=reply_to_id)
             )
             return None
 
     last_reply_message = await client.send_message(
-        message.from_user.id,
+        user_id,
         "Forwarding message, please wait...",
-        reply_to_message_id=message.id,
+        **_reply_kwargs(reply_to_message_id=reply_to_id),
     )
 
     node = TaskNode(
         chat_id=src_chat.id,
-        from_user_id=message.from_user.id,
+        from_user_id=user_id,
         upload_telegram_chat_id=dst_chat.id,
         reply_message_id=last_reply_message.id,
         replay_message=last_reply_message.text,
@@ -918,6 +1217,7 @@ async def get_forward_task_node(
         task_type=task_type,
         topic_id=topic_id,
     )
+    node.chat_title = bot_ui.chat_display_name(src_chat, src_chat.id)
 
     if target_msg_id and reply_comment:
         try:
@@ -937,7 +1237,7 @@ async def get_forward_task_node(
 
     if node.upload_user is _bot.client:
         await client.edit_message_text(
-            message.from_user.id,
+            user_id,
             last_reply_message.id,
             "Note that the robot may not be in the target group,"
             " use the user account to forward",
@@ -946,61 +1246,13 @@ async def get_forward_task_node(
     return node
 
 
-# pylint: disable = R0914
-async def forward_message_impl(
-    client: pyrogram.Client, message: pyrogram.types.Message, reply_comment: bool
+async def _execute_forward_node(
+    client: pyrogram.Client,
+    user_id: Any,
+    node: TaskNode,
+    offset_id: int,
 ):
-    """
-    Forward message
-    """
-
-    async def report_error(client: pyrogram.Client, message: pyrogram.types.Message):
-        """Report error"""
-
-        await client.send_message(
-            message.from_user.id,
-            f"{_t('Invalid command format')}."
-            f"{_t('Please use')} "
-            "/forward https://t.me/c/src_chat https://t.me/c/dst_chat "
-            f"1 400 `[`{_t('Filter')}`]`\n",
-        )
-
-    if not message.text:
-        await report_error(client, message)
-        return
-
-    args = message.text.split(maxsplit=5)
-    if len(args) < 5:
-        await report_error(client, message)
-        return
-
-    src_chat_link = args[1]
-    dst_chat_link = args[2]
-
-    try:
-        offset_id = int(args[3])
-        end_offset_id = int(args[4])
-    except Exception:
-        await report_error(client, message)
-        return
-
-    download_filter = args[5] if len(args) > 5 else None
-
-    node = await get_forward_task_node(
-        client,
-        message,
-        TaskType.Forward,
-        src_chat_link,
-        dst_chat_link,
-        offset_id,
-        end_offset_id,
-        download_filter,
-        reply_comment,
-    )
-
-    if not node:
-        return
-
+    """Run forwarding loop for an already-created TaskNode."""
     if not node.has_protected_content:
         node.is_running = True
         stopped_or_errored = False
@@ -1018,17 +1270,16 @@ async def forward_message_impl(
                 if node.is_stop_transmission:
                     stopped_or_errored = True
                     await client.edit_message_text(
-                        message.from_user.id,
-                        node.reply_message_id,
-                        f"{_t('Stop Forward')}",
+                        user_id, node.reply_message_id, f"{_t('Stop Forward')}"
                     )
                     break
         except Exception as e:
             stopped_or_errored = True
             await client.edit_message_text(
-                message.from_user.id,
+                user_id,
                 node.reply_message_id,
-                f"{_t('Error forwarding message')} {e}",
+                f"⚠️ {_t('Error forwarding message')}: <code>{html.escape(str(e))}</code>",
+                parse_mode=pyrogram.enums.ParseMode.HTML,
             )
         finally:
             if not stopped_or_errored:
@@ -1038,17 +1289,54 @@ async def forward_message_impl(
         await forward_msg(node, offset_id)
 
 
+async def forward_message_impl(
+    client: pyrogram.Client, message: pyrogram.types.Message, reply_comment: bool
+):
+    """Forward message."""
+    user_id = _user_target_id(message)
+
+    async def report_error():
+        await client.send_message(
+            user_id,
+            f"{_t('Invalid command format')}. {_t('Please use')} "
+            "/forward https://t.me/c/src_chat https://t.me/c/dst_chat "
+            f"1 400 [{_t('Filter')}]\n",
+        )
+
+    if not message.text:
+        await report_error()
+        return
+    args = message.text.split(maxsplit=5)
+    if len(args) < 5:
+        await report_error()
+        return
+    try:
+        offset_id = int(args[3])
+        end_offset_id = int(args[4])
+    except Exception:
+        await report_error()
+        return
+
+    node = await get_forward_task_node(
+        client,
+        message,
+        TaskType.Forward,
+        args[1],
+        args[2],
+        offset_id,
+        end_offset_id,
+        args[5] if len(args) > 5 else None,
+        reply_comment,
+    )
+    if node:
+        await _execute_forward_node(client, user_id, node, offset_id)
+
+
 async def forward_messages(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Forwards messages from one chat to another.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-
-    Returns:
-        None
-    """
+    """Handle /forward with CLI args or launch the guided forward wizard."""
+    if not message.text or len(message.text.split()) == 1:
+        await _begin_wizard(client, _user_target_id(message), "forward")
+        return None
     return await forward_message_impl(client, message, False)
 
 
@@ -1090,37 +1378,24 @@ async def forward_normal_content(
 
 
 async def forward_msg(node: TaskNode, message_id: int):
-    """Forward normal message"""
-
+    """Forward protected message by downloading then uploading."""
     chat_download_config = ChatDownloadConfig()
     chat_download_config.last_read_message_id = message_id
     chat_download_config.download_filter = node.download_filter  # type: ignore
-
     await _bot.download_chat_task(_bot.client, chat_download_config, node)
 
 
 async def check_new_messages(
     client: pyrogram.Client, chat_id: int, node: TaskNode, last_message_id: int = 0
 ):
-    """
-    Checks for new messages in the chat and forwards them.
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client
-        chat_id (int): The chat ID to monitor
-        node (TaskNode): The task node containing forwarding configuration
-        last_message_id (int): The ID of the last processed message
-    """
+    """Checks for new messages in the chat and forwards them."""
     try:
-        # Only get the most recent message if last_message_id is 0
         if last_message_id == 0:
             async for message in get_chat_history_v2(  # type: ignore
-                client, chat_id, limit=1, node=node  # Get only the latest message
+                client, chat_id, limit=1, node=node
             ):
-                last_message_id = message.id
-                return last_message_id
+                return message.id
 
-        # Otherwise check for new messages after last_message_id
         async for message in get_chat_history_v2(  # type: ignore
             client,
             chat_id,
@@ -1140,17 +1415,12 @@ async def check_new_messages(
                 last_message_id = message.id
     except Exception as e:
         logger.exception(f"Error checking new messages in chat {chat_id}: {e}")
-
     return last_message_id
 
 
 async def start_message_monitor():
-    """
-    Starts monitoring all chats that need to be forwarded.
-    Runs every 60 seconds to check for new messages.
-    """
-    last_message_ids = {}  # 存储每个聊天的最后处理的消息ID
-
+    """Monitors all chats registered for listen_forward every 60 seconds."""
+    last_message_ids: dict = {}
     while _bot.is_running:
         try:
             for chat_id, node in list(_bot.listen_forward_chat.items()):
@@ -1158,60 +1428,19 @@ async def start_message_monitor():
                     _bot.listen_forward_chat.pop(chat_id, None)
                     last_message_ids.pop(chat_id, None)
                     continue
-
                 last_id = last_message_ids.get(chat_id, 0)
                 new_last_id = await check_new_messages(
                     _bot.client, chat_id, node, last_id
                 )
                 if _bot.listen_forward_chat.get(chat_id) is node:
                     last_message_ids[chat_id] = new_last_id
-
         except Exception as e:
             logger.exception(f"Error in message monitor: {e}")
+        await asyncio.sleep(60)
 
-        await asyncio.sleep(60)  # 每60秒检查一次
 
-
-async def set_listen_forward_msg(
-    client: pyrogram.Client, message: pyrogram.types.Message
-):
-    """
-    Set the chat to listen for forwarded messages.
-    """
-    if not message.text:
-        await client.send_message(
-            message.from_user.id,
-            f"{_t('Invalid command format')}. {_t('Please use')} /listen_forward "
-            f"https://t.me/c/src_chat https://t.me/c/dst_chat [{_t('Filter')}]\n",
-        )
-        return
-
-    args = message.text.split(maxsplit=3)
-
-    if len(args) < 3:
-        await client.send_message(
-            message.from_user.id,
-            f"{_t('Invalid command format')}. {_t('Please use')} /listen_forward "
-            f"https://t.me/c/src_chat https://t.me/c/dst_chat [{_t('Filter')}]\n",
-        )
-        return
-
-    src_chat_link = args[1]
-    dst_chat_link = args[2]
-    download_filter = args[3] if len(args) > 3 else None
-
-    node = await get_forward_task_node(
-        client,
-        message,
-        TaskType.ListenForward,
-        src_chat_link,
-        dst_chat_link,
-        download_filter=download_filter,
-    )
-
-    if not node:
-        return
-
+def _register_listen_node(node: TaskNode):
+    """Activate a ListenForward node and start the background monitor if needed."""
     if node.chat_id in _bot.listen_forward_chat:
         existing_node = _bot.listen_forward_chat[node.chat_id]
         existing_node.stop_transmission()
@@ -1232,29 +1461,102 @@ async def set_listen_forward_msg(
         _bot.monitor_task = _bot.app.loop.create_task(start_message_monitor())
 
 
-async def stop(client: pyrogram.Client, message: pyrogram.types.Message):
-    """Stops listening for forwarded messages."""
+async def set_listen_forward_msg(
+    client: pyrogram.Client, message: pyrogram.types.Message
+):
+    """Handle /listen_forward with CLI args or launch the guided wizard."""
+    user_id = _user_target_id(message)
+    if not message.text or len(message.text.split()) == 1:
+        await _begin_wizard(client, user_id, "listen")
+        return
 
+    args = message.text.split(maxsplit=3)
+    if len(args) < 3:
+        await client.send_message(
+            user_id,
+            f"{_t('Invalid command format')}. {_t('Please use')} /listen_forward "
+            f"https://t.me/c/src_chat https://t.me/c/dst_chat [{_t('Filter')}]\n",
+        )
+        return
+
+    node = await get_forward_task_node(
+        client,
+        message,
+        TaskType.ListenForward,
+        args[1],
+        args[2],
+        download_filter=args[3] if len(args) > 3 else None,
+    )
+    if node:
+        _register_listen_node(node)
+
+
+def _wizard_deps() -> bot_wizard.WizardDeps:
+    """Assemble live module callbacks for bot_wizard."""
+    return bot_wizard.WizardDeps(
+        bot=_bot,
+        edit_or_send=_edit_or_send,
+        main_menu=_main_menu,
+        status_card=_status_card,
+        stop_categories=_stop_categories,
+        user_target_id=_user_target_id,
+        callback_user_id=_callback_user_id,
+        callback_chat_id=_callback_chat_id,
+        direct_download=direct_download,
+        send_link_info=_send_link_info,
+        start_range_download=_start_range_download,
+        get_forward_task_node=get_forward_task_node,
+        execute_forward_node=_execute_forward_node,
+        register_listen_node=_register_listen_node,
+        retry_call=retry,
+    )
+
+
+async def _begin_wizard(
+    client: pyrogram.Client,
+    user_id: Any,
+    mode: str,
+    *,
+    state_key: Any = None,
+    src_link: Optional[str] = None,
+    src_title: str = "",
+    query: Any = None,
+):
+    """Delegate wizard startup to module.bot_wizard."""
+    return await bot_wizard.begin_wizard(
+        _wizard_deps(),
+        client,
+        user_id,
+        mode,
+        state_key=state_key,
+        src_link=src_link,
+        src_title=src_title,
+        query=query,
+    )
+
+
+async def _resolve_latest_range(chat_id_or_link: str, count: int) -> Tuple[int, int]:
+    """Delegate latest-range resolution to module.bot_wizard."""
+    return await bot_wizard.resolve_latest_range(
+        _wizard_deps(), chat_id_or_link, count
+    )
+
+
+async def handle_wizard_input(
+    client: pyrogram.Client, message: pyrogram.types.Message
+):
+    """Delegate wizard text input handling to module.bot_wizard."""
+    return await bot_wizard.handle_wizard_input(_wizard_deps(), client, message)
+
+
+async def stop(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Display interactive stop category menu with active task counts."""
+    text, keyboard = _stop_categories()
     await client.send_message(
         message.chat.id,
-        _t("Please select:"),
-        reply_markup=InlineKeyboardMarkup(
-            [
-                [
-                    InlineKeyboardButton(
-                        _t("Stop Download"), callback_data="stop_download"
-                    ),
-                    InlineKeyboardButton(
-                        _t("Stop Forward"), callback_data="stop_forward"
-                    ),
-                ],
-                [  # Second row
-                    InlineKeyboardButton(
-                        _t("Stop Listen Forward"), callback_data="stop_listen_forward"
-                    )
-                ],
-            ]
-        ),
+        text,
+        parse_mode=pyrogram.enums.ParseMode.HTML,
+        reply_markup=keyboard,
     )
 
 
@@ -1264,85 +1566,85 @@ async def stop_task(
     queryHandler: str,
     task_type: TaskType,
 ):
-    """Stop task"""
-    if query.data == queryHandler:
-        buttons: List[List[InlineKeyboardButton]] = []
-        temp_buttons: List[InlineKeyboardButton] = []
-        for key, value in _bot.task_node.copy().items():
-            if not value.is_finish() and value.task_type is task_type:
-                if len(temp_buttons) == 3:
-                    buttons.append(temp_buttons)
-                    temp_buttons = []
-                temp_buttons.append(
-                    InlineKeyboardButton(
-                        f"{key}", callback_data=f"{queryHandler} task {key}"
-                    )
-                )
-        if temp_buttons:
-            buttons.append(temp_buttons)
+    """Delegate legacy/descriptive stop task picker to module.bot_wizard."""
+    return await bot_wizard.handle_stop_task(
+        _wizard_deps(),
+        client,
+        query,
+        queryHandler,
+        task_type,
+        _decode_callback_data(query.data),
+    )
 
-        if buttons:
-            buttons.insert(
-                0,
-                [
-                    InlineKeyboardButton(
-                        _t("all"), callback_data=f"{queryHandler} task all"
-                    )
-                ],
-            )
-            await client.edit_message_text(
-                query.message.chat.id,
-                query.message.id,
-                f"{_t('Stop')} {_t(task_type.name)}...",
-                reply_markup=InlineKeyboardMarkup(buttons),
-            )
+
+async def _handle_link_callback(
+    client: pyrogram.Client, query: pyrogram.types.CallbackQuery, data: str
+):
+    """Delegate link callback handling to module.bot_wizard."""
+    return await bot_wizard.handle_link_callback(_wizard_deps(), client, query, data)
+
+
+async def _handle_wizard_callback(
+    client: pyrogram.Client, query: pyrogram.types.CallbackQuery, data: str
+):
+    """Delegate wizard callback handling to module.bot_wizard."""
+    return await bot_wizard.handle_wizard_callback(
+        _wizard_deps(), client, query, data
+    )
+
+
+async def _handle_control_or_menu(
+    client: pyrogram.Client,
+    query: pyrogram.types.CallbackQuery,
+    data: str,
+    target_id: Any,
+) -> bool:
+    """Delegate menu/control/filter/task/listen callbacks to module.bot_wizard."""
+    return await bot_wizard.handle_control_or_menu(
+        _wizard_deps(), client, query, data, target_id
+    )
+
+
+async def _answer_query(query: Any, text: str = "") -> None:
+    """Safely answer a Telegram callback query with an optional toast message."""
+    if hasattr(query, "answer") and callable(query.answer):
+        if text:
+            await query.answer(text)
         else:
-            await client.edit_message_text(
-                query.message.chat.id,
-                query.message.id,
-                f"{_t('No Task')}",
-            )
-    else:
-        raw_data = query.data
-        data_text = (
-            raw_data.decode("utf-8", errors="replace")
-            if isinstance(raw_data, bytes)
-            else (raw_data or "")
-        )
-        parts = data_text.split(" ")
-        if len(parts) < 3:
-            return
-        task_id = parts[2]
-        await client.edit_message_text(
-            query.message.chat.id,
-            query.message.id,
-            f"{_t('Stop')} {_t(task_type.name)}...",
-        )
-        _bot.stop_task(task_id)
+            await query.answer()
 
 
 async def on_query_handler(
     client: pyrogram.Client, query: pyrogram.types.CallbackQuery
 ):
-    """
-    Asynchronous function that handles query callbacks.
+    """Unified callback dispatcher for menus, tasks, links, wizards, filters, and legacy stop."""
+    data = _decode_callback_data(query.data)
+    target_id = _callback_chat_id(query)
 
-    Parameters:
-        client (pyrogram.Client): The Pyrogram client object.
-        query (pyrogram.types.CallbackQuery): The callback query object.
+    if data.startswith("task:refresh:"):
+        node = None
+        try:
+            node = _bot.task_node.get(int(data.split(":", 2)[2]))
+        except ValueError:
+            node = None
+        if node is None:
+            await _answer_query(query, _t("No Task"))
+            return
+        await _answer_query(query)
+        await report_bot_status(client, node, immediate_reply=True)
+        return
 
-    Returns:
-        None
-    """
-    if hasattr(query, "answer") and callable(query.answer):
-        await query.answer()
+    await _answer_query(query)
 
-    raw_data = query.data
-    data = (
-        raw_data.decode("utf-8", errors="replace")
-        if isinstance(raw_data, bytes)
-        else (raw_data or "")
-    )
+    if await _handle_control_or_menu(client, query, data, target_id):
+        return
+    if data.startswith("link:"):
+        await _handle_link_callback(client, query, data)
+        return
+    if data.startswith("wiz:"):
+        await _handle_wizard_callback(client, query, data)
+        return
+
     for it in QueryHandler:
         queryHandler = QueryHandlerStr.get_str(it.value)
         if data == queryHandler or data.startswith(f"{queryHandler} "):
@@ -1351,13 +1653,5 @@ async def on_query_handler(
 
 
 async def forward_to_comments(client: pyrogram.Client, message: pyrogram.types.Message):
-    """
-    Forwards specified media to a designated comment section.
-
-    Usage: /forward_to_comments <source_chat_link> <destination_chat_link> <msg_start_id> <msg_end_id>
-
-    Parameters:
-        client (pyrogram.Client): The pyrogram client.
-        message (pyrogram.types.Message): The message containing the command.
-    """
+    """Forwards specified media to a designated comment section."""
     return await forward_message_impl(client, message, True)

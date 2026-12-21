@@ -1,5 +1,6 @@
 """JSON API blueprint for the web UI."""
 
+import functools
 import threading
 import time
 from collections import defaultdict, deque
@@ -11,6 +12,7 @@ from loguru import logger
 
 import utils
 from module.download_stat import DownloadState, get_download_state, set_download_state
+from module.web import chats as chats_service
 from module.web import config as config_service
 from module.web import service
 from module.web.auth import (
@@ -50,6 +52,23 @@ def _json_object():
     """Return request JSON when it is a dict, otherwise None."""
     data = request.get_json(silent=True)
     return data if isinstance(data, dict) else None
+
+
+def _require_mutation(auth_message: str):
+    """Guard mutation endpoints with same-origin and remote-auth checks."""
+
+    def _decorator(view_fn):
+        @functools.wraps(view_fn)
+        def _wrapped(*args, **kwargs):
+            if not is_same_origin_request():
+                return _error("forbidden", "cross-origin request rejected", 403)
+            if not mutation_authorized():
+                return _error("auth_required", auth_message, 403)
+            return view_fn(*args, **kwargs)
+
+        return _wrapped
+
+    return _decorator
 
 
 def _prune_deque(bucket: Deque[float], cutoff: float) -> None:
@@ -168,7 +187,12 @@ def summary():
             "configure web_login_secret to access remotely",
             403,
         )
-    return jsonify(service.build_summary(hide_file_name=_hide_file_name_flag()))
+    return jsonify(
+        service.build_summary(
+            hide_file_name=_hide_file_name_flag(),
+            application=_application(),
+        )
+    )
 
 
 @api_bp.route("/downloads")
@@ -184,6 +208,7 @@ def downloads():
 
     tab = request.args.get("tab", "active")
     query = request.args.get("q", "")[:MAX_QUERY_LENGTH]
+    status_filter = request.args.get("status", "").strip().lower()
     raw_page = request.args.get("page")
     raw_page_size = request.args.get("page_size")
     sort = request.args.get("sort", "updated_at")
@@ -197,6 +222,8 @@ def downloads():
 
     if tab not in ("active", "done", "all"):
         return _error("invalid_request", "tab must be active, done or all", 400)
+    if status_filter and status_filter not in service.VALID_STATUSES:
+        return _error("invalid_request", "unsupported status filter", 400)
     if sort not in service.SORT_FIELDS:
         return _error("invalid_request", "unsupported sort field", 400)
     if order not in ("asc", "desc"):
@@ -206,6 +233,7 @@ def downloads():
         service.list_downloads(
             tab=tab,
             query=query,
+            status=status_filter,
             page=page,
             page_size=page_size,
             sort=sort,
@@ -217,19 +245,12 @@ def downloads():
 
 @api_bp.route("/control", methods=["POST"])
 @login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
 def control():
     """Pause or resume downloads idempotently."""
-    if not is_same_origin_request():
-        return _error("forbidden", "cross-origin request rejected", 403)
     application = _application()
     if application is None:
         return _error("not_ready", "application is not initialized", 503)
-    if not mutation_authorized():
-        return _error(
-            "auth_required",
-            "configure web_login_secret to control downloads remotely",
-            403,
-        )
 
     data = _json_object()
     if data is None:
@@ -246,7 +267,120 @@ def control():
     else:
         return _error("invalid_request", "action must be pause or resume", 400)
 
-    return jsonify(service.build_summary(hide_file_name=_hide_file_name_flag()))
+    return jsonify(
+        service.build_summary(
+            hide_file_name=_hide_file_name_flag(),
+            application=application,
+        )
+    )
+
+
+@api_bp.route("/downloads/<path:task_key>/cancel", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def cancel_download(task_key: str):
+    """Cancel a single active download task."""
+    ok, reason = service.cancel_download_task(task_key)
+    if not ok:
+        status = 400 if reason == "invalid_task_id" else 404
+        return _error(reason, "unable to cancel download task", status)
+    return jsonify(
+        service.build_summary(
+            hide_file_name=_hide_file_name_flag(),
+            application=_application(),
+        )
+    )
+
+
+@api_bp.route("/downloads/clear-done", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def clear_done():
+    """Clear completed/failed/skipped task history from memory."""
+    result = service.clear_completed_downloads()
+    result["summary"] = service.build_summary(
+        hide_file_name=_hide_file_name_flag(),
+        application=_application(),
+    )
+    return jsonify(result)
+
+
+@api_bp.route("/bot", methods=["GET"])
+@login_required
+def bot_status():
+    """Read live Telegram Bot tasks, listen rules, and global filter."""
+    if not read_authorized():
+        return _error(
+            "auth_required",
+            "configure web_login_secret to access remotely",
+            403,
+        )
+    return jsonify(service.build_bot_status())
+
+
+@api_bp.route("/bot/filter", methods=["PATCH"])
+@login_required
+@_require_mutation("configure web_login_secret to modify settings remotely")
+def bot_filter():
+    """Validate and update the Bot's global download filter."""
+    payload = _json_object()
+    if payload is None or "download_filter" not in payload:
+        return _error(
+            "invalid_request", 'body must be {"download_filter": "..."}', 400
+        )
+    raw_filter = payload.get("download_filter")
+    if raw_filter is not None and not isinstance(raw_filter, str):
+        return _error("invalid_request", "download_filter must be a string", 400)
+    try:
+        ok, err, state = service.update_bot_filter(
+            raw_filter or "", application=_application()
+        )
+    except TimeoutError:
+        logger.warning("Timed out waiting for event loop to update bot filter")
+        return _error("timeout", "timed out updating bot filter", 504)
+    except RuntimeError:
+        logger.exception("Event loop unavailable while updating bot filter")
+        return _error("not_ready", "application event loop is unavailable", 503)
+    except OSError:
+        logger.exception("Failed to persist bot.yaml update")
+        return _error("write_failed", "failed to write bot config file", 500)
+    if not ok:
+        if err == "bot_unavailable":
+            return _error("not_ready", "telegram bot is not available", 503)
+        return _error("invalid_request", err, 400)
+    return jsonify(state)
+
+
+@api_bp.route("/bot/tasks/<string:task_id>/stop", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def bot_stop_task(task_id: str):
+    """Stop a specific Bot task or all Bot tasks."""
+    try:
+        stopped = service.stop_bot_task(task_id, application=_application())
+    except TimeoutError:
+        return _error("timeout", "timed out stopping bot task", 504)
+    except RuntimeError:
+        return _error("not_ready", "application event loop is unavailable", 503)
+    if not stopped:
+        return _error("not_found", "bot task not found", 404)
+    return jsonify(service.build_bot_status())
+
+
+@api_bp.route("/bot/listen/<path:chat_id>", methods=["DELETE"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def bot_stop_listen(chat_id: str):
+    """Stop an active Bot listen_forward rule."""
+    try:
+        stopped = service.stop_bot_listen_rule(chat_id, application=_application())
+    except TimeoutError:
+        return _error("timeout", "timed out stopping listen rule", 504)
+    except RuntimeError:
+        return _error("not_ready", "application event loop is unavailable", 503)
+    if not stopped:
+        return _error("not_found", "listen rule not found", 404)
+    return jsonify(service.build_bot_status())
 
 
 @api_bp.route("/config", methods=["GET", "PATCH"])
@@ -303,3 +437,148 @@ def config():  # pylint: disable=too-many-return-statements
         return _error("write_failed", "failed to write config file", 500)
 
     return jsonify(result)
+
+
+def _handle_chat_error(exc: Exception):
+    """Map chat service exceptions to consistent JSON API responses."""
+    if isinstance(exc, chats_service.ChatNotFoundError):
+        return _error("not_found", "chat configuration not found", 404)
+    if isinstance(exc, chats_service.ChatValidationError):
+        return (
+            jsonify(
+                {
+                    "error": "invalid_request",
+                    "message": "invalid chat configuration",
+                    "fields": exc.fields,
+                }
+            ),
+            400,
+        )
+    if isinstance(exc, chats_service.ClientNotReadyError):
+        return _error("client_not_ready", "telegram client is not ready", 503)
+    if isinstance(exc, TimeoutError):
+        logger.warning("Timed out waiting for event loop to apply chat update")
+        return _error("timeout", "timed out applying chat update", 504)
+    if isinstance(exc, RuntimeError):
+        logger.exception("Event loop unavailable while applying chat update")
+        return _error("not_ready", "application event loop is unavailable", 503)
+    if isinstance(exc, OSError):
+        logger.exception("Failed to persist chat configuration update")
+        return _error("write_failed", "failed to write config file", 500)
+    raise exc
+
+
+@api_bp.route("/chats", methods=["GET", "POST"])
+@login_required
+def chats():
+    """List or create configured Telegram chats/channels."""
+    application = _application()
+    if application is None:
+        return _error("not_ready", "application is not initialized", 503)
+
+    if request.method == "GET":
+        if not read_authorized():
+            return _error(
+                "auth_required",
+                "configure web_login_secret to access remotely",
+                403,
+            )
+        return jsonify(chats_service.list_chats(application))
+
+    if not is_same_origin_request():
+        return _error("forbidden", "cross-origin request rejected", 403)
+    if not mutation_authorized():
+        return _error(
+            "auth_required",
+            "configure web_login_secret to modify settings remotely",
+            403,
+        )
+
+    payload = _json_object()
+    if payload is None:
+        return _error("invalid_request", "body must be a JSON object", 400)
+
+    try:
+        return jsonify(chats_service.create_chat(application, payload)), 201
+    except (
+        chats_service.ChatValidationError,
+        chats_service.ClientNotReadyError,
+        TimeoutError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        return _handle_chat_error(exc)
+
+
+@api_bp.route("/chats/<string:chat_key>", methods=["PATCH", "DELETE"])
+@login_required
+def chat_item(chat_key: str):
+    """Update or delete a single configured Telegram chat/channel."""
+    application = _application()
+    if application is None:
+        return _error("not_ready", "application is not initialized", 503)
+    if not is_same_origin_request():
+        return _error("forbidden", "cross-origin request rejected", 403)
+    if not mutation_authorized():
+        return _error(
+            "auth_required",
+            "configure web_login_secret to modify settings remotely",
+            403,
+        )
+
+    if request.method == "DELETE":
+        try:
+            return jsonify(chats_service.delete_chat(application, chat_key))
+        except (
+            chats_service.ChatNotFoundError,
+            TimeoutError,
+            RuntimeError,
+            OSError,
+        ) as exc:
+            return _handle_chat_error(exc)
+
+    payload = _json_object()
+    if payload is None:
+        return _error("invalid_request", "body must be a JSON object", 400)
+
+    try:
+        return jsonify(chats_service.update_chat(application, chat_key, payload))
+    except (
+        chats_service.ChatNotFoundError,
+        chats_service.ChatValidationError,
+        TimeoutError,
+        RuntimeError,
+        OSError,
+    ) as exc:
+        return _handle_chat_error(exc)
+
+
+@api_bp.route("/chats/<string:chat_key>/<string:action>", methods=["POST"])
+@login_required
+def chat_action(chat_key: str, action: str):
+    """Start or stop scanning/downloading for a single configured chat."""
+    if action not in ("start", "stop"):
+        return _error("invalid_request", "action must be start or stop", 400)
+    application = _application()
+    if application is None:
+        return _error("not_ready", "application is not initialized", 503)
+    if not is_same_origin_request():
+        return _error("forbidden", "cross-origin request rejected", 403)
+    if not mutation_authorized():
+        return _error(
+            "auth_required",
+            "configure web_login_secret to control downloads remotely",
+            403,
+        )
+
+    try:
+        if action == "start":
+            return jsonify(chats_service.start_chat(application, chat_key))
+        return jsonify(chats_service.stop_chat(application, chat_key))
+    except (
+        chats_service.ChatNotFoundError,
+        chats_service.ClientNotReadyError,
+        TimeoutError,
+        RuntimeError,
+    ) as exc:
+        return _handle_chat_error(exc)

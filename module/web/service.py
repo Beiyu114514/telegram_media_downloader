@@ -3,12 +3,15 @@
 import math
 import os
 import time
-from typing import List, Optional, Tuple
+from typing import Any, List, Optional, Tuple, cast
 
 import utils
 from module.download_stat import (
     DownloadState,
+    clear_finished_downloads,
     get_download_snapshot,
+    get_speed_history,
+    request_task_cancel,
 )
 
 STATUS_DOWNLOADING = "downloading"
@@ -19,6 +22,7 @@ STATUS_SKIPPED = "skipped"
 
 ACTIVE_STATUSES = (STATUS_DOWNLOADING, STATUS_PAUSED)
 DONE_STATUSES = (STATUS_COMPLETED, STATUS_FAILED, STATUS_SKIPPED)
+VALID_STATUSES = set(ACTIVE_STATUSES + DONE_STATUSES)
 
 SORT_FIELDS = {
     "updated_at",
@@ -179,9 +183,93 @@ def build_tasks(hide_file_name: bool = False) -> List[dict]:
     return _build_tasks_from_raw(raw, paused, hide_file_name=hide_file_name)
 
 
+def _collect_chat_counts(application) -> dict:
+    """Summarize configured chat statuses without mutating application state."""
+    counts = {"total": 0, "running": 0, "idle": 0, "stopped": 0, "completed": 0}
+    if application is None:
+        return counts
+    configs = getattr(application, "chat_download_config", None) or {}
+    for cfg in list(configs.values()):
+        counts["total"] += 1
+        scan_task = getattr(cfg, "scan_task", None)
+        node = getattr(cfg, "node", None)
+        stopped = bool(getattr(node, "is_stop_transmission", False))
+        active = (
+            scan_task is not None
+            and callable(getattr(scan_task, "done", None))
+            and not scan_task.done()
+        )
+        need_check = bool(getattr(cfg, "need_check", False))
+        total_task = int(getattr(cfg, "total_task", 0) or 0)
+        finish_task = int(getattr(cfg, "finish_task", 0) or 0)
+        if active:
+            counts["running"] += 1
+        elif stopped:
+            counts["stopped"] += 1
+        elif need_check:
+            if finish_task < total_task:
+                counts["running"] += 1
+            else:
+                counts["completed"] += 1
+        else:
+            counts["idle"] += 1
+    return counts
+
+
+def _get_bot_instance():
+    """Return the singleton DownloadBot if importable, else None."""
+    try:
+        from module import bot as bot_module  # pylint: disable=import-outside-toplevel
+
+        return getattr(bot_module, "_bot", None)
+    except Exception:  # pylint: disable=broad-except
+        return None
+
+
+def _collect_bot_counts() -> dict:
+    """Return lightweight bot task/rule counts for the summary bar and sidebar."""
+    bot_inst = _get_bot_instance()
+    if bot_inst is None:
+        return {"ready": False, "active_count": 0, "listen_count": 0}
+    active_getter = getattr(bot_inst, "get_active_tasks_snapshot", None)
+    listen_getter = getattr(bot_inst, "get_listen_rules_snapshot", None)
+    active_count = len(active_getter()) if callable(active_getter) else 0
+    listen_count = len(listen_getter()) if callable(listen_getter) else 0
+    ready = getattr(bot_inst, "bot", None) is not None and bool(
+        getattr(bot_inst, "is_running", False)
+    )
+    return {
+        "ready": ready,
+        "active_count": active_count,
+        "listen_count": listen_count,
+    }
+
+
+def _enrich_chat_titles(tasks: List[dict], application) -> None:
+    """Attach optional chat_title metadata when configured chats carry it."""
+    if application is None or not tasks:
+        return
+    configs = getattr(application, "chat_download_config", None) or {}
+    title_map = {}
+    for key, cfg in list(configs.items()):
+        node = getattr(cfg, "node", None)
+        title = str(
+            getattr(node, "chat_title", "") or getattr(cfg, "topic_title", "") or ""
+        )
+        if title:
+            title_map[str(key)] = title
+            raw_id = getattr(cfg, "chat_id", None)
+            if raw_id is not None:
+                title_map[str(raw_id)] = title
+    for task in tasks:
+        if task["chat_id"] in title_map:
+            task["chat_title"] = title_map[task["chat_id"]]
+
+
 def build_summary(
     tasks: Optional[List[dict]] = None,
     hide_file_name: bool = False,
+    application=None,
 ) -> dict:
     """Build the global summary payload from a single consistent snapshot."""
     raw, paused, total_speed = _snapshot()
@@ -194,6 +282,7 @@ def build_summary(
         "version": utils.__version__,
         "state": "paused" if paused else "running",
         "speed_bps": 0 if paused or not active_tasks else max(_as_int(total_speed), 0),
+        "speed_history": get_speed_history(),
         "active_count": len(active_tasks),
         "completed_count": sum(
             1 for task in tasks if task["status"] == STATUS_COMPLETED
@@ -205,6 +294,8 @@ def build_summary(
         "active_downloaded_bytes": sum(
             task["downloaded_bytes"] for task in active_tasks
         ),
+        "chat_counts": _collect_chat_counts(application),
+        "bot_counts": _collect_bot_counts(),
         "updated_at": time.time(),
     }
 
@@ -222,6 +313,7 @@ def query_tasks(
     tasks: List[dict],
     tab: str = "active",
     query: str = "",
+    status: str = "",
     page: int = 1,
     page_size: int = 50,
     sort: str = "updated_at",
@@ -235,6 +327,10 @@ def query_tasks(
         selected = list(tasks)
     else:
         selected = [task for task in tasks if task["status"] in ACTIVE_STATUSES]
+
+    status_filter = (status or "").strip().lower()
+    if status_filter:
+        selected = [task for task in selected if task.get("status") == status_filter]
 
     needle = (query or "").strip().lower()
     if needle:
@@ -274,6 +370,7 @@ def query_tasks(
 def list_downloads(
     tab: str = "active",
     query: str = "",
+    status: str = "",
     page: int = 1,
     page_size: int = 50,
     sort: str = "updated_at",
@@ -285,6 +382,7 @@ def list_downloads(
         build_tasks(hide_file_name=hide_file_name),
         tab=tab,
         query=query,
+        status=status,
         page=page,
         page_size=page_size,
         sort=sort,
@@ -293,15 +391,17 @@ def list_downloads(
     )
 
 
-def build_live_snapshot(hide_file_name: bool = False) -> dict:
+def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
     """Build the payload pushed over SSE from a single atomic snapshot."""
     raw, paused, total_speed = _snapshot()
     tasks = _build_tasks_from_raw(raw, paused, hide_file_name=hide_file_name)
+    _enrich_chat_titles(tasks, application)
     active_tasks = [task for task in tasks if task["status"] in ACTIVE_STATUSES]
     summary = {
         "version": utils.__version__,
         "state": "paused" if paused else "running",
         "speed_bps": 0 if paused or not active_tasks else max(_as_int(total_speed), 0),
+        "speed_history": get_speed_history(),
         "active_count": len(active_tasks),
         "completed_count": sum(
             1 for task in tasks if task["status"] == STATUS_COMPLETED
@@ -313,6 +413,8 @@ def build_live_snapshot(hide_file_name: bool = False) -> dict:
         "active_downloaded_bytes": sum(
             task["downloaded_bytes"] for task in active_tasks
         ),
+        "chat_counts": _collect_chat_counts(application),
+        "bot_counts": _collect_bot_counts(),
         "updated_at": max(
             (_numeric_sort_key(task.get("updated_at")) for task in tasks),
             default=0,
@@ -322,3 +424,150 @@ def build_live_snapshot(hide_file_name: bool = False) -> dict:
         "summary": summary,
         "tasks": active_tasks,
     }
+
+
+def cancel_download_task(task_key: str) -> Tuple[bool, str]:
+    """Cancel a single task identified by '<chat_id>:<message_id>'."""
+    if ":" not in task_key:
+        return False, "invalid_task_id"
+    chat_id, message_id = task_key.rsplit(":", 1)
+    if not chat_id or not message_id:
+        return False, "invalid_task_id"
+    cancelled = request_task_cancel(chat_id, message_id)
+    return cancelled, "ok" if cancelled else "not_found"
+
+
+def clear_completed_downloads() -> dict:
+    """Clear terminal download tasks from memory."""
+    return {"cleared": clear_finished_downloads()}
+
+
+def build_bot_status() -> dict:
+    """Return full Telegram Bot control state for the Web UI Bot Console."""
+    bot_inst = _get_bot_instance()
+    if bot_inst is None:
+        return {
+            "ready": False,
+            "username": "",
+            "default_filter": "",
+            "active_tasks": [],
+            "listen_rules": [],
+        }
+    bot_info = getattr(bot_inst, "bot_info", None)
+    username = str(getattr(bot_info, "username", "") or "")
+    ready = getattr(bot_inst, "bot", None) is not None and bool(
+        getattr(bot_inst, "is_running", False)
+    )
+    active_getter = getattr(bot_inst, "get_active_tasks_snapshot", None)
+    listen_getter = getattr(bot_inst, "get_listen_rules_snapshot", None)
+    return {
+        "ready": ready,
+        "username": username,
+        "default_filter": str(getattr(bot_inst, "download_filter", "") or ""),
+        "active_tasks": active_getter() if callable(active_getter) else [],
+        "listen_rules": listen_getter() if callable(listen_getter) else [],
+    }
+
+
+def _run_on_app_loop(application, func):
+    """Run a bot state mutation on the application event loop when active."""
+    if application is None:
+        return func()
+    from module.web import chats as chats_service  # pylint: disable=import-outside-toplevel
+
+    return chats_service._run_on_loop(  # pylint: disable=protected-access
+        application, func
+    )
+
+
+def _bot_state_lock(bot_inst):
+    """Return the bot instance's state lock when available."""
+    getter = getattr(bot_inst, "_get_state_lock", None)
+    if callable(getter):
+        return getter()
+    return None
+
+
+def _validate_bot_filter_expression(
+    expression: Any,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate a bot filter using the shared chats length/control-char/UTF-8 rules."""
+    from module.web import chats as chats_service  # pylint: disable=import-outside-toplevel
+
+    return chats_service.validate_download_filter(expression)
+
+
+def stop_bot_task(task_id: str, application=None) -> bool:
+    """Stop a specific bot task id or 'all' safely across threads."""
+    bot_inst = _get_bot_instance()
+    if bot_inst is None:
+        return False
+
+    def _op() -> bool:
+        lock = _bot_state_lock(bot_inst)
+        if lock is None:
+            return _stop_bot_task_unlocked(bot_inst, task_id)
+        with lock:
+            return _stop_bot_task_unlocked(bot_inst, task_id)
+
+    return bool(_run_on_app_loop(application, _op))
+
+
+def _stop_bot_task_unlocked(bot_inst, task_id: str) -> bool:
+    """Stop a bot task while holding the bot state lock."""
+    if task_id == "all":
+        bot_inst.stop_task("all")
+        return True
+    try:
+        numeric_id = int(task_id)
+    except ValueError:
+        return False
+    if numeric_id not in getattr(bot_inst, "task_node", {}):
+        return False
+    bot_inst.stop_task(task_id)
+    return True
+
+
+def stop_bot_listen_rule(chat_id: str, application=None) -> bool:
+    """Stop an active listen_forward monitoring rule safely across threads."""
+    bot_inst = _get_bot_instance()
+    if bot_inst is None:
+        return False
+
+    def _op() -> bool:
+        stopper = getattr(bot_inst, "stop_listen_rule", None)
+        if not callable(stopper):
+            return False
+        lock = _bot_state_lock(bot_inst)
+        if lock is None:
+            return bool(stopper(chat_id))
+        with lock:
+            return bool(stopper(chat_id))
+
+    return bool(_run_on_app_loop(application, _op))
+
+
+def update_bot_filter(expression: str, application=None) -> Tuple[bool, str, dict]:
+    """Validate (shared rules, thread-safe) and update the Bot's download_filter."""
+    bot_inst = _get_bot_instance()
+    if bot_inst is None:
+        return False, "bot_unavailable", build_bot_status()
+    normalized, err = _validate_bot_filter_expression(expression)
+    if err is not None:
+        return False, str(err), build_bot_status()
+    final_filter = normalized or ""
+
+    def _op() -> Tuple[bool, str, dict]:
+        lock = _bot_state_lock(bot_inst)
+        if lock is None:
+            bot_inst.download_filter = final_filter
+            if getattr(bot_inst, "_config_loaded", False):
+                bot_inst.update_config()
+            return True, "", build_bot_status()
+        with lock:
+            bot_inst.download_filter = final_filter
+            if getattr(bot_inst, "_config_loaded", False):
+                bot_inst.update_config()
+            return True, "", build_bot_status()
+
+    return cast(Tuple[bool, str, dict], _run_on_app_loop(application, _op))

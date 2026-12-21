@@ -1142,13 +1142,77 @@ async def report_bot_status(
         logger.debug(f"{e}")
 
 
+def _format_eta(remaining_bytes: float, speed_bps: float) -> str:
+    """Format an estimated remaining time concisely for bot cards."""
+    if remaining_bytes <= 0 or speed_bps <= 0:
+        return ""
+    total = int(remaining_bytes / speed_bps)
+    if total <= 0:
+        return ""
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes:02d}m"
+    if minutes > 0:
+        return f"{minutes}m{secs:02d}s"
+    return f"{secs}s"
+
+
+def _build_task_status_keyboard(node: TaskNode, is_finished: bool):
+    """Build inline action buttons for a bot task status card."""
+    if is_finished:
+        return types.InlineKeyboardMarkup(
+            [
+                [
+                    types.InlineKeyboardButton(
+                        f"📊 {_t('Active Tasks')}", callback_data="menu:status"
+                    ),
+                    types.InlineKeyboardButton(
+                        f"🏠 {_t('Main Menu')}", callback_data="menu:home"
+                    ),
+                ]
+            ]
+        )
+    return types.InlineKeyboardMarkup(
+        [
+            [
+                types.InlineKeyboardButton(
+                    f"⏹ {_t('Stop')}", callback_data=f"task:stop:{node.task_id}"
+                ),
+                types.InlineKeyboardButton(
+                    f"🔄 {_t('Refresh')}", callback_data=f"task:refresh:{node.task_id}"
+                ),
+                types.InlineKeyboardButton(
+                    f"🏠 {_t('Main Menu')}", callback_data="menu:home"
+                ),
+            ]
+        ]
+    )
+
+
+def _node_state_header(node: TaskNode) -> Tuple[str, bool]:
+    """Return (status badge text, is_finished) for a TaskNode."""
+    if getattr(node, "is_stop_transmission", False):
+        return f"⏹ {_t('Stopped')}", True
+    is_finished = False
+    checker = getattr(node, "is_finish", None)
+    if callable(checker):
+        try:
+            is_finished = bool(checker())
+        except Exception:
+            is_finished = False
+    if is_finished:
+        return f"✅ {_t('Finished')}", True
+    return f"🔄 {_t('Running')}", False
+
+
 async def _report_bot_status(
     client: pyrogram.Client,
     node: TaskNode,
     immediate_reply=False,
 ):
     """
-    Sends a message with the current status of the download bot.
+    Sends an HTML-formatted interactive status card for a bot task.
 
     Parameters:
         client (pyrogram.Client): The client instance.
@@ -1161,122 +1225,178 @@ async def _report_bot_status(
     if not node.reply_message_id or not node.bot:
         return
 
-    if immediate_reply or node.can_reply():
-        if node.upload_telegram_chat_id:
-            node.forward_msg_detail_str = (
-                f"\n🔄 {_t('Forward')}\n"
-                f"├─ 📁 {_t('Total')}: {node.total_forward_task}\n"
-                f"├─ ✅ {_t('Success')}: {node.success_forward_task}\n"
-                f"├─ ❌ {_t('Failed')}: {node.failed_forward_task}\n"
-                f"└─ ⏩ {_t('Skipped')}: {node.skip_forward_task}\n"
-            )
+    if not (immediate_reply or node.can_reply()):
+        return
 
-        upload_msg_detail_str: str = ""
+    state_badge, is_finished = _node_state_header(node)
+    task_type_obj = getattr(node, "task_type", None)
+    task_type_name = getattr(task_type_obj, "name", "Download")
+    task_icon = {"Download": "📥", "Forward": "↪️", "ListenForward": "📡"}.get(
+        task_type_name, "📥"
+    )
+    chat_label = str(getattr(node, "chat_title", "") or node.chat_id)
+    safe_chat_label = html.escape(chat_label)
 
-        if node.upload_success_count:
-            upload_msg_detail_str = (
-                f"\n☁️ {_t('Upload')}\n"
-                f"└─ ✅ {_t('Success')}: {node.upload_success_count}\n"
-            )
-
-        for idx, value in node.cloud_drive_upload_stat_dict.items():
-            if value.transferred == value.total:
-                continue
-
-            try:
-                pct_val = int(float(str(value.percentage).replace("%", "").strip()))
-            except (TypeError, ValueError):
-                pct_val = 0
-            temp_file_name = truncate_filename(
-                os.path.basename(value.file_name), 10
-            ).replace("`", "'")
-            upload_msg_detail_str += (
-                f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
-                f" │   ├─ 📁 : {temp_file_name}\n"
-                f" │   ├─ 📏 : {value.total}\n"
-                f" │   ├─ ⏫ : {value.speed}\n"
-                f" │   └─ 📊 : [{create_progress_bar(pct_val)}]"
-                f" ({value.percentage})%\n"
-            )
-
-        download_result_str = ""
-        download_result = get_download_result()
-        if node.chat_id in download_result:
-            messages = download_result[node.chat_id]
-            for idx, value in messages.items():
-                task_id = value["task_id"]
-                if task_id != node.task_id or value["down_byte"] == value["total_size"]:
-                    continue
-
-                temp_file_name = truncate_filename(
-                    os.path.basename(value["file_name"]), 10
-                ).replace("`", "'")
-                progress = (
-                    int(value["down_byte"] / value["total_size"] * 100)
-                    if value.get("total_size", 0) > 0
-                    else 0
-                )
-                download_result_str += (
-                    f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
-                    f" │   ├─ 📁 : {temp_file_name}\n"
-                    f" │   ├─ 📏 : {format_byte(value['total_size'])}\n"
-                    f" │   ├─ ⏬ : {format_byte(value['download_speed'])}/s\n"
-                    f" │   └─ 📊 : [{create_progress_bar(progress)}]"
-                    f" ({progress}%)\n"
-                )
-
-            if download_result_str:
-                download_result_str = (
-                    f"\n📥 {_t('Download Progresses')}:\n" + download_result_str
-                )
-
-        upload_result_str = ""
-        for idx, value in node.upload_stat_dict.items():
-            if value.total_size == value.upload_size:
-                continue
-
-            temp_file_name = truncate_filename(
-                os.path.basename(value.file_name), 10
-            ).replace("`", "'")
-            progress = (
-                int(value.upload_size / value.total_size * 100)
-                if value.total_size > 0
-                else 0
-            )
-            upload_result_str += (
-                f" ├─ 🆔 {_t('Message ID')}: {idx}\n"
-                f" │   ├─ 📁 : {temp_file_name}\n"
-                f" │   ├─ 📏 : {format_byte(value.total_size)}\n"
-                f" │   ├─ ⏫ : {format_byte(value.upload_speed)}/s\n"
-                f" │   └─ 📊 : [{create_progress_bar(progress)}]"
-                f" ({progress}%)\n"
-            )
-
-        if upload_result_str:
-            upload_result_str = f"\n📤 {_t('Upload Progresses')}:\n" + upload_result_str
-
-        new_msg_str = (
-            f"`\n"
-            f"🆔 task id: {node.task_id}\n"
-            f"📥 {_t('Downloading')}: {format_byte(node.total_download_byte)}\n"
-            f"├─ 📁 {_t('Total')}: {node.total_download_task}\n"
-            f"├─ ✅ {_t('Success')}: {node.success_download_task}\n"
-            f"├─ ❌ {_t('Failed')}: {node.failed_download_task}\n"
-            f"└─ ⏩ {_t('Skipped')}: {node.skip_download_task}\n"
-            f"{node.forward_msg_detail_str}"
-            f"{upload_msg_detail_str}"
-            f"{upload_result_str}"
-            f"{download_result_str}\n`"
+    header_lines = [
+        f"{task_icon} <b>{_t(task_type_name)} #{node.task_id}</b> · {state_badge}",
+        f"💬 <b>{safe_chat_label}</b>",
+    ]
+    if node.start_offset_id or node.end_offset_id:
+        end_label = str(node.end_offset_id) if node.end_offset_id else "∞"
+        header_lines.append(
+            f"🔢 {_t('Message ID')}: <code>{node.start_offset_id or 1} → {end_label}</code>"
         )
 
-        if new_msg_str != node.last_edit_msg:
-            node.last_edit_msg = new_msg_str
-            await client.edit_message_text(
-                cast(Union[int, str], node.from_user_id),
-                node.reply_message_id,
-                new_msg_str,
-                parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
+    download_result = get_download_result()
+    active_downloads: List[Tuple[Any, dict]] = []
+    total_speed_bps = 0.0
+    if node.chat_id in download_result:
+        for idx, value in download_result[node.chat_id].items():
+            if value.get("task_id") != node.task_id:
+                continue
+            total_size = max(int(value.get("total_size", 0) or 0), 0)
+            down_byte = max(int(value.get("down_byte", 0) or 0), 0)
+            if total_size > 0 and down_byte >= total_size:
+                continue
+            total_speed_bps += max(float(value.get("download_speed", 0) or 0), 0.0)
+            active_downloads.append((idx, value))
+
+    summary_lines = [
+        "",
+        (
+            f"📥 <b>{_t('Downloading')}</b>: <code>{format_byte(node.total_download_byte)}</code>"
+            + (
+                f" · <code>{format_byte(total_speed_bps)}/s</code>"
+                if total_speed_bps > 0 and not is_finished
+                else ""
             )
+        ),
+        (
+            f"📁 {node.total_download_task}  ·  "
+            f"✅ {node.success_download_task}  ·  "
+            f"❌ {node.failed_download_task}  ·  "
+            f"⏩ {node.skip_download_task}"
+        ),
+    ]
+
+    if node.upload_telegram_chat_id:
+        node.forward_msg_detail_str = (
+            f"\n🔄 <b>{_t('Forward')}</b>: "
+            f"📁 {node.total_forward_task}  ·  "
+            f"✅ {node.success_forward_task}  ·  "
+            f"❌ {node.failed_forward_task}  ·  "
+            f"⏩ {node.skip_forward_task}"
+        )
+    else:
+        node.forward_msg_detail_str = ""
+
+    upload_msg_detail_str = ""
+    if node.upload_success_count:
+        upload_msg_detail_str = (
+            f"\n☁️ <b>{_t('Upload')}</b>: ✅ {node.upload_success_count}"
+        )
+
+    max_items = 6
+    cloud_lines: List[str] = []
+    for idx, value in list(node.cloud_drive_upload_stat_dict.items()):
+        if value.transferred == value.total:
+            continue
+        pct_text = str(value.percentage).replace("%", "").strip()
+        try:
+            pct_val = int(float(pct_text))
+        except (TypeError, ValueError):
+            pct_val = 0
+        temp_file_name = html.escape(
+            truncate_filename(os.path.basename(str(value.file_name)), 48)
+        )
+        cloud_lines.append(
+            f"• <code>#{idx}</code> {temp_file_name}\n"
+            f"  <code>{create_progress_bar(pct_val)}</code> {html.escape(pct_text)}% · "
+            f"{html.escape(str(value.total))} · {html.escape(str(value.speed))}"
+        )
+    if cloud_lines:
+        shown = cloud_lines[:max_items]
+        extra = len(cloud_lines) - len(shown)
+        if extra > 0:
+            shown.append(f"<i>… {_t('and more')} {extra}</i>")
+        upload_msg_detail_str += "\n" + "\n".join(shown)
+
+    upload_lines: List[str] = []
+    for idx, value in list(node.upload_stat_dict.items()):
+        if value.total_size == value.upload_size:
+            continue
+        temp_file_name = html.escape(
+            truncate_filename(os.path.basename(str(value.file_name)), 48)
+        )
+        progress = (
+            int(value.upload_size / value.total_size * 100)
+            if value.total_size > 0
+            else 0
+        )
+        eta = _format_eta(value.total_size - value.upload_size, value.upload_speed)
+        eta_str = f" · ETA {eta}" if eta else ""
+        upload_lines.append(
+            f"• <code>#{idx}</code> {temp_file_name}\n"
+            f"  <code>{create_progress_bar(progress)}</code> {progress}% · "
+            f"{format_byte(value.total_size)} · "
+            f"{format_byte(value.upload_speed)}/s{eta_str}"
+        )
+    upload_result_str = ""
+    if upload_lines:
+        shown = upload_lines[:max_items]
+        extra = len(upload_lines) - len(shown)
+        if extra > 0:
+            shown.append(f"<i>… {_t('and more')} {extra}</i>")
+        upload_result_str = (
+            f"\n\n📤 <b>{_t('Upload Progresses')}</b>:\n" + "\n".join(shown)
+        )
+
+    download_lines: List[str] = []
+    for idx, value in active_downloads:
+        total_size = max(int(value.get("total_size", 0) or 0), 0)
+        down_byte = max(int(value.get("down_byte", 0) or 0), 0)
+        speed = max(float(value.get("download_speed", 0) or 0), 0.0)
+        temp_file_name = html.escape(
+            truncate_filename(os.path.basename(str(value.get("file_name", ""))), 48)
+        )
+        progress = int(down_byte / total_size * 100) if total_size > 0 else 0
+        eta = _format_eta(total_size - down_byte, speed)
+        eta_str = f" · ETA {eta}" if eta else ""
+        download_lines.append(
+            f"• <code>#{idx}</code> {temp_file_name}\n"
+            f"  <code>{create_progress_bar(progress)}</code> {progress}% · "
+            f"{format_byte(down_byte)}/{format_byte(total_size)} · "
+            f"{format_byte(speed)}/s{eta_str}"
+        )
+    download_result_str = ""
+    if download_lines:
+        shown = download_lines[:max_items]
+        extra = len(download_lines) - len(shown)
+        if extra > 0:
+            shown.append(f"<i>… {_t('and more')} {extra}</i>")
+        download_result_str = (
+            f"\n\n📥 <b>{_t('Download Progresses')}</b>:\n" + "\n".join(shown)
+        )
+
+    new_msg_str = (
+        "\n".join(header_lines + summary_lines)
+        + node.forward_msg_detail_str
+        + upload_msg_detail_str
+        + upload_result_str
+        + download_result_str
+    )
+
+    last_finished = getattr(node, "_last_edit_finished", None)
+    if new_msg_str != node.last_edit_msg or last_finished != is_finished:
+        node.last_edit_msg = new_msg_str
+        setattr(node, "_last_edit_finished", is_finished)
+        await client.edit_message_text(
+            cast(Union[int, str], node.from_user_id),
+            node.reply_message_id,
+            new_msg_str,
+            parse_mode=pyrogram.enums.ParseMode.HTML,
+            reply_markup=_build_task_status_keyboard(node, is_finished),
+        )
 
 
 def _create_semaphore(limit: int) -> asyncio.Semaphore:

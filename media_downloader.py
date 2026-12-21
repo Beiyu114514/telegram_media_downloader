@@ -1428,6 +1428,7 @@ async def _download_single_chat(
         config_key=chat_id,
         topic_title=getattr(chat_download_config, "topic_title", None),
     )
+    cancelled = False
     try:
         if semaphore is not None:
             async with semaphore:
@@ -1436,32 +1437,93 @@ async def _download_single_chat(
         else:
             chat_download_config.node = node
             await download_chat_task(client, chat_download_config, node)
+    except asyncio.CancelledError:
+        cancelled = True
+        node.stop_transmission()
+        existing_node = getattr(chat_download_config, "node", None)
+        if existing_node is not None and existing_node is not node:
+            existing_node.stop_transmission()
+        if existing_node is None or existing_node is not node:
+            chat_download_config.node = node
+        raise
     except Exception as e:
-        logger.warning(f"Download {chat_id} error: {e}")
+        logger.warning(f"Download {getattr(node, 'config_key', chat_id)} error: {e}")
     finally:
         chat_download_config.total_task = node.total_task
-        chat_download_config.need_check = True
+        if not cancelled:
+            chat_download_config.need_check = True
+
+
+def _is_scan_task_active(cfg: ChatDownloadConfig) -> bool:
+    """Return True when the chat's scan asyncio task is still running."""
+    scan_task = getattr(cfg, "scan_task", None)
+    return scan_task is not None and not scan_task.done()
+
+
+def _start_chat_runtime(
+    client: pyrogram.Client,
+    config_key: Union[int, str],
+    chat_download_config: ChatDownloadConfig,
+    semaphore: Optional[asyncio.Semaphore] = None,
+):
+    """Schedule a scan task for one configured chat when not already running."""
+    if _is_scan_task_active(chat_download_config):
+        return chat_download_config.scan_task
+    old_node = getattr(chat_download_config, "node", None)
+    old_stopped = bool(getattr(old_node, "is_stop_transmission", False))
+    if (
+        not old_stopped
+        and getattr(chat_download_config, "need_check", False)
+        and chat_download_config.finish_task < chat_download_config.total_task
+    ):
+        return None
+    if old_node is not None:
+        old_node.stop_transmission()
+    chat_download_config.total_task = 0
+    chat_download_config.finish_task = 0
+    chat_download_config.need_check = False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
+        loop = app.loop
+    task = loop.create_task(
+        _download_single_chat(client, config_key, chat_download_config, semaphore)
+    )
+    chat_download_config.scan_task = task
+    return task
+
+
+def _stop_chat_runtime(chat_download_config: ChatDownloadConfig) -> None:
+    """Stop a chat's active TaskNode and cancel any running scan task."""
+    node = getattr(chat_download_config, "node", None)
+    if node is not None:
+        node.stop_transmission()
+    if _is_scan_task_active(chat_download_config):
+        chat_download_config.scan_task.cancel()
 
 
 async def download_all_chat(client: pyrogram.Client):
     """Download all configured chats concurrently."""
-    semaphore = None
-    if app.max_concurrent_chats > 0:
+    semaphore = getattr(app, "chat_semaphore", None)
+    if semaphore is None and app.max_concurrent_chats > 0:
         semaphore = asyncio.Semaphore(app.max_concurrent_chats)
 
-    tasks = [
-        _download_single_chat(client, key, value, semaphore)
-        for key, value in app.chat_download_config.items()
-    ]
+    tasks = []
+    for key, value in list(app.chat_download_config.items()):
+        task = asyncio.create_task(
+            _download_single_chat(client, key, value, semaphore)
+        )
+        value.scan_task = task
+        tasks.append(task)
     if tasks:
-        await asyncio.gather(*tasks)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 async def run_until_all_task_finish():
     """Normal download"""
     while True:
         finish: bool = True
-        for _, value in app.chat_download_config.items():
+        for _, value in list(app.chat_download_config.items()):
             if not value.need_check or value.total_task != value.finish_task:
                 finish = False
 
@@ -1535,6 +1597,16 @@ def main():
         except Exception as recover_err:
             logger.warning(f"Recover pending tasks failed: {recover_err}")
 
+        app.chat_semaphore = (
+            asyncio.Semaphore(app.max_concurrent_chats)
+            if app.max_concurrent_chats > 0
+            else None
+        )
+        app.chat_starter = lambda key, cfg: _start_chat_runtime(
+            client, key, cfg, app.chat_semaphore
+        )
+        app.chat_stopper = _stop_chat_runtime
+
         scan_task = app.loop.create_task(download_all_chat(client))
         for _ in range(app.max_download_task):
             task = app.loop.create_task(worker(client))
@@ -1551,7 +1623,16 @@ def main():
         logger.exception("{}", e)
     finally:
         app.is_running = False
-        pending = [t for t in ([scan_task] + tasks) if t is not None]
+        app.chat_starter = None
+        app.chat_stopper = None
+        app.chat_semaphore = None
+        chat_tasks = [
+            cfg.scan_task
+            for cfg in list(app.chat_download_config.values())
+            if getattr(cfg, "scan_task", None) is not None
+            and not cfg.scan_task.done()
+        ]
+        pending = [t for t in ([scan_task] + tasks + chat_tasks) if t is not None]
         for task in pending:
             task.cancel()
         if pending:

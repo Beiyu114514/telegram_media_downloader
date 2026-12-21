@@ -9,6 +9,7 @@ from flask import Blueprint, Response, current_app, jsonify
 from flask_login import login_required
 from loguru import logger
 
+from module.download_stat import record_speed_sample
 from module.web import service
 from module.web.auth import read_authorized
 
@@ -23,24 +24,34 @@ _active_streams = 0
 _cache_payload: Optional[str] = None
 _cache_time: float = 0.0
 _cache_hide_flag: Optional[bool] = None
+_cache_app_id: Optional[int] = None
 
 
-def _snapshot_payload(hide_file_name: bool = False, now: Optional[float] = None) -> str:
+def _snapshot_payload(
+    hide_file_name: bool = False,
+    now: Optional[float] = None,
+    application=None,
+) -> str:
     """Serialize the live snapshot deterministically with short shared caching."""
-    global _cache_payload, _cache_time, _cache_hide_flag  # pylint: disable=global-statement
+    global _cache_payload, _cache_time, _cache_hide_flag, _cache_app_id  # pylint: disable=global-statement
     if now is None:
         now = time.monotonic()
+    app_id = id(application) if application is not None else None
     with _stream_lock:
         if (
             _active_streams > 1
             and _cache_payload is not None
             and _cache_hide_flag == hide_file_name
+            and _cache_app_id == app_id
             and now - _cache_time < POLL_INTERVAL_SECONDS * 0.8
         ):
             return _cache_payload
 
+    record_speed_sample()
     payload = json.dumps(
-        service.build_live_snapshot(hide_file_name=hide_file_name),
+        service.build_live_snapshot(
+            hide_file_name=hide_file_name, application=application
+        ),
         ensure_ascii=False,
         separators=(",", ":"),
         allow_nan=False,
@@ -50,6 +61,7 @@ def _snapshot_payload(hide_file_name: bool = False, now: Optional[float] = None)
         _cache_payload = payload
         _cache_time = now
         _cache_hide_flag = hide_file_name
+        _cache_app_id = app_id
     return payload
 
 
@@ -97,7 +109,11 @@ def events():
                     break
                 now = time.monotonic()
                 try:
-                    payload = _snapshot_payload(hide_file_name=hide_file_name, now=now)
+                    payload = _snapshot_payload(
+                        hide_file_name=hide_file_name,
+                        now=now,
+                        application=application,
+                    )
                 except Exception as exc:  # pylint: disable=broad-except
                     logger.warning(f"SSE snapshot failed: {exc}")
                     yield 'event: error\ndata: {"error":"snapshot_failed"}\n\n'

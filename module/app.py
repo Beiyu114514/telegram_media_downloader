@@ -1,6 +1,7 @@
 """Application module"""
 
 import asyncio
+import copy
 import functools
 import os
 import tempfile
@@ -12,7 +13,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Any, Callable, List, Optional, Union
+from types import SimpleNamespace
+from typing import Any, Callable, List, Optional, Tuple, Union, cast
 
 from loguru import logger
 from ruamel import yaml
@@ -202,6 +204,7 @@ class TaskNode:
         self.upload_stat_dict: dict = {}
         self.topic_id = topic_id
         self.topic_title = topic_title
+        self.chat_title: str = ""
         self.config_key = config_key
         self.task_source: Optional[str] = None
         self.last_download_error: str = ""
@@ -357,6 +360,7 @@ class ChatDownloadConfig:
         self.node: TaskNode = TaskNode(0)
         self.chat_id: Union[int, str, None] = None
         self.topic_title: Optional[str] = None
+        self.scan_task: Any = None
 
 
 def get_config(config, key, default=None, val_type=str, verbose=True):
@@ -394,7 +398,7 @@ def get_config(config, key, default=None, val_type=str, verbose=True):
     return default
 
 
-class Application:
+class Application:  # pylint: disable=too-many-public-methods
     """Application load config and update config."""
 
     def __init__(
@@ -427,6 +431,9 @@ class Application:
         self.total_download_task = 0
 
         self.chat_download_config: dict = {}
+        self.chat_starter: Optional[Callable[[Any, Any], Any]] = None
+        self.chat_stopper: Optional[Callable[[Any], Any]] = None
+        self.chat_semaphore: Optional[asyncio.Semaphore] = None
 
         self.save_path = os.path.join(os.path.abspath("."), "downloads")
         # Keep temporary downloads on the same filesystem as save_path so
@@ -939,6 +946,260 @@ class Application:
 
         return True
 
+    def _chat_entry_keys(self, chat_entries: list) -> Tuple[dict, list]:
+        """Map config_key -> list index using the chat_id#N convention."""
+        index_by_key: dict = {}
+        ordered_keys: list = []
+        key_counter: dict = {}
+        for pos, entry in enumerate(chat_entries):
+            if isinstance(entry, dict) and "chat_id" in entry:
+                base_id = entry["chat_id"]
+                count = key_counter.get(base_id, 0)
+                key_counter[base_id] = count + 1
+                cfg_key = base_id if count == 0 else f"{base_id}#{count}"
+                index_by_key[cfg_key] = pos
+                ordered_keys.append(cfg_key)
+        return index_by_key, ordered_keys
+
+    def find_chat_config_key(self, raw_key: Any) -> Optional[Any]:
+        """Find an existing chat_download_config key matching raw_key (int or str)."""
+        with self.config_lock:
+            if raw_key in self.chat_download_config:
+                return raw_key
+            target = str(raw_key)
+            for key in self.chat_download_config:
+                if str(key) == target:
+                    return key
+            return None
+
+    @staticmethod
+    def _apply_chat_entry_fields(
+        entry: dict, cfg: ChatDownloadConfig, updates: dict
+    ) -> None:
+        """Apply normalized chat fields to both the YAML entry and runtime config."""
+        if "chat_id" in updates:
+            entry["chat_id"] = updates["chat_id"]
+            cfg.chat_id = updates["chat_id"]
+        if "last_read_message_id" in updates:
+            entry["last_read_message_id"] = updates["last_read_message_id"]
+            cfg.last_read_message_id = updates["last_read_message_id"]
+        if "download_filter" in updates:
+            filter_val = updates["download_filter"] or ""
+            if filter_val:
+                entry["download_filter"] = filter_val
+            else:
+                entry.pop("download_filter", None)
+            cfg.download_filter = filter_val
+        if "topic_title" in updates:
+            topic_val = updates["topic_title"]
+            if topic_val:
+                entry["topic_title"] = topic_val
+            else:
+                entry.pop("topic_title", None)
+            cfg.topic_title = topic_val or None
+        if "upload_telegram_chat_id" in updates:
+            upload_val = updates["upload_telegram_chat_id"]
+            if upload_val is not None:
+                entry["upload_telegram_chat_id"] = upload_val
+            else:
+                entry.pop("upload_telegram_chat_id", None)
+            cfg.upload_telegram_chat_id = upload_val
+
+    def _reindex_chat_configs_locked(
+        self, chat_entries: list, survivors: List[ChatDownloadConfig]
+    ) -> List[Any]:
+        """Rebuild chat_download_config keys and app_data['chat'] after mutations."""
+        _, ordered_keys = self._chat_entry_keys(chat_entries)
+        rebuilt: dict = {}
+        app_chat_entries: list = []
+        for new_key, cfg in zip(ordered_keys, survivors):
+            rebuilt[new_key] = cfg
+            node = getattr(cfg, "node", None)
+            if node is not None and getattr(node, "config_key", None) is not None:
+                node.config_key = new_key
+            app_chat_entries.append(
+                {"chat_id": new_key, "ids_to_retry": list(cfg.ids_to_retry)}
+            )
+        self.chat_download_config = rebuilt
+        self.app_data["chat"] = app_chat_entries
+        return ordered_keys
+
+    def _snapshot_chat_state_locked(self) -> dict:
+        """Capture chat config/data state for rollback if persisting fails."""
+        missing = object()
+        raw_chat = self.config.get("chat", missing)
+        raw_app_chat = self.app_data.get("chat", missing)
+        node_keys = []
+        for cfg in self.chat_download_config.values():
+            node = getattr(cfg, "node", None)
+            if node is not None:
+                node_keys.append((node, getattr(node, "config_key", None)))
+        return {
+            "missing": missing,
+            "has_chat": raw_chat is not missing,
+            "chat_items": (
+                copy.deepcopy(list(raw_chat))
+                if isinstance(raw_chat, list)
+                else missing
+            ),
+            "has_app_chat": raw_app_chat is not missing,
+            "app_chat": (
+                copy.deepcopy(raw_app_chat)
+                if raw_app_chat is not missing
+                else missing
+            ),
+            "chat_download_config": dict(self.chat_download_config),
+            "node_keys": node_keys,
+        }
+
+    def _restore_chat_state_locked(self, snap: dict) -> None:
+        """Restore chat config/data state from a snapshot taken before mutation."""
+        if (
+            snap["has_chat"]
+            and isinstance(self.config.get("chat"), list)
+            and snap["chat_items"] is not snap["missing"]
+        ):
+            self.config["chat"][:] = snap["chat_items"]
+        elif not snap["has_chat"]:
+            self.config.pop("chat", None)
+        if snap["has_app_chat"]:
+            self.app_data["chat"] = snap["app_chat"]
+        else:
+            self.app_data.pop("chat", None)
+        self.chat_download_config = snap["chat_download_config"]
+        for node, old_key in snap["node_keys"]:
+            node.config_key = old_key
+
+    def add_chat_config(self, entry: dict) -> Tuple[Any, ChatDownloadConfig]:
+        """Append a new chat entry, sync runtime maps, and persist atomically."""
+        with self.config_lock:
+            snap = self._snapshot_chat_state_locked()
+            chat_entries = self.config.setdefault("chat", [])
+            _, existing_keys = self._chat_entry_keys(chat_entries)
+            survivors = [self.chat_download_config[k] for k in existing_keys]
+            new_entry: dict = {}
+            cfg = ChatDownloadConfig()
+            self._apply_chat_entry_fields(new_entry, cfg, entry)
+            try:
+                chat_entries.append(new_entry)
+                survivors.append(cfg)
+                ordered_keys = self._reindex_chat_configs_locked(
+                    chat_entries, survivors
+                )
+                self.update_config(immediate=True)
+            except Exception:
+                self._restore_chat_state_locked(snap)
+                raise
+            return ordered_keys[-1], cfg
+
+    def update_chat_config(
+        self, raw_key: Any, updates: dict
+    ) -> Tuple[Any, ChatDownloadConfig, Optional[Any]]:
+        """Update an existing chat entry and return (new_key, cfg, previous_runtime)."""
+        with self.config_lock:
+            old_key = self.find_chat_config_key(raw_key)
+            if old_key is None:
+                raise KeyError(raw_key)
+            chat_entries = self.config.setdefault("chat", [])
+            index_by_key, existing_keys = self._chat_entry_keys(chat_entries)
+            entry_idx = index_by_key.get(old_key)
+            if entry_idx is None:
+                raise KeyError(raw_key)
+
+            snap = self._snapshot_chat_state_locked()
+            cfg = self.chat_download_config[old_key]
+            old_cfg_state = (
+                cfg.chat_id,
+                cfg.last_read_message_id,
+                cfg.download_filter,
+                cfg.topic_title,
+                cfg.upload_telegram_chat_id,
+                list(cfg.ids_to_retry),
+                dict(cfg.ids_to_retry_dict),
+                cfg.total_task,
+                cfg.finish_task,
+                cfg.need_check,
+                cfg.node,
+                cfg.scan_task,
+            )
+            old_entry_copy = copy.deepcopy(chat_entries[entry_idx])
+            chat_id_changed = "chat_id" in updates and updates["chat_id"] != cfg.chat_id
+            last_id_changed = (
+                "last_read_message_id" in updates
+                and updates["last_read_message_id"] != cfg.last_read_message_id
+            )
+            previous_runtime: Optional[Any] = None
+            try:
+                survivors = [self.chat_download_config[k] for k in existing_keys]
+                self._apply_chat_entry_fields(chat_entries[entry_idx], cfg, updates)
+                if chat_id_changed:
+                    previous_runtime = SimpleNamespace(
+                        node=cfg.node, scan_task=cfg.scan_task
+                    )
+                    cfg.ids_to_retry = []
+                    cfg.ids_to_retry_dict = {}
+                    cfg.total_task = 0
+                    cfg.finish_task = 0
+                    cfg.need_check = False
+                    cfg.node = TaskNode(0)
+                    cfg.scan_task = None
+                elif last_id_changed:
+                    # Clear finish_task so _update_config_locked keeps the user's cursor.
+                    cfg.total_task = 0
+                    cfg.finish_task = 0
+                    cfg.need_check = False
+                ordered_keys = self._reindex_chat_configs_locked(
+                    chat_entries, survivors
+                )
+                target_pos = existing_keys.index(old_key)
+                new_key = ordered_keys[target_pos]
+                self.update_config(immediate=True)
+            except Exception:
+                chat_entries[entry_idx] = old_entry_copy
+                (
+                    cfg.chat_id,
+                    cfg.last_read_message_id,
+                    cfg.download_filter,
+                    cfg.topic_title,
+                    cfg.upload_telegram_chat_id,
+                    cfg.ids_to_retry,
+                    cfg.ids_to_retry_dict,
+                    cfg.total_task,
+                    cfg.finish_task,
+                    cfg.need_check,
+                    cfg.node,
+                    cfg.scan_task,
+                ) = old_cfg_state
+                self._restore_chat_state_locked(snap)
+                raise
+            return new_key, cfg, previous_runtime
+
+    def remove_chat_config(self, raw_key: Any) -> ChatDownloadConfig:
+        """Delete a chat entry, re-index duplicate #N keys, and persist atomically."""
+        with self.config_lock:
+            old_key = self.find_chat_config_key(raw_key)
+            if old_key is None:
+                raise KeyError(raw_key)
+            chat_entries = self.config.setdefault("chat", [])
+            index_by_key, existing_keys = self._chat_entry_keys(chat_entries)
+            entry_idx = index_by_key.get(old_key)
+            if entry_idx is None:
+                raise KeyError(raw_key)
+
+            snap = self._snapshot_chat_state_locked()
+            removed_cfg = self.chat_download_config[old_key]
+            survivors = [
+                self.chat_download_config[k] for k in existing_keys if k != old_key
+            ]
+            try:
+                chat_entries.pop(entry_idx)
+                self._reindex_chat_configs_locked(chat_entries, survivors)
+                self.update_config(immediate=True)
+            except Exception:
+                self._restore_chat_state_locked(snap)
+                raise
+            return cast(ChatDownloadConfig, removed_cfg)
+
     # pylint: disable = R0912
     def update_config(self, immediate: bool = True):
         """update config
@@ -957,17 +1218,7 @@ class Application:
         chat_entries = self.config.setdefault("chat", [])
 
         # Build key -> index maps matching assign_config's chat_id#N scheme.
-        config_index_by_key: dict = {}
-        ordered_keys: list = []
-        key_counter: dict = {}
-        for pos, entry in enumerate(chat_entries):
-            if isinstance(entry, dict) and "chat_id" in entry:
-                base_id = entry["chat_id"]
-                count = key_counter.get(base_id, 0)
-                key_counter[base_id] = count + 1
-                cfg_key = base_id if count == 0 else f"{base_id}#{count}"
-                config_index_by_key[cfg_key] = pos
-                ordered_keys.append(cfg_key)
+        config_index_by_key, ordered_keys = self._chat_entry_keys(chat_entries)
 
         app_chat_entries = self.app_data.get("chat")
         if not app_chat_entries and chat_entries:
