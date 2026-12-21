@@ -1,14 +1,14 @@
 #https://github.com/tangyoha/pyrogram/archive/refs/tags/v2.0.69.zip
-https://github.com/tangyoha/pyrogram/archive/refs/heads/patch.zip
+https://github.com/tangyoha/pyrogram/archive/51a100c5e2745471ee89c1dd96dd69962973108b.zip
 #https://github.com/tangyoha/pyrogram/archive/refs/heads/master_v2.0.69_1.zip
-PyYAML==5.3.1
-rich==12.5.1
-PyTgCrypto==1.2.6
-loguru==0.6.0
+rich==15.0.0
+PyTgCrypto==1.2.12
+loguru==0.8.0
 # aligo==5.4.0
-Werkzeug==2.2.2
-flask==2.2.2
+Werkzeug==3.1.9
+flask==3.1.3
 ply==3.11
-ruamel.yaml==0.17.21
-flask-login==0.6.2
-requests==2.32.3
+ruamel.yaml==0.19.1
+flask-login==0.6.3
+waitress==3.0.2
+requests==2.34.2

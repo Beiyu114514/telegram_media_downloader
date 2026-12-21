@@ -71,7 +71,7 @@ The Web UI source is a Vue 3 + Vite + TypeScript app in `web-ui/`; built assets 
 
 | Category             | Support                                          |
 | -------------------- | ------------------------------------------------ |
-| Language             | `Python 3.7` and above                           |
+| Language             | `Python 3.11` and above                           |
 | Download media types | audio, document, photo, video, video_note, voice, animation, sticker, new_chat_photo |
 
 ### Version release plan
