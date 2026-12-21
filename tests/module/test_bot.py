@@ -18,6 +18,15 @@ def _run(coro):
     return asyncio.run(coro)
 
 
+def _mock_create_task(result=None):
+    def _side_effect(coro):
+        if asyncio.iscoroutine(coro):
+            coro.close()
+        return mock.DEFAULT if result is None else result
+
+    return mock.Mock(side_effect=_side_effect)
+
+
 class _BotTestBase(unittest.TestCase):
     def setUp(self):
         self._snapshot = dict(bot_module._bot.__dict__)
@@ -106,7 +115,7 @@ class DownloadBotCoreTestCase(_BotTestBase):
         app.session_file_path = "/tmp"
         app.proxy = {}
         app.allowed_user_ids = [1, 2]
-        app.loop.create_task = mock.Mock(return_value="task")
+        app.loop.create_task = _mock_create_task("task")
         client = mock.Mock()
         client.get_chat = mock.AsyncMock(
             side_effect=[SimpleNamespace(id=1), RuntimeError("bad")]
@@ -164,7 +173,7 @@ class DownloadBotCoreTestCase(_BotTestBase):
         app.session_file_path = "/tmp"
         app.proxy = {}
         app.allowed_user_ids = []
-        app.loop.create_task = mock.Mock(return_value="task")
+        app.loop.create_task = _mock_create_task("task")
         client = mock.Mock()
         client.get_me = mock.AsyncMock(return_value=SimpleNamespace(id=99))
         fake_bot = mock.Mock()
@@ -355,7 +364,7 @@ class DirectDownloadTestCase(_BotTestBase):
         client = mock.Mock()
         client.send_message = mock.AsyncMock(return_value=SimpleNamespace(id=7))
         bot_module._bot.app = mock.Mock()
-        bot_module._bot.app.loop.create_task = mock.Mock()
+        bot_module._bot.app.loop.create_task = _mock_create_task()
         bot_module._bot.client = mock.Mock()
         bot_module._bot.client.get_chat = mock.AsyncMock(
             return_value=SimpleNamespace(id=10, title="title")
@@ -762,7 +771,7 @@ class ForwardBotTestCase(_BotTestBase):
 
         node = TaskNode(1, task_id=1, from_user_id=1)
         bot_module._bot.app = mock.Mock()
-        bot_module._bot.app.loop.create_task = mock.Mock(return_value="monitor")
+        bot_module._bot.app.loop.create_task = _mock_create_task("monitor")
         with mock.patch.object(
             bot_module,
             "get_forward_task_node",
