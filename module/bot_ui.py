@@ -112,6 +112,8 @@ def bot_commands() -> List[types.BotCommand]:
         ),
         types.BotCommand("pause", _t("Pause all downloads globally")),
         types.BotCommand("resume", _t("Resume all downloads globally")),
+        types.BotCommand("pull", _t("Batch pull history by date or hashtag")),
+        types.BotCommand("sub", _t("Manage persistent Cron subscriptions")),
         types.BotCommand("stop", _t("Stop bot download or forward")),
         types.BotCommand("set_language", _t("Set language")),
         types.BotCommand("get_info", _t("Get group and user info from message link")),
@@ -254,6 +256,8 @@ def build_help_payload() -> Tuple[str, InlineKeyboardMarkup]:
         f"• <code>/start</code> · <code>/help</code> — {_t('Control Center')}\n"
         f"• <code>/status</code> — {_t('Show live status dashboard')}\n"
         f"• <code>/download</code> [url N M filter] — {_t('Download messages')}\n"
+        f"• <code>/pull</code> url [--from --to --tag --type --ad] — {_t('Batch pull history by date or hashtag')}\n"
+        f"• <code>/sub</code> [list|add|run|pause|resume|del] — {_t('Manage persistent Cron subscriptions')}\n"
         f"• <code>/forward</code> [src dst N M filter] — {_t('Forward messages')}\n"
         f"• <code>/listen_forward</code> [src dst filter] — {_t('Listen for forwarded messages')}\n"
         f"• <code>/forward_to_comments</code> src dst N M — {_t('Forward a specific media to a comment section')}\n"

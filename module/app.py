@@ -19,9 +19,11 @@ from typing import Any, Callable, List, Optional, Tuple, Union, cast
 from loguru import logger
 from ruamel import yaml
 
+from module.ad_filter import AdFilterPolicy, AlbumDecisionCache, evaluate_message_ad
 from module.cloud_drive import CloudDrive, CloudDriveConfig
 from module.filter import Filter
 from module.language import Language, set_language
+from module.media_filter import MediaFilterPolicy
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -212,6 +214,14 @@ class TaskNode:
         self._counted_message_ids: set = set()
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}
+        self.job_id: Optional[str] = None
+        self.subscription_id: Optional[str] = None
+        self.skip_cursor_update: bool = False
+        self.dedup_scope: Optional[str] = None
+        self.re_download_if_deleted: bool = False
+        self.job_completion_callback: Optional[Callable[..., Any]] = None
+        self.ad_policy_override: Optional[dict] = None
+        self.media_filter_override: Optional[dict] = None
 
     @property
     def media_group_ids_lock(self) -> Lock:
@@ -401,7 +411,7 @@ def get_config(config, key, default=None, val_type=str, verbose=True):
 class Application:  # pylint: disable=too-many-public-methods
     """Application load config and update config."""
 
-    def __init__(
+    def __init__(  # pylint: disable=too-many-statements
         self,
         config_file: str,
         app_data_file: str,
@@ -482,6 +492,13 @@ class Application:  # pylint: disable=too-many-public-methods
             yaml.comments.CommentedSeq([])
         )
         self.group_add_advertisement: dict = {}
+        self.ad_filter: dict = AdFilterPolicy().to_dict()
+        self.default_media_filter: dict = MediaFilterPolicy().to_dict()
+        self.dedup_enabled: bool = True
+        self.re_download_if_deleted: bool = False
+        self.state_db_path: str = ""
+        self.album_ad_cache = AlbumDecisionCache()
+        self.has_enabled_subscriptions: Optional[Callable[[], bool]] = None
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 
         self.loop = asyncio.new_event_loop()
@@ -664,6 +681,18 @@ class Application:  # pylint: disable=too-many-public-methods
 
         if _config.get("group_add_advertisement"):
             self.group_add_advertisement = _config["group_add_advertisement"]
+        if isinstance(_config.get("ad_filter"), dict):
+            self.ad_filter = AdFilterPolicy.from_dict(_config["ad_filter"]).to_dict()
+        if isinstance(_config.get("default_media_filter"), dict):
+            self.default_media_filter = MediaFilterPolicy.from_dict(
+                _config["default_media_filter"]
+            ).to_dict()
+        if isinstance(_config.get("dedup_enabled"), bool):
+            self.dedup_enabled = _config["dedup_enabled"]
+        if isinstance(_config.get("re_download_if_deleted"), bool):
+            self.re_download_if_deleted = _config["re_download_if_deleted"]
+        if isinstance(_config.get("state_db_path"), str):
+            self.state_db_path = _config["state_db_path"].strip()
         try:
             date = datetime(2023, 10, 31)
             date.strftime(self.date_format)
@@ -1292,6 +1321,12 @@ class Application:  # pylint: disable=too-many-public-methods
         self.config["filter_advertisement_list"] = self.filter_advertisement_list
         self.config["replace_advertisement_list"] = self.replace_advertisement_list
         self.config["group_add_advertisement"] = self.group_add_advertisement
+        self.config["ad_filter"] = copy.deepcopy(self.ad_filter)
+        self.config["default_media_filter"] = copy.deepcopy(self.default_media_filter)
+        self.config["dedup_enabled"] = bool(self.dedup_enabled)
+        self.config["re_download_if_deleted"] = bool(self.re_download_if_deleted)
+        if self.state_db_path:
+            self.config["state_db_path"] = self.state_db_path
 
         if immediate:
             _atomic_dump_yaml(self.config_file, self.config)
@@ -1334,7 +1369,7 @@ class Application:  # pylint: disable=too-many-public-methods
         set_language(self.language)
 
     def is_match_advertisement(self, caption) -> bool:
-        """is match advertisement
+        """is match advertisement (legacy substring compatibility check).
 
         Parameters
         ----------
@@ -1345,6 +1380,47 @@ class Application:  # pylint: disable=too-many-public-methods
                 return True
 
         return False
+
+    def get_ad_policy(self, override: Optional[dict] = None) -> AdFilterPolicy:
+        """Return effective AdFilterPolicy merged with legacy blacklist keywords."""
+        raw = override if isinstance(override, dict) else self.ad_filter
+        policy = AdFilterPolicy.from_dict(raw)
+        return policy.merge_legacy_keywords(self.filter_advertisement_list)
+
+    def get_media_policy(self, override: Optional[dict] = None) -> MediaFilterPolicy:
+        """Return effective structured MediaFilterPolicy."""
+        raw = override if isinstance(override, dict) else self.default_media_filter
+        return MediaFilterPolicy.from_dict(raw)
+
+    def evaluate_ad_message(
+        self,
+        message: Any,
+        *,
+        caption_override: Optional[str] = None,
+        policy_override: Optional[dict] = None,
+    ):
+        """Evaluate a message using layered ad rules with album decision caching."""
+        policy = self.get_ad_policy(policy_override)
+        chat_obj = getattr(message, "chat", None)
+        chat_id = getattr(chat_obj, "id", "")
+        group_id = getattr(message, "media_group_id", None)
+        raw_caption = (
+            caption_override
+            if caption_override is not None
+            else getattr(message, "caption", None)
+        )
+        decision = evaluate_message_ad(
+            message, policy, caption_override=raw_caption
+        )
+        cache = getattr(self, "album_ad_cache", None)
+        if cache is not None and group_id:
+            if decision.matched:
+                cache.set(chat_id, group_id, decision)
+            elif not raw_caption and not getattr(message, "text", None):
+                cached = cache.get(chat_id, group_id)
+                if cached is not None and cached.matched:
+                    return cached
+        return decision
 
     def set_caption_name(
         self,
@@ -1445,6 +1521,8 @@ class Application:  # pylint: disable=too-many-public-methods
             self.total_download_task += 1
 
         if getattr(node, "task_source", None) == "bot":
+            return
+        if getattr(node, "skip_cursor_update", False):
             return
         raw_config_key = getattr(node, "config_key", None)
         config_key = node.chat_id if raw_config_key is None else raw_config_key

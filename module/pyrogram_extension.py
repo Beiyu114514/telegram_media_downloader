@@ -40,6 +40,7 @@ from module.app import (
 from module.download_stat import get_download_result
 from module.flood_wait import record_flood_wait
 from module.language import Language, _t
+from module.media_filter import resolve_media_info
 from module.send_media_group_v2 import cache_media, send_media_group_v2
 from utils.format import (
     create_progress_bar,
@@ -1534,6 +1535,59 @@ async def check_user_permission(
     return False
 
 
+def _slice_utf16(text: str, offset: int, length: int) -> str:
+    """Slice a string by Telegram UTF-16 code unit offset and length."""
+    if not text or offset < 0 or length <= 0:
+        return ""
+    encoded = text.encode("utf-16-le")
+    start = offset * 2
+    end = (offset + length) * 2
+    return encoded[start:end].decode("utf-16-le", errors="ignore")
+
+
+def normalize_hashtag(tag: str) -> str:
+    """Normalize a hashtag (strip leading '#', whitespace, and case-fold)."""
+    return str(tag or "").strip().lstrip("#").casefold()
+
+
+def extract_hashtags(
+    message: Any,
+    caption_override: Optional[str] = None,
+) -> List[str]:
+    """Extract normalized hashtags from Telegram MessageEntity.HASHTAG entries."""
+    found: List[str] = []
+    seen: set = set()
+    sources = (
+        (
+            caption_override
+            if caption_override is not None
+            else (getattr(message, "caption", None) or ""),
+            getattr(message, "caption_entities", None) or (),
+        ),
+        (
+            getattr(message, "text", None) or "",
+            getattr(message, "entities", None) or (),
+        ),
+    )
+    for raw_text, entities in sources:
+        if not raw_text:
+            continue
+        for entity in entities:
+            entity_type = getattr(entity, "type", None)
+            if entity_type != MessageEntityType.HASHTAG:
+                continue
+            token = _slice_utf16(
+                raw_text,
+                int(getattr(entity, "offset", 0) or 0),
+                int(getattr(entity, "length", 0) or 0),
+            )
+            norm = normalize_hashtag(token)
+            if norm and norm not in seen:
+                seen.add(norm)
+                found.append(norm)
+    return found
+
+
 def set_meta_data(
     meta_data: MetaData,
     message: pyrogram.types.Message,
@@ -1557,14 +1611,12 @@ def set_meta_data(
     )  # 1 for General
 
     meta_data.message_thread_id = getattr(message, "message_thread_id", 1)
+    meta_data.hashtags = extract_hashtags(message, caption_override=caption)
     # media
-    for kind in meta_data.AVAILABLE_MEDIA:
-        media_obj = getattr(message, kind, None)
-        if media_obj is not None:
-            meta_data.media_type = kind
-            break
-    else:
+    kind, media_obj = resolve_media_info(message, meta_data.AVAILABLE_MEDIA)
+    if kind is None or media_obj is None:
         return
+    meta_data.media_type = kind
     meta_data.media_file_name = getattr(media_obj, "file_name", None) or ""
     meta_data.media_file_size = getattr(media_obj, "file_size", None)
     meta_data.media_width = getattr(media_obj, "width", None)

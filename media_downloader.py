@@ -1,4 +1,5 @@
 """Downloads media from telegram."""
+# pylint: disable=too-many-lines
 
 import asyncio
 import errno
@@ -8,14 +9,16 @@ import re
 import shutil
 import signal
 import time
-from typing import List, Optional, Tuple, Union, cast
+from typing import Any, List, Optional, Tuple, Union, cast
 
 import pyrogram
 from loguru import logger
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 from rich.logging import RichHandler
 
-from module import task_store
+from module import db as state_db
+from module import subscriptions, sync_engine, task_store
+from module.ad_filter import strip_ad_lines
 from module.app import (
     Application,
     ChatDownloadConfig,
@@ -24,6 +27,7 @@ from module.app import (
     TaskType,
 )
 from module.bot import start_download_bot, stop_download_bot
+from module.scheduler import SubscriptionScheduler
 from module.download_stat import (
     TASK_STATUS_COMPLETED,
     TASK_STATUS_FAILED,
@@ -41,6 +45,10 @@ from module.flood_wait import (
 )
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
+from module.media_filter import (
+    MediaFilterPolicy,
+    evaluate_message_media,
+)
 from module.pyrogram_extension import (
     HookClient,
     fetch_message,
@@ -51,6 +59,7 @@ from module.pyrogram_extension import (
     set_meta_data,
     update_cloud_upload_stat,
     upload_telegram_chat,
+    upload_telegram_chat_message,
 )
 from module.web import init_web
 from utils.format import truncate_filename, validate_title
@@ -485,8 +494,8 @@ async def add_download_task(
     """Add Download task"""
     if message.empty:
         return False
-    caption = message.caption
-    if caption and app.is_match_advertisement(caption):
+    raw_caption = message.caption
+    if raw_caption and app.is_match_advertisement(raw_caption):
         node.download_status[message.id] = DownloadStatus.SkipDownload
         node.last_skip_reason = "advertisement"
         mark_download_finished(
@@ -632,6 +641,21 @@ async def download_task(
             skip_reason=getattr(node, "last_skip_reason", "") or "skipped",
         )
 
+    job_cb = getattr(node, "job_completion_callback", None)
+    if callable(job_cb):
+        try:
+            job_cb(
+                node,
+                message,
+                download_status,
+                file_name=file_name or "",
+                file_size=file_size,
+                skip_reason=getattr(node, "last_skip_reason", "") or "",
+                error=getattr(node, "last_download_error", "") or "",
+            )
+        except Exception as exc:
+            logger.debug(f"job_completion_callback failed: {exc}")
+
     await upload_telegram_chat(
         client,
         node.upload_user if node.upload_user else client,
@@ -746,6 +770,17 @@ async def download_media(
                 ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
 
             if _can_download(_type, file_formats, file_format):
+                override_raw = getattr(node, "media_filter_override", None)
+                media_policy = MediaFilterPolicy.from_dict(
+                    override_raw
+                    if isinstance(override_raw, dict)
+                    else getattr(app, "default_media_filter", None)
+                )
+                if not media_policy.is_empty():
+                    media_decision = evaluate_message_media(message, media_policy)
+                    if not media_decision.allowed:
+                        node.last_skip_reason = media_decision.reason or "type_excluded"
+                        return DownloadStatus.SkipDownload, None
                 if _is_exist(file_name):
                     file_size = os.path.getsize(file_name)
                     if 0 < media_size == file_size or media_size <= 0 < file_size:
@@ -1354,16 +1389,15 @@ async def download_chat_task(
         async for message in messages_iter:  # type: ignore
             meta_data = MetaData()
 
-            caption: Optional[str] = message.caption
-            if caption:
-                caption = validate_title(caption)
-                app.set_caption_name(node.chat_id, message.media_group_id, caption)
+            raw_caption: Optional[str] = message.caption
+            if raw_caption:
+                app.set_caption_name(node.chat_id, message.media_group_id, raw_caption)
                 app.set_caption_entities(
                     node.chat_id, message.media_group_id, message.caption_entities
                 )
             else:
-                caption = app.get_caption_name(node.chat_id, message.media_group_id)
-            set_meta_data(meta_data, message, caption)
+                raw_caption = app.get_caption_name(node.chat_id, message.media_group_id)
+            set_meta_data(meta_data, message, raw_caption)
 
             if app.need_skip_message(chat_download_config, message.id):
                 continue
@@ -1371,13 +1405,33 @@ async def download_chat_task(
             if message.id in recovered_ids:
                 continue
 
-            if caption and app.is_match_advertisement(caption):
+            ad_decision = app.evaluate_ad_message(
+                message,
+                caption_override=raw_caption,
+                policy_override=getattr(node, "ad_policy_override", None),
+            )
+            if (
+                raw_caption and app.is_match_advertisement(raw_caption)
+            ) or (ad_decision.matched and ad_decision.action == "skip"):
+                reason = (
+                    "advertisement"
+                    if raw_caption and app.is_match_advertisement(raw_caption)
+                    else f"ad:{ad_decision.primary_rule}"
+                )
                 node.download_status[message.id] = DownloadStatus.SkipDownload
+                node.last_skip_reason = reason
                 mark_download_finished(
                     node.chat_id,
                     message.id,
                     TASK_STATUS_SKIPPED,
                     task_id=node.task_id,
+                )
+                task_store.mark_finished(
+                    node.chat_id,
+                    message.id,
+                    task_store.TASK_STATUS_SKIPPED,
+                    node=node,
+                    skip_reason=reason,
                 )
                 if message.media_group_id:
                     await upload_telegram_chat(
@@ -1520,14 +1574,16 @@ async def download_all_chat(client: pyrogram.Client):
 
 
 async def run_until_all_task_finish():
-    """Normal download"""
+    """Normal download (stays alive when Bot or enabled subscriptions exist)."""
     while True:
         finish: bool = True
         for _, value in list(app.chat_download_config.items()):
             if not value.need_check or value.total_task != value.finish_task:
                 finish = False
 
-        if (not app.bot_token and finish) or app.restart_program:
+        sub_checker = getattr(app, "has_enabled_subscriptions", None)
+        has_subs = bool(sub_checker()) if callable(sub_checker) else False
+        if (not app.bot_token and not has_subs and finish) or app.restart_program:
             break
 
         await asyncio.sleep(1)
@@ -1573,6 +1629,7 @@ def main():
     _install_signal_handlers()
     tasks = []
     scan_task = None
+    scheduler: Optional[SubscriptionScheduler] = None
     client = HookClient(
         "media_downloader",
         api_id=app.api_id,
@@ -1584,6 +1641,11 @@ def main():
     )
     try:
         app.pre_run()
+        db_path = app.state_db_path or state_db.default_db_path()
+        db_inst = state_db.configure_db(db_path)
+        db_inst.import_legacy_tasks_json(task_store.default_task_file())
+        task_store.configure_sqlite(db_path)
+        sync_engine.mark_interrupted_jobs()
         cleanup_stale_temp_files()
         init_web(app)
 
@@ -1606,11 +1668,34 @@ def main():
             client, key, cfg, app.chat_semaphore
         )
         app.chat_stopper = _stop_chat_runtime
+        app.has_enabled_subscriptions = subscriptions.has_enabled_subscriptions
+        app.telegram_client = client  # type: ignore[attr-defined]
+        app.add_download_task_fn = add_download_task  # type: ignore[attr-defined]
+
+        async def _forward_adapter(node: TaskNode, message: pyrogram.types.Message):
+            ad_policy = app.get_ad_policy(getattr(node, "ad_policy_override", None))
+            if ad_policy.action == "strip" and getattr(message, "caption", None):
+                message.caption = cast(
+                    Any,
+                    strip_ad_lines(
+                        str(message.caption), ad_policy, app.replace_advertisement_list
+                    ),
+                )
+            await upload_telegram_chat_message(
+                client, node.upload_user or client, app, node, message
+            )
+
+        app.forward_task_fn = _forward_adapter  # type: ignore[attr-defined]
+        scheduler = SubscriptionScheduler(
+            app, client, add_download_task, forward_fn=_forward_adapter
+        )
+        app.scheduler = scheduler  # type: ignore[attr-defined]
 
         scan_task = app.loop.create_task(download_all_chat(client))
         for _ in range(app.max_download_task):
             task = app.loop.create_task(worker(client))
             tasks.append(task)
+        scheduler.start(app.loop)
 
         if app.bot_token:
             app.loop.run_until_complete(
@@ -1626,6 +1711,12 @@ def main():
         app.chat_starter = None
         app.chat_stopper = None
         app.chat_semaphore = None
+        app.has_enabled_subscriptions = None
+        if scheduler is not None:
+            try:
+                app.loop.run_until_complete(scheduler.stop())
+            except Exception as exc:
+                logger.warning(f"Failed to stop scheduler cleanly: {exc}")
         chat_tasks = [
             cfg.scan_task
             for cfg in list(app.chat_download_config.values())
@@ -1651,6 +1742,10 @@ def main():
             app.loop.run_until_complete(stop_server(client))
         except Exception as exc:
             logger.warning(f"Failed to stop Telegram client cleanly: {exc}")
+        try:
+            state_db.close_db()
+        except Exception as exc:
+            logger.warning(f"Failed to close state database cleanly: {exc}")
         logger.info(_t("Stopped!"))
         logger.info(f"{_t('update config')}......")
         try:

@@ -10,6 +10,7 @@ from unittest import mock
 import pyrogram
 
 from module import bot as bot_module
+from module import db as state_db
 from module.app import DownloadStatus, ForwardStatus, TaskNode, TaskType, UploadStatus
 from module.bot import DownloadBot
 
@@ -29,6 +30,8 @@ def _mock_create_task(result=None):
 
 class _BotTestBase(unittest.TestCase):
     def setUp(self):
+        self._db_tmp = tempfile.TemporaryDirectory()
+        state_db.configure_db(os.path.join(self._db_tmp.name, "tmd.db"))
         self._snapshot = dict(bot_module._bot.__dict__)
         bot_module._bot.task_node = {}
         bot_module._bot.listen_forward_chat = {}
@@ -42,6 +45,8 @@ class _BotTestBase(unittest.TestCase):
         bot_module._bot.download_filter = ""
 
     def tearDown(self):
+        state_db.close_db(reset_path=True)
+        self._db_tmp.cleanup()
         bot_module._bot.__dict__.clear()
         bot_module._bot.__dict__.update(self._snapshot)
         bot_module._bot._validation_filter = bot_module._build_validation_filter()

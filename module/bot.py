@@ -17,7 +17,7 @@ from pyrogram.handlers import CallbackQueryHandler, MessageHandler
 from pyrogram.types import InlineKeyboardMarkup
 from ruamel import yaml
 
-from module import bot_ui, bot_wizard
+from module import bot_sync, bot_ui, bot_wizard, subscriptions
 from module.app import (
     Application,
     ChatDownloadConfig,
@@ -329,42 +329,12 @@ class DownloadBot:
         return items
 
     def get_listen_rules_snapshot(self) -> List[dict]:
-        """Return active listen_forward rules for bot UI and web API."""
-        items: List[dict] = []
-        with self._get_state_lock():
-            entries = list(self.listen_forward_chat.items())
-        for chat_id, node in entries:
-            if getattr(node, "is_stop_transmission", False):
-                continue
-            items.append(
-                {
-                    "chat_id": str(chat_id),
-                    "chat_title": str(getattr(node, "chat_title", "") or chat_id),
-                    "upload_telegram_chat_id": str(
-                        getattr(node, "upload_telegram_chat_id", "") or ""
-                    ),
-                    "download_filter": str(getattr(node, "download_filter", "") or ""),
-                    "task_id": int(getattr(node, "task_id", 0) or 0),
-                    "forwarded_count": int(
-                        getattr(node, "success_forward_task", 0) or 0
-                    ),
-                    "total_forward_task": int(
-                        getattr(node, "total_forward_task", 0) or 0
-                    ),
-                }
-            )
-        return items
+        """Return active forward rules backed by SQLite subscriptions (+ legacy nodes)."""
+        return bot_sync.build_listen_rules_snapshot(self)
 
     def stop_listen_rule(self, chat_id_str: str) -> bool:
-        """Stop an active listen_forward rule by chat id string."""
-        with self._get_state_lock():
-            for key, node in list(self.listen_forward_chat.items()):
-                if str(key) == str(chat_id_str):
-                    node.stop_transmission()
-                    self.listen_forward_chat.pop(key, None)
-                    self.task_node.pop(node.task_id, None)
-                    return True
-        return False
+        """Stop an active listen_forward rule (SQLite subscription or runtime node)."""
+        return bot_sync.stop_listen_rule(self, chat_id_str)
 
     def stop_task(self, task_id: str):
         """Stop task"""
@@ -543,6 +513,18 @@ class DownloadBot:
             MessageHandler(
                 stop,
                 filters=pyrogram.filters.command(["stop"]) & user_filter,
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                pull_command,
+                filters=pyrogram.filters.command(["pull"]) & user_filter,
+            )
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                sub_command,
+                filters=pyrogram.filters.command(["sub"]) & user_filter,
             )
         )
         self.bot.add_handler(
@@ -1440,7 +1422,7 @@ async def start_message_monitor():
 
 
 def _register_listen_node(node: TaskNode):
-    """Activate a ListenForward node and start the background monitor if needed."""
+    """Persist ListenForward rule into SQLite subscriptions and wake scheduler."""
     if node.chat_id in _bot.listen_forward_chat:
         existing_node = _bot.listen_forward_chat[node.chat_id]
         existing_node.stop_transmission()
@@ -1448,6 +1430,24 @@ def _register_listen_node(node: TaskNode):
 
     node.is_running = True
     _bot.listen_forward_chat[node.chat_id] = node
+
+    scheduler = getattr(_bot.app, "scheduler", None)
+    if scheduler is not None and node.upload_telegram_chat_id is not None:
+        try:
+            subscriptions.upsert_listen_subscription(
+                chat_id=node.chat_id,
+                chat_title=getattr(node, "chat_title", "") or str(node.chat_id),
+                upload_telegram_chat_id=node.upload_telegram_chat_id,
+                target_topic_id=int(getattr(node, "topic_id", 0) or 0),
+                has_protected_content=bool(
+                    getattr(node, "has_protected_content", False)
+                ),
+                custom_filter=str(getattr(node, "download_filter", "") or ""),
+            )
+            scheduler.wake()
+            return
+        except Exception as exc:
+            logger.warning(f"Failed to persist listen rule, using monitor fallback: {exc}")
 
     if (
         not hasattr(_bot, "monitor_task")
@@ -1638,6 +1638,10 @@ async def on_query_handler(
 
     if await _handle_control_or_menu(client, query, data, target_id):
         return
+    if await bot_sync.handle_sync_callback(
+        _bot, client, query, data, target_id, _edit_or_send
+    ):
+        return
     if data.startswith("link:"):
         await _handle_link_callback(client, query, data)
         return
@@ -1650,6 +1654,20 @@ async def on_query_handler(
         if data == queryHandler or data.startswith(f"{queryHandler} "):
             await stop_task(client, query, queryHandler, TaskType(it.value))
             break
+
+
+async def pull_command(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Handle /pull batch history pull by date range or hashtag."""
+    return await bot_sync.handle_pull_command(
+        _bot, client, message, _user_target_id(message)
+    )
+
+
+async def sub_command(client: pyrogram.Client, message: pyrogram.types.Message):
+    """Handle /sub persistent subscription management."""
+    return await bot_sync.handle_sub_command(
+        _bot, client, message, _user_target_id(message)
+    )
 
 
 async def forward_to_comments(client: pyrogram.Client, message: pyrogram.types.Message):

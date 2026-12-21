@@ -10,7 +10,7 @@ from loguru import logger
 from werkzeug.exceptions import NotFound
 
 from module.app import Application
-from module.web import api, events
+from module.web import api, events, sync_api
 from module.web.auth import (
     AUTH_REQUIRED_KEY,
     LOGIN_SECRET_KEY,
@@ -42,6 +42,7 @@ _flask_app.config[WEB_HOST_KEY] = "127.0.0.1"
 _login_manager.init_app(_flask_app)
 _flask_app.register_blueprint(api.api_bp)
 _flask_app.register_blueprint(events.events_bp)
+_flask_app.register_blueprint(sync_api.sync_bp)
 
 
 @_flask_app.before_request

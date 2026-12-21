@@ -1,12 +1,15 @@
 """Tests for redesigned web API endpoints (speed history, cancel, clear, bot)."""
 
 import asyncio
+import os
+import tempfile
 import time
 import unittest
 from types import SimpleNamespace
 from unittest import mock
 
 import module.bot as bot_module
+import module.db as state_db
 import module.download_stat as download_stat
 from module.app import TaskNode, TaskType
 from module.download_stat import DownloadState, update_download_status
@@ -23,6 +26,8 @@ class WebRedesignApiTestCase(unittest.TestCase):
     """Verify summary enrichments, task cancellation, clear-done, and /bot API."""
 
     def setUp(self):
+        self._db_tmp = tempfile.TemporaryDirectory()
+        state_db.configure_db(os.path.join(self._db_tmp.name, "tmd.db"))
         self.flask_app = get_flask_app()
         self.flask_app.config.update(
             TESTING=True,
@@ -43,6 +48,8 @@ class WebRedesignApiTestCase(unittest.TestCase):
         self._reset_stats()
 
     def tearDown(self):
+        state_db.close_db(reset_path=True)
+        self._db_tmp.cleanup()
         bot_module._bot.__dict__.clear()
         bot_module._bot.__dict__.update(self._bot_snapshot)
         self.flask_app.config.update(LOGIN_DISABLED=True, TESTING=False)

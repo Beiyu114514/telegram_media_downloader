@@ -13,6 +13,8 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import utils
+from module.ad_filter import AdFilterPolicy, validate_ad_filter_policy
+from module.media_filter import MediaFilterPolicy, validate_media_filter_policy
 
 MEDIA_TYPE_OPTIONS = [
     "audio",
@@ -41,6 +43,10 @@ WRITABLE_FIELDS = (
     "max_concurrent_chats",
     "filter_advertisement_list",
     "replace_advertisement_list",
+    "ad_filter",
+    "default_media_filter",
+    "dedup_enabled",
+    "re_download_if_deleted",
 )
 
 RESTART_FIELDS = {"max_download_task", "max_concurrent_chats"}
@@ -58,6 +64,10 @@ _FIELD_ATTRS = {
     "max_concurrent_chats": "max_concurrent_chats",
     "filter_advertisement_list": "filter_advertisement_list",
     "replace_advertisement_list": "replace_advertisement_list",
+    "ad_filter": "ad_filter",
+    "default_media_filter": "default_media_filter",
+    "dedup_enabled": "dedup_enabled",
+    "re_download_if_deleted": "re_download_if_deleted",
 }
 
 _SAFE_STRFTIME_DIRECTIVES = set("YymdHMSbBaAjUWwVG%")
@@ -129,6 +139,16 @@ def _build_config_unlocked(application) -> dict:
         ),
         "replace_advertisement_list": _as_list(
             getattr(application, "replace_advertisement_list", None)
+        ),
+        "ad_filter": AdFilterPolicy.from_dict(
+            getattr(application, "ad_filter", None)
+        ).to_dict(),
+        "default_media_filter": MediaFilterPolicy.from_dict(
+            getattr(application, "default_media_filter", None)
+        ).to_dict(),
+        "dedup_enabled": bool(getattr(application, "dedup_enabled", True)),
+        "re_download_if_deleted": bool(
+            getattr(application, "re_download_if_deleted", False)
         ),
     }
 
@@ -346,6 +366,7 @@ def _validate_string_list(
     return result
 
 
+# pylint: disable=too-many-locals,too-many-branches,too-many-statements
 def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
     """Validate and normalize a partial values payload."""
     if not isinstance(values, dict):
@@ -417,6 +438,8 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
     for bool_field in (
         "hide_file_name",
         "enable_download_txt",
+        "dedup_enabled",
+        "re_download_if_deleted",
     ):
         if bool_field in values:
             bool_value = _validate_bool(bool_field, values[bool_field], errors)
@@ -472,6 +495,22 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
             )
             if list_value is not None:
                 normalized[list_field] = list_value
+
+    if "ad_filter" in values:
+        ad_norm, ad_errs = validate_ad_filter_policy(values["ad_filter"])
+        if ad_errs:
+            errors.update(ad_errs)
+        else:
+            normalized["ad_filter"] = ad_norm
+
+    if "default_media_filter" in values:
+        media_norm, media_errs = validate_media_filter_policy(
+            values["default_media_filter"]
+        )
+        if media_errs:
+            errors.update(media_errs)
+        else:
+            normalized["default_media_filter"] = media_norm
 
     return normalized, errors
 

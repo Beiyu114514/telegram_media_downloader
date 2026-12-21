@@ -12,3 +12,4 @@ ruamel.yaml==0.19.1
 flask-login==0.6.3
 waitress==3.0.2
 requests==2.34.2
+croniter==8.0.1

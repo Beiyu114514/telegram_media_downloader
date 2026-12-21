@@ -20,6 +20,8 @@ from typing import Any, Dict, List, Optional
 
 from loguru import logger
 
+from module import db as state_db
+
 TASK_STATUS_PENDING = "pending"
 TASK_STATUS_DOWNLOADING = "downloading"
 TASK_STATUS_COMPLETED = "completed"
@@ -39,6 +41,8 @@ _lock = threading.RLock()
 _configured_path: Optional[str] = None
 _tasks: Optional[Dict[str, dict]] = None
 _loaded_path: Optional[str] = None
+_sqlite_enabled: bool = False
+_sqlite_path: Optional[str] = None
 
 
 class _BatchState:
@@ -64,17 +68,192 @@ def default_task_file() -> str:
     return os.path.join(os.path.abspath("."), "log", "tasks.json")
 
 
+def _is_sqlite_path(path: Optional[str]) -> bool:
+    """Return True when path targets a SQLite database file."""
+    if not path:
+        return False
+    return path.lower().endswith((".db", ".sqlite", ".sqlite3"))
+
+
 def configure(path: Optional[str] = None) -> None:
-    """Configure the task file path and drop cached state.
+    """Configure the task store path (JSON or SQLite) and drop cached state.
 
     Passing ``None`` restores the default ``log/tasks.json`` location.
     """
     # pylint: disable=global-statement
-    global _configured_path, _tasks, _loaded_path
+    global _configured_path, _tasks, _loaded_path, _sqlite_enabled, _sqlite_path
     with _lock:
         _configured_path = path
         _tasks = None
         _loaded_path = None
+        if _is_sqlite_path(path):
+            _sqlite_enabled = True
+            _sqlite_path = path
+            state_db.configure_db(path)
+        else:
+            _sqlite_enabled = False
+            _sqlite_path = None
+
+
+def configure_sqlite(path: Optional[str] = None) -> None:
+    """Switch task_store persistence to the unified SQLite ``tasks`` table."""
+    # pylint: disable=global-statement
+    global _configured_path, _tasks, _loaded_path, _sqlite_enabled, _sqlite_path
+    with _lock:
+        resolved = path or state_db.default_db_path()
+        _configured_path = resolved
+        _sqlite_enabled = True
+        _sqlite_path = resolved
+        _tasks = None
+        _loaded_path = None
+        if state_db.get_db().path != resolved:
+            state_db.configure_db(resolved)
+
+
+def _use_sqlite() -> bool:
+    """Whether task_store should read/write via SQLite."""
+    return _sqlite_enabled
+
+
+def _sqlite_db() -> state_db.StateDB:
+    """Return the active StateDB backing task_store."""
+    if _sqlite_path and state_db.get_db().path != _sqlite_path:
+        return state_db.configure_db(_sqlite_path)
+    return state_db.get_db()
+
+
+def _coerce_id(raw: Any) -> Any:
+    """Restore integer IDs from SQLite TEXT columns when cleanly numeric."""
+    if raw is None or isinstance(raw, (int, float, bool)):
+        return raw
+    text = str(raw)
+    if text and (text.isdigit() or (text.startswith("-") and text[1:].isdigit())):
+        try:
+            return int(text)
+        except ValueError:
+            return text
+    return text
+
+
+def _record_from_row(row: Any) -> dict:
+    """Convert a SQLite ``tasks`` row into the public dict format."""
+    try:
+        node = json.loads(row["node_json"] or "{}")
+    except (TypeError, ValueError):
+        node = {}
+    if not isinstance(node, dict):
+        node = {}
+    return {
+        "key": str(row["key"]),
+        "chat_id": _coerce_id(row["chat_id"]),
+        "message_id": _coerce_id(row["message_id"]),
+        "task_id": _coerce_id(row["task_id"]),
+        "config_key": _coerce_id(row["config_key"]),
+        "status": str(row["status"]),
+        "source": str(row["source"]),
+        "file_name": str(row["file_name"] or ""),
+        "file_path": str(row["file_path"] or ""),
+        "total_bytes": int(row["total_bytes"] or 0),
+        "downloaded_bytes": int(row["downloaded_bytes"] or 0),
+        "error": str(row["error"] or ""),
+        "skip_reason": str(row["skip_reason"] or ""),
+        "recovery_count": int(row["recovery_count"] or 0),
+        "created_at": row["created_at"],
+        "started_at": row["started_at"],
+        "finished_at": row["finished_at"],
+        "updated_at": row["updated_at"],
+        "node": node,
+    }
+
+
+def _sqlite_upsert(record: dict) -> None:
+    """Insert or replace one task record in SQLite and trim old history."""
+    node_json = json.dumps(
+        record.get("node") if isinstance(record.get("node"), dict) else {},
+        ensure_ascii=False,
+        default=str,
+    )
+    with _sqlite_db().transaction() as conn:
+        conn.execute(
+            """
+            INSERT INTO tasks (
+                key, chat_id, message_id, task_id, config_key,
+                status, source, file_name, file_path,
+                total_bytes, downloaded_bytes, error, skip_reason,
+                recovery_count, created_at, started_at, finished_at,
+                updated_at, node_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(key) DO UPDATE SET
+                chat_id=excluded.chat_id,
+                message_id=excluded.message_id,
+                task_id=excluded.task_id,
+                config_key=excluded.config_key,
+                status=excluded.status,
+                source=excluded.source,
+                file_name=excluded.file_name,
+                file_path=excluded.file_path,
+                total_bytes=excluded.total_bytes,
+                downloaded_bytes=excluded.downloaded_bytes,
+                error=excluded.error,
+                skip_reason=excluded.skip_reason,
+                recovery_count=excluded.recovery_count,
+                created_at=excluded.created_at,
+                started_at=excluded.started_at,
+                finished_at=excluded.finished_at,
+                updated_at=excluded.updated_at,
+                node_json=excluded.node_json
+            """,
+            (
+                str(record["key"]),
+                str(record.get("chat_id")),
+                (
+                    None
+                    if record.get("message_id") is None
+                    else str(record.get("message_id"))
+                ),
+                None if record.get("task_id") is None else str(record.get("task_id")),
+                (
+                    None
+                    if record.get("config_key") is None
+                    else str(record.get("config_key"))
+                ),
+                str(record.get("status")),
+                str(record.get("source") or "config"),
+                str(record.get("file_name") or ""),
+                str(record.get("file_path") or ""),
+                max(int(record.get("total_bytes") or 0), 0),
+                max(int(record.get("downloaded_bytes") or 0), 0),
+                str(record.get("error") or ""),
+                str(record.get("skip_reason") or ""),
+                int(record.get("recovery_count") or 0),
+                float(record.get("created_at") or time.time()),
+                record.get("started_at"),
+                record.get("finished_at"),
+                float(record.get("updated_at") or time.time()),
+                node_json,
+            ),
+        )
+        rows = conn.execute(
+            """
+            SELECT key FROM tasks
+            WHERE status IN ('completed', 'failed', 'skipped')
+            ORDER BY COALESCE(finished_at, updated_at) DESC
+            LIMIT -1 OFFSET ?
+            """,
+            (max(int(MAX_HISTORY_TASKS), 0),),
+        ).fetchall()
+        if rows:
+            conn.executemany(
+                "DELETE FROM tasks WHERE key = ?",
+                [(row["key"],) for row in rows],
+            )
+
+
+def _sqlite_get(key: str) -> Optional[dict]:
+    """Fetch a single task record from SQLite by composite key."""
+    with _sqlite_db().connect() as conn:
+        row = conn.execute("SELECT * FROM tasks WHERE key = ?", (key,)).fetchone()
+    return _record_from_row(row) if row is not None else None
 
 
 def get_task_file() -> str:
@@ -346,12 +525,15 @@ def mark_pending(
 ) -> dict:
     """Persist a task in the pending queue before it is downloaded."""
     with _lock:
-        tasks = _load_locked()
         resolved_chat_id = (
             getattr(node, "chat_id", None) if chat_id is None else chat_id
         )
         key = _task_key(resolved_chat_id, message_id)
-        existing = tasks.get(key)
+        if _use_sqlite():
+            existing = _sqlite_get(key)
+        else:
+            tasks = _load_locked()
+            existing = tasks.get(key)
         record = _build_record(
             resolved_chat_id,
             message_id,
@@ -366,8 +548,11 @@ def mark_pending(
             record["recovery_count"] = existing.get("recovery_count", 0)
             if not record.get("task_id") and existing.get("task_id"):
                 record["task_id"] = existing["task_id"]
-        tasks[key] = record
-        _persist_locked()
+        if _use_sqlite():
+            _sqlite_upsert(record)
+        else:
+            tasks[key] = record
+            _persist_locked()
         return _copy(record)
 
 
@@ -383,12 +568,15 @@ def mark_downloading(
     """Mark a task as actively downloading."""
     now = time.time()
     with _lock:
-        tasks = _load_locked()
         resolved_chat_id = (
             getattr(node, "chat_id", None) if chat_id is None else chat_id
         )
         key = _task_key(resolved_chat_id, message_id)
-        record = tasks.get(key)
+        if _use_sqlite():
+            record = _sqlite_get(key)
+        else:
+            tasks = _load_locked()
+            record = tasks.get(key)
         if record is None:
             record = _build_record(
                 resolved_chat_id,
@@ -400,7 +588,8 @@ def mark_downloading(
                 config_key=config_key,
                 now=now,
             )
-            tasks[key] = record
+            if not _use_sqlite():
+                tasks[key] = record
         else:
             if node is not None:
                 node_data = serialize_node(node)
@@ -411,7 +600,10 @@ def mark_downloading(
             record["updated_at"] = now
             if not record.get("started_at"):
                 record["started_at"] = now
-        _persist_locked()
+        if _use_sqlite():
+            _sqlite_upsert(record)
+        else:
+            _persist_locked()
         return _copy(record)
 
 
@@ -437,12 +629,15 @@ def mark_finished(
         raise ValueError(f"unsupported terminal task status: {status}")
     now = time.time()
     with _lock:
-        tasks = _load_locked()
         resolved_chat_id = (
             getattr(node, "chat_id", None) if chat_id is None else chat_id
         )
         key = _task_key(resolved_chat_id, message_id)
-        record = tasks.get(key)
+        if _use_sqlite():
+            record = _sqlite_get(key)
+        else:
+            tasks = _load_locked()
+            record = tasks.get(key)
         if record is None:
             record = _build_record(
                 resolved_chat_id,
@@ -454,7 +649,8 @@ def mark_finished(
                 config_key=config_key,
                 now=now,
             )
-            tasks[key] = record
+            if not _use_sqlite():
+                tasks[key] = record
         if node is not None:
             merged = dict(record.get("node") or {})
             merged.update(serialize_node(node))
@@ -480,17 +676,30 @@ def mark_finished(
             record["error"] = str(error)
         if skip_reason is not None:
             record["skip_reason"] = str(skip_reason)
-        _persist_locked()
+        if _use_sqlite():
+            _sqlite_upsert(record)
+        else:
+            _persist_locked()
         return _copy(record)
 
 
 def mark_recovered(record: dict) -> dict:
     """Reset an interrupted task back to pending for recovery."""
     with _lock:
-        tasks = _load_locked()
         key = record.get("key") or _task_key(
             record.get("chat_id"), record.get("message_id")
         )
+        if _use_sqlite():
+            stored = _sqlite_get(str(key))
+            if stored is None:
+                return _copy(record)
+            stored["status"] = TASK_STATUS_PENDING
+            stored["started_at"] = None
+            stored["updated_at"] = time.time()
+            stored["recovery_count"] = int(stored.get("recovery_count", 0)) + 1
+            _sqlite_upsert(stored)
+            return _copy(stored)
+        tasks = _load_locked()
         stored = tasks.get(key)
         if stored is None:
             return _copy(record)
@@ -505,7 +714,10 @@ def mark_recovered(record: dict) -> dict:
 def get_task(chat_id: Any, message_id: Any) -> Optional[dict]:
     """Return a copy of one task record."""
     with _lock:
-        record = _load_locked().get(_task_key(chat_id, message_id))
+        key = _task_key(chat_id, message_id)
+        if _use_sqlite():
+            return _sqlite_get(key)
+        record = _load_locked().get(key)
         return _copy(record) if record else None
 
 
@@ -516,6 +728,23 @@ def list_tasks(
     chat_id: Optional[Any] = None,
 ) -> List[dict]:
     """Return task records, optionally filtered."""
+    if _use_sqlite():
+        clauses: List[str] = []
+        params: List[Any] = []
+        if status is not None:
+            clauses.append("status = ?")
+            params.append(status)
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+        if chat_id is not None:
+            clauses.append("chat_id = ?")
+            params.append(str(chat_id))
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        sql = f"SELECT * FROM tasks {where} ORDER BY updated_at ASC"
+        with _sqlite_db().connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+        return [_record_from_row(row) for row in rows]
     with _lock:
         records = list(_load_locked().values())
     result = []
@@ -549,8 +778,13 @@ def get_unfinished_tasks(
 def remove_task(chat_id: Any, message_id: Any) -> bool:
     """Delete a task record."""
     with _lock:
+        key = _task_key(chat_id, message_id)
+        if _use_sqlite():
+            with _sqlite_db().transaction() as conn:
+                cur = conn.execute("DELETE FROM tasks WHERE key = ?", (key,))
+                return bool(cur.rowcount)
         tasks = _load_locked()
-        removed = tasks.pop(_task_key(chat_id, message_id), None) is not None
+        removed = tasks.pop(key, None) is not None
         if removed:
             _persist_locked()
         return removed
@@ -559,6 +793,12 @@ def remove_task(chat_id: Any, message_id: Any) -> bool:
 def clear_history() -> int:
     """Remove finished tasks, keeping unfinished ones."""
     with _lock:
+        if _use_sqlite():
+            with _sqlite_db().transaction() as conn:
+                cur = conn.execute(
+                    "DELETE FROM tasks WHERE status IN ('completed', 'failed', 'skipped')"
+                )
+                return max(int(cur.rowcount or 0), 0)
         tasks = _load_locked()
         keys = [
             key
@@ -577,6 +817,10 @@ def reset() -> None:
     # pylint: disable=global-statement
     global _tasks, _loaded_path
     with _lock:
+        if _use_sqlite():
+            with _sqlite_db().transaction() as conn:
+                conn.execute("DELETE FROM tasks")
+            return
         path = get_task_file()
         if _tasks is not None and _loaded_path == path:
             _tasks.clear()

@@ -1036,8 +1036,21 @@ class MediaDownloaderTestCase(unittest.TestCase):
     @mock.patch("media_downloader.logger")
     def test_main_with_bot(self, mock_logger):
         rest_app(MOCK_CONF)
-
-        main()
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            old_db = getattr(app, "state_db_path", "")
+            app.state_db_path = os.path.join(tmp_dir, "tmd.db")
+            try:
+                with mock.patch(
+                    "media_downloader.task_store.default_task_file",
+                    return_value=os.path.join(tmp_dir, "missing_tasks.json"),
+                ):
+                    main()
+            finally:
+                app.state_db_path = old_db
+                from module import db as state_db, task_store as ts_mod
+                state_db.close_db(reset_path=True)
+                ts_mod.configure(None)
 
         mock_logger.success.assert_called_with(
             "Updated last read message_id to config file,total download 0, total upload file 0"

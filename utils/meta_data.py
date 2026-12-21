@@ -63,6 +63,7 @@ class MetaData:
         sender_name: Optional[str] = None,
         reply_to_message_id: Optional[int] = None,
         message_thread_id: Optional[int] = None,
+        hashtags: Optional[list] = None,
     ):
         self.message_date: Any = message_date
         self.message_id: Optional[int] = message_id
@@ -78,6 +79,7 @@ class MetaData:
         self.sender_name: Optional[str] = sender_name
         self.reply_to_message_id: Optional[int] = reply_to_message_id
         self.message_thread_id: Optional[int] = message_thread_id
+        self.hashtags: list = list(hashtags or [])
 
     def data(self) -> dict:
         """Meta map"""
@@ -101,6 +103,7 @@ class MetaData:
             "reply_to_message_id": self.reply_to_message_id,
             "message_thread_id": self.message_thread_id,
             "topic_id": self.message_thread_id,
+            "hashtags": list(self.hashtags),
         }
 
     def export(self) -> dict:
@@ -121,4 +124,5 @@ class MetaData:
             "reply_to_message_id": self.reply_to_message_id,
             "message_thread_id": self.message_thread_id,
             "topic_id": self.message_thread_id,
+            "hashtags": list(self.hashtags),
         }

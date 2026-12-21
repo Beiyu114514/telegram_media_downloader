@@ -936,6 +936,12 @@ class MediaDownloaderExtraTestCase(unittest.TestCase):
             side_effect=RuntimeError("update"),
         ), mock.patch(
             "media_downloader.logger"
+        ), mock.patch(
+            "media_downloader.state_db.configure_db"
+        ), mock.patch(
+            "media_downloader.task_store.configure_sqlite"
+        ), mock.patch(
+            "media_downloader.sync_engine.mark_interrupted_jobs"
         ):
             main()
         start_bot_mock.assert_awaited_once()
