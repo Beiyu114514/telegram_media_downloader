@@ -143,7 +143,7 @@ async function request<T>(
 }
 
 export interface DownloadQuery {
-  tab?: 'active' | 'paused' | 'failed' | 'done' | 'all'
+  tab?: 'active' | 'queued' | 'paused' | 'failed' | 'done' | 'all'
   q?: string
   status?: string
   source?: string

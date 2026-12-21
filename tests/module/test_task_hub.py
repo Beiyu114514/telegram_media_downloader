@@ -422,3 +422,347 @@ class TaskHubTestCase(unittest.TestCase):
         media_downloader._set_node_error(node, 102, "err-102")
         self.assertEqual(media_downloader._pop_node_error(node, 101), "err-101")
         self.assertEqual(media_downloader._pop_node_error(node, 102), "err-102")
+
+    def test_large_pending_queue_stays_out_of_live_snapshot_and_paginates_in_sql(self):
+        from module import db as state_db
+        from module.web import service
+
+        with download_stat._lock:  # pylint: disable=protected-access
+            download_stat._download_result.clear()  # pylint: disable=protected-access
+            download_stat._paused_tasks.clear()  # pylint: disable=protected-access
+            download_stat._completed_order.clear()  # pylint: disable=protected-access
+
+        now = 1000.0
+        rows = [
+            (
+                f"500:{idx}",
+                "500",
+                str(idx),
+                "1",
+                None,
+                "pending",
+                "history_pull",
+                f"video_{idx}.mp4",
+                f"/downloads/video_{idx}.mp4",
+                1000,
+                0,
+                "",
+                "",
+                0,
+                "",
+                "",
+                "",
+                0,
+                "",
+                "",
+                now + idx * 0.001,
+                None,
+                None,
+                now + idx * 0.001,
+                "{}",
+            )
+            for idx in range(1, 5001)
+        ]
+        with state_db.get_db().transaction() as conn:
+            conn.executemany(
+                """
+                INSERT INTO tasks (
+                    key, chat_id, message_id, task_id, config_key,
+                    status, source, file_name, file_path,
+                    total_bytes, downloaded_bytes, error, skip_reason,
+                    recovery_count, media_group_id, file_unique_id,
+                    resume_path, resume_bytes, paused_by, ad_notice_json,
+                    created_at, started_at, finished_at, updated_at, node_json
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?
+                )
+                """,
+                rows,
+            )
+        for idx in range(5001, 5006):
+            task_store.mark_downloading(500, idx)
+        for idx in range(5006, 5008):
+            task_store.mark_finished(
+                500,
+                idx,
+                task_store.TASK_STATUS_COMPLETED,
+                total_bytes=100,
+                downloaded_bytes=100,
+            )
+
+        snapshot = service.build_live_snapshot()
+        self.assertEqual(len(snapshot["tasks"]), 5)
+        self.assertEqual(snapshot["summary"]["active_count"], 5)
+        self.assertEqual(snapshot["summary"]["queued_count"], 5000)
+        self.assertEqual(snapshot["summary"]["completed_count"], 2)
+        self.assertFalse(snapshot["summary"]["live_tasks_truncated"])
+
+        summary_only = service.build_summary()
+        self.assertEqual(summary_only["active_count"], 5)
+        self.assertEqual(summary_only["queued_count"], 5000)
+
+        page1 = service.list_downloads(tab="queued", page=1, page_size=25)
+        self.assertEqual(page1["total"], 5000)
+        self.assertEqual(page1["total_pages"], 200)
+        self.assertEqual(len(page1["items"]), 25)
+        self.assertTrue(all(item["status"] == "pending" for item in page1["items"]))
+
+        search = service.list_downloads(
+            tab="queued", query="video_1234.mp4", page=1, page_size=25
+        )
+        self.assertEqual(search["total"], 1)
+        self.assertEqual(search["items"][0]["file_name"], "video_1234.mp4")
+
+        # Global pause rolls pending tasks into paused_count and hides queued list.
+        download_stat.set_download_state(download_stat.DownloadState.StopDownload)
+        try:
+            paused_snap = service.build_live_snapshot()
+            self.assertEqual(paused_snap["summary"]["active_count"], 0)
+            self.assertEqual(paused_snap["summary"]["queued_count"], 0)
+            self.assertEqual(paused_snap["summary"]["paused_count"], 5005)
+            queued_while_paused = service.list_downloads(tab="queued")
+            self.assertEqual(queued_while_paused["total"], 0)
+        finally:
+            download_stat.set_download_state(download_stat.DownloadState.Downloading)
+
+        # Downloading tasks beyond MAX_LIVE_SNAPSHOT_TASKS are capped cleanly.
+        for idx in range(6000, 6060):
+            task_store.mark_downloading(600, idx)
+        capped = service.build_live_snapshot()
+        self.assertEqual(len(capped["tasks"]), task_hub.MAX_LIVE_SNAPSHOT_TASKS)
+        self.assertEqual(capped["summary"]["active_count"], 65)
+        self.assertTrue(capped["summary"]["live_tasks_truncated"])
+
+    def test_sql_pagination_exact_for_paused_failed_done_with_mem_overrides(self):
+        from module import db as state_db
+        from module.web import service
+
+        with download_stat._lock:  # pylint: disable=protected-access
+            download_stat._download_result.clear()  # pylint: disable=protected-access
+            download_stat._paused_tasks.clear()  # pylint: disable=protected-access
+            download_stat._completed_order.clear()  # pylint: disable=protected-access
+
+        now = 2000.0
+        rows = []
+        # 200 paused, 150 failed, 600 completed, 100 skipped in SQLite
+        for idx in range(1, 201):
+            rows.append(
+                (
+                    f"700:{idx}",
+                    "700",
+                    str(idx),
+                    "1",
+                    None,
+                    "paused",
+                    "dm_forward" if idx % 2 == 0 else "config",
+                    f"pause_{idx:04d}.mp4",
+                    f"/downloads/pause_{idx:04d}.mp4",
+                    1000,
+                    idx * 2,
+                    "",
+                    "",
+                    0,
+                    "",
+                    "",
+                    "",
+                    0,
+                    "task",
+                    "",
+                    now + idx,
+                    None,
+                    None,
+                    now + idx,
+                    "{}",
+                )
+            )
+        for idx in range(201, 351):
+            rows.append(
+                (
+                    f"700:{idx}",
+                    "700",
+                    str(idx),
+                    "1",
+                    None,
+                    "failed",
+                    "config",
+                    f"fail_{idx:04d}.mp4",
+                    f"/downloads/fail_{idx:04d}.mp4",
+                    1000,
+                    100,
+                    "timeout" if idx % 3 == 0 else "expired",
+                    "",
+                    1,
+                    "",
+                    "",
+                    "",
+                    0,
+                    "",
+                    "",
+                    now + idx,
+                    None,
+                    now + idx,
+                    now + idx,
+                    "{}",
+                )
+            )
+        for idx in range(351, 951):
+            rows.append(
+                (
+                    f"700:{idx}",
+                    "700",
+                    str(idx),
+                    "1",
+                    None,
+                    "completed",
+                    "history_pull",
+                    f"done_{idx:04d}.mp4",
+                    f"/downloads/done_{idx:04d}.mp4",
+                    1000,
+                    1000,
+                    "",
+                    "",
+                    0,
+                    "",
+                    "",
+                    "",
+                    0,
+                    "",
+                    "",
+                    now + idx,
+                    None,
+                    now + idx,
+                    now + idx,
+                    "{}",
+                )
+            )
+        for idx in range(951, 1051):
+            rows.append(
+                (
+                    f"700:{idx}",
+                    "700",
+                    str(idx),
+                    "1",
+                    None,
+                    "skipped",
+                    "history_pull",
+                    f"skip_{idx:04d}.mp4",
+                    f"/downloads/skip_{idx:04d}.mp4",
+                    1000,
+                    0,
+                    "",
+                    "ad",
+                    0,
+                    "",
+                    "",
+                    "",
+                    0,
+                    "",
+                    "",
+                    now + idx,
+                    None,
+                    now + idx,
+                    now + idx,
+                    "{}",
+                )
+            )
+        with state_db.get_db().transaction() as conn:
+            conn.executemany(
+                """
+                INSERT INTO tasks (
+                    key, chat_id, message_id, task_id, config_key,
+                    status, source, file_name, file_path,
+                    total_bytes, downloaded_bytes, error, skip_reason,
+                    recovery_count, media_group_id, file_unique_id,
+                    resume_path, resume_bytes, paused_by, ad_notice_json,
+                    created_at, started_at, finished_at, updated_at, node_json
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+                    ?, ?, ?, ?, ?
+                )
+                """,
+                rows,
+            )
+
+        # Add >500 in-memory finished entries (exercises json_each exclusion branch)
+        # plus paused/failed overrides with higher progress/updated_at.
+        for idx in range(400, 920):
+            download_stat.mark_download_finished(
+                700,
+                idx,
+                download_stat.TASK_STATUS_COMPLETED,
+                file_name=f"done_{idx:04d}.mp4",
+            )
+        download_stat.mark_download_paused(
+            700, 10, paused_by="task", down_byte=950, total_size=1000
+        )
+        download_stat.mark_download_paused(
+            700, 9999, paused_by="task", down_byte=500, total_size=1000
+        )
+        download_stat.mark_download_finished(
+            700, 205, download_stat.TASK_STATUS_FAILED, error="mem_boom"
+        )
+
+        # Check exact ID sequence & totals across page 1, middle, and last page.
+        cases = [
+            ("paused", "", "", "updated_at", "desc", 1, 25),
+            ("paused", "", "dm_forward", "progress", "desc", 2, 25),
+            ("paused", "", "", "file_name", "asc", 9, 25),
+            ("failed", "timeout", "", "updated_at", "desc", 1, 25),
+            ("failed", "mem_boom", "", "updated_at", "desc", 1, 25),
+            ("done", "", "", "updated_at", "desc", 1, 25),
+            ("done", "", "", "updated_at", "desc", 15, 25),
+            ("done", "", "", "updated_at", "desc", 28, 25),
+            ("done", "", "history_pull", "file_name", "asc", 20, 25),
+        ]
+        all_tasks = service.build_tasks()
+        for tab, q, src, sort, order, page, size in cases:
+            expected = service.query_tasks(
+                all_tasks,
+                tab=tab,
+                query=q,
+                source=src,
+                page=page,
+                page_size=size,
+                sort=sort,
+                order=order,
+            )
+            actual = service.list_downloads(
+                tab=tab,
+                query=q,
+                source=src,
+                page=page,
+                page_size=size,
+                sort=sort,
+                order=order,
+            )
+            self.assertEqual(actual["total"], expected["total"], (tab, q, src, sort))
+            self.assertEqual(
+                actual["total_pages"], expected["total_pages"], (tab, q, src, sort)
+            )
+            self.assertEqual(
+                [item["id"] for item in actual["items"]],
+                [item["id"] for item in expected["items"]],
+                (tab, q, src, sort, order, page),
+            )
+
+        # status filter inside done tab
+        skipped_page = service.list_downloads(
+            tab="done", status="skipped", page=1, page_size=25
+        )
+        self.assertEqual(skipped_page["total"], 100)
+        self.assertTrue(
+            all(item["status"] == "skipped" for item in skipped_page["items"])
+        )
+
+        # Global pause search for "paused" matches pending DB rows via override.
+        task_store.mark_pending(700, 12000)
+        download_stat.set_download_state(download_stat.DownloadState.StopDownload)
+        try:
+            res = service.list_downloads(
+                tab="paused", query="paused", page=1, page_size=25
+            )
+            self.assertEqual(res["total"], 202)
+            self.assertTrue(all(item["status"] == "paused" for item in res["items"]))
+        finally:
+            download_stat.set_download_state(download_stat.DownloadState.Downloading)

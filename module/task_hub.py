@@ -7,10 +7,12 @@ Merges live in-memory speed/progress from ``download_stat`` with durable
 
 from __future__ import annotations
 
+import functools
+import math
 import os
 import sys
 import threading
-from typing import Any, Iterable, Optional, Tuple
+from typing import Any, Iterable, Optional, Sequence, Tuple
 
 from loguru import logger
 
@@ -20,6 +22,7 @@ from module.download_stat import DownloadState
 
 ACTIVE_STATUSES = ("downloading", "paused", "pending")
 DONE_STATUSES = ("completed", "failed", "skipped")
+MAX_LIVE_SNAPSHOT_TASKS = 50
 
 _inflight_lock = threading.Lock()
 _inflight_enqueues: set[str] = set()
@@ -189,7 +192,9 @@ def _seed_dto_from_record(
         int(rec.get("resume_bytes") or 0),
     )
     if status == "pending":
-        display_status = "paused" if global_paused else "downloading"
+        display_status = "paused" if global_paused else "pending"
+    elif status == "downloading" and global_paused:
+        display_status = "paused"
     else:
         display_status = status
     raw_path = str(rec.get("file_path") or "")
@@ -356,14 +361,18 @@ def _overlay_mem_stat(
         existing["updated_at"] = stat["updated_at"]
 
 
-def build_unified_tasks(*, hide_file_name: bool = False) -> list[dict[str, Any]]:
+def build_unified_tasks(
+    *,
+    hide_file_name: bool = False,
+    statuses: Optional[Sequence[str]] = None,
+) -> list[dict[str, Any]]:
     """Return merged task DTOs combining live stats and SQLite task metadata."""
     raw_mem, global_state, _ = download_stat.get_download_snapshot()
     global_paused = global_state is DownloadState.StopDownload
 
     merged: dict[str, dict[str, Any]] = {}
     try:
-        stored_records = task_store.list_tasks()
+        stored_records = task_store.list_tasks(statuses=statuses)
     except Exception as exc:
         logger.debug(f"task_store.list_tasks unavailable: {exc}")
         stored_records = []
@@ -390,31 +399,379 @@ def build_unified_tasks(*, hide_file_name: bool = False) -> list[dict[str, Any]]
     return result
 
 
-def build_live_view(  # pylint: disable=too-many-locals
-    *, hide_file_name: bool = False
+def _matches_task_query(
+    task: dict[str, Any], needle: str, hide_file_name: bool
+) -> bool:
+    """Return True when ``task`` matches the case-insensitive search needle."""
+    if not needle:
+        return True
+    return (
+        needle in str(task.get("file_name", "")).lower()
+        or (not hide_file_name and needle in str(task.get("save_path", "")).lower())
+        or needle in str(task.get("chat_id", "")).lower()
+        or needle in str(task.get("message_id", "")).lower()
+        or needle in str(task.get("status", "")).lower()
+        or needle in str(task.get("source", "")).lower()
+        or needle in str(task.get("error", "")).lower()
+        or needle in str(task.get("skip_reason", "")).lower()
+        or needle in str(task.get("media_group_id", "")).lower()
+    )
+
+
+def _raw_sort_value(task: dict[str, Any], sort: str) -> Any:
+    """Return a sort value aligned with ``task_store._SQL_SORT_EXPR``."""
+    if sort in ("file_name", "chat_id"):
+        return str(task.get(sort) or "").lower()
+    if sort == "message_id":
+        raw = task.get("message_id")
+        if raw is None or raw == "":
+            return None
+        try:
+            return int(raw)
+        except (TypeError, ValueError):
+            return 0
+    if sort == "speed_bps":
+        return 0
+    val = task.get(sort)
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        return float(int(val))
+    if isinstance(val, (int, float)):
+        return float(val) if math.isfinite(val) else 0.0
+    return str(val).lower()
+
+
+def _compare_dtos(
+    a: dict[str, Any], b: dict[str, Any], sort: str, reverse: bool
+) -> int:
+    """Total order matching SQL ``ORDER BY (expr IS NULL) ASC, expr dir, key DESC``."""
+    va = _raw_sort_value(a, sort)
+    vb = _raw_sort_value(b, sort)
+    if va is None and vb is not None:
+        return 1
+    if vb is None and va is not None:
+        return -1
+    if va is not None and vb is not None:
+        if isinstance(va, (int, float)) and isinstance(vb, (int, float)):
+            if va != vb:
+                cmp = -1 if va < vb else 1
+                return -cmp if reverse else cmp
+        else:
+            ta = 0 if isinstance(va, (int, float)) else 1
+            tb = 0 if isinstance(vb, (int, float)) else 1
+            if ta != tb:
+                cmp = -1 if ta < tb else 1
+                return -cmp if reverse else cmp
+            sa = str(va)
+            sb = str(vb)
+            if sa != sb:
+                cmp = -1 if sa < sb else 1
+                return -cmp if reverse else cmp
+    id_a = str(a.get("id") or "")
+    id_b = str(b.get("id") or "")
+    if id_a == id_b:
+        return 0
+    return -1 if id_a > id_b else 1
+
+
+def _resolve_tab_statuses(  # pylint: disable=too-many-return-statements
+    tab: str, status_filter: str, global_paused: bool
+) -> tuple[tuple[str, ...], tuple[str, ...], Optional[str]]:
+    """Return ``(target_display_statuses, db_statuses, display_status_override)``."""
+    st_filter = (status_filter or "").strip().lower()
+    if tab == "queued":
+        if global_paused or (st_filter and st_filter != "pending"):
+            return (), (), None
+        return ("pending",), (task_store.TASK_STATUS_PENDING,), None
+    if tab == "paused":
+        if st_filter and st_filter != "paused":
+            return (), (), None
+        if global_paused:
+            return (
+                ("paused",),
+                (
+                    task_store.TASK_STATUS_PAUSED,
+                    task_store.TASK_STATUS_PENDING,
+                    task_store.TASK_STATUS_DOWNLOADING,
+                ),
+                "paused",
+            )
+        return ("paused",), (task_store.TASK_STATUS_PAUSED,), None
+    if tab == "failed":
+        if st_filter and st_filter != "failed":
+            return (), (), None
+        return ("failed",), (task_store.TASK_STATUS_FAILED,), None
+    if tab == "done":
+        if st_filter:
+            if st_filter not in DONE_STATUSES:
+                return (), (), None
+            return (st_filter,), (st_filter,), None
+        return DONE_STATUSES, DONE_STATUSES, None
+    return (), (), None
+
+
+def list_tab_page(  # pylint: disable=too-many-locals
+    tab: str,
+    *,
+    query: str = "",
+    status: str = "",
+    source: str = "",
+    page: int = 1,
+    page_size: int = 50,
+    sort: str = "updated_at",
+    order: str = "desc",
+    hide_file_name: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Return an exact SQL-paginated page merged with live in-memory overrides."""
+    safe_size = max(1, min(int(page_size or 50), 200))
+    raw_mem, global_state, _ = download_stat.get_download_snapshot()
+    global_paused = global_state is DownloadState.StopDownload
+    target_statuses, db_statuses, display_override = _resolve_tab_statuses(
+        tab, status, global_paused
+    )
+    if not target_statuses:
+        return {
+            "items": [],
+            "page": 1,
+            "page_size": safe_size,
+            "total": 0,
+            "total_pages": 1,
+        }
+
+    mem_keys = {
+        f"{chat_id}:{msg_id}"
+        for chat_id, messages in raw_mem.items()
+        for msg_id in messages
+    }
+    source_filter = (source or "").strip().lower()
+    needle = (query or "").strip().lower()
+    reverse = order != "asc"
+
+    def _cmp_dtos(a: dict[str, Any], b: dict[str, Any]) -> int:
+        return _compare_dtos(a, b, sort, reverse)
+
+    cmp_key = functools.cmp_to_key(_cmp_dtos)
+
+    # Hydrate only the bounded in-memory keys so DB metadata stays intact.
+    mem_matching: list[dict[str, Any]] = []
+    if mem_keys:
+        try:
+            stored_by_key = task_store.get_tasks_by_keys(mem_keys)
+        except Exception as exc:
+            logger.debug(f"task_store.get_tasks_by_keys unavailable: {exc}")
+            stored_by_key = {}
+        mem_merged: dict[str, dict[str, Any]] = {
+            key: _seed_dto_from_record(
+                rec, global_paused=global_paused, hide_file_name=hide_file_name
+            )
+            for key, rec in stored_by_key.items()
+        }
+        for chat_id, messages in raw_mem.items():
+            for msg_id, stat in messages.items():
+                _overlay_mem_stat(
+                    mem_merged,
+                    chat_id,
+                    msg_id,
+                    stat,
+                    global_paused=global_paused,
+                    hide_file_name=hide_file_name,
+                )
+        mem_matching = [
+            dto
+            for dto in mem_merged.values()
+            if dto["status"] in target_statuses
+            and (
+                not source_filter
+                or str(dto.get("source") or "").lower() == source_filter
+            )
+            and _matches_task_query(dto, needle, hide_file_name)
+        ]
+        mem_matching.sort(key=cmp_key)
+
+    mem_count = len(mem_matching)
+    count_res = task_store.query_tasks_page(
+        db_statuses,
+        exclude_keys=mem_keys,
+        query=query,
+        source=source,
+        page=1,
+        page_size=safe_size,
+        sort=sort,
+        order=order,
+        hide_file_name=hide_file_name,
+        display_status_override=display_override,
+        limit_override=0 if mem_count > 0 else None,
+        offset_override=0,
+    )
+    if count_res is None:
+        return None
+
+    # Fast path: zero matching in-memory overrides, SQL result is already exact.
+    if mem_count == 0:
+        if page != count_res["page"]:
+            page_res = task_store.query_tasks_page(
+                db_statuses,
+                exclude_keys=mem_keys,
+                query=query,
+                source=source,
+                page=page,
+                page_size=safe_size,
+                sort=sort,
+                order=order,
+                hide_file_name=hide_file_name,
+                display_status_override=display_override,
+            )
+            if page_res is None:
+                return None
+            count_res = page_res
+        return {
+            "items": [
+                _seed_dto_from_record(
+                    rec, global_paused=global_paused, hide_file_name=hide_file_name
+                )
+                for rec in count_res["records"]
+            ],
+            "page": count_res["page"],
+            "page_size": count_res["page_size"],
+            "total": count_res["total"],
+            "total_pages": count_res["total_pages"],
+        }
+
+    db_total = int(count_res["total"])
+    total = db_total + mem_count
+    total_pages = max(1, (total + safe_size - 1) // safe_size)
+    safe_page = max(1, min(int(page or 1), total_pages))
+    start = (safe_page - 1) * safe_size
+    end = start + safe_size
+
+    if db_total == 0:
+        return {
+            "items": mem_matching[start:end],
+            "page": safe_page,
+            "page_size": safe_size,
+            "total": total,
+            "total_pages": total_pages,
+        }
+
+    db_off = max(0, start - mem_count)
+    db_limit = (end - db_off) if db_off == 0 else (mem_count + safe_size)
+    window_res = task_store.query_tasks_page(
+        db_statuses,
+        exclude_keys=mem_keys,
+        query=query,
+        source=source,
+        page=1,
+        page_size=safe_size,
+        sort=sort,
+        order=order,
+        hide_file_name=hide_file_name,
+        display_status_override=display_override,
+        limit_override=db_limit,
+        offset_override=db_off,
+    )
+    if window_res is None:
+        return None
+    db_dtos = [
+        _seed_dto_from_record(
+            rec, global_paused=global_paused, hide_file_name=hide_file_name
+        )
+        for rec in window_res["records"]
+    ]
+    if db_off == 0 or not db_dtos:
+        merged_window = sorted(db_dtos + mem_matching, key=cmp_key)
+        items = merged_window[start:end]
+    else:
+        anchor = db_dtos[0]
+        mem_before = sum(
+            1 for item in mem_matching if _compare_dtos(item, anchor, sort, reverse) < 0
+        )
+        merged_window = sorted(db_dtos + mem_matching[mem_before:], key=cmp_key)
+        local_start = start - (db_off + mem_before)
+        items = merged_window[local_start : local_start + safe_size]
+
+    return {
+        "items": items,
+        "page": safe_page,
+        "page_size": safe_size,
+        "total": total,
+        "total_pages": total_pages,
+    }
+
+
+def list_queued_page(
+    *,
+    query: str = "",
+    source: str = "",
+    page: int = 1,
+    page_size: int = 50,
+    sort: str = "updated_at",
+    order: str = "desc",
+    hide_file_name: bool = False,
+) -> Optional[dict[str, Any]]:
+    """Return a SQL-paginated page of queued (``pending``) task DTOs."""
+    return list_tab_page(
+        "queued",
+        query=query,
+        source=source,
+        page=page,
+        page_size=page_size,
+        sort=sort,
+        order=order,
+        hide_file_name=hide_file_name,
+    )
+
+
+def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
+    *, hide_file_name: bool = False, limit: int = MAX_LIVE_SNAPSHOT_TASKS
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-    """Build active task DTOs and exact aggregate counts without parsing history JSON."""
+    """Build capped downloading DTOs and exact counts without parsing history JSON."""
     raw_mem, global_state, total_speed = download_stat.get_download_snapshot()
     global_paused = global_state is DownloadState.StopDownload
+    safe_limit = max(1, int(limit))
+    mem_keys = {
+        f"{chat_id}:{msg_id}"
+        for chat_id, messages in raw_mem.items()
+        for msg_id in messages
+    }
 
     try:
-        active_recs, other_rows = task_store.get_live_snapshot_records()
+        snap = task_store.get_live_snapshot_data(mem_keys=mem_keys, limit=safe_limit)
     except Exception as exc:
-        logger.debug(f"task_store.get_live_snapshot_records unavailable: {exc}")
-        active_recs, other_rows = [], []
+        logger.debug(f"task_store.get_live_snapshot_data unavailable: {exc}")
+        snap = {
+            "downloading_records": [],
+            "status_buckets": {},
+            "override_rows": [],
+        }
+
+    buckets: dict[str, dict[str, Any]] = {
+        str(st): dict(vals) for st, vals in (snap.get("status_buckets") or {}).items()
+    }
+    override_by_key = {row["key"]: row for row in (snap.get("override_rows") or [])}
+    for row in override_by_key.values():
+        bucket = buckets.get(row["status"])
+        if bucket is None:
+            continue
+        bucket["count"] = max(0, int(bucket.get("count") or 0) - 1)
+        bucket["downloaded_bytes"] = max(
+            0, int(bucket.get("downloaded_bytes") or 0) - int(row["downloaded_bytes"])
+        )
+        bucket["total_bytes"] = max(
+            0, int(bucket.get("total_bytes") or 0) - int(row["total_bytes"])
+        )
 
     active_merged: dict[str, dict[str, Any]] = {}
-    for rec in active_recs:
+    for rec in snap.get("downloading_records") or []:
         dto = _seed_dto_from_record(
             rec, global_paused=global_paused, hide_file_name=hide_file_name
         )
         active_merged[dto["id"]] = dto
 
-    other_by_key = {row["key"]: row for row in other_rows}
     for chat_id, messages in raw_mem.items():
         for msg_id, stat in messages.items():
             key = f"{chat_id}:{msg_id}"
-            other = other_by_key.get(key)
+            other = override_by_key.get(key)
             if other is not None and key not in active_merged:
                 other_bytes = max(int(other.get("downloaded_bytes") or 0), 0)
                 active_merged[key] = {
@@ -425,7 +782,7 @@ def build_live_view(  # pylint: disable=too-many-locals
                     "task_id": stat.get("task_id"),
                     "file_name": "",
                     "save_path": "",
-                    "total_bytes": 0,
+                    "total_bytes": max(int(other.get("total_bytes") or 0), 0),
                     "downloaded_bytes": other_bytes,
                     "resume_bytes": 0,
                     "progress": 0.0,
@@ -454,6 +811,8 @@ def build_live_view(  # pylint: disable=too-many-locals
             )
 
     counts = {
+        "active_count": 0,
+        "queued_count": 0,
         "paused_count": 0,
         "completed_count": 0,
         "failed_count": 0,
@@ -464,49 +823,60 @@ def build_live_view(  # pylint: disable=too-many-locals
         "updated_at": 0.0,
         "global_paused": global_paused,
         "total_speed": max(int(total_speed or 0), 0),
+        "live_tasks_truncated": False,
     }
 
-    for row in other_rows:
-        if row["key"] in active_merged:
-            continue
-        st = row["status"]
-        if st == "paused":
-            counts["paused_count"] += 1
-            counts["in_progress_downloaded_bytes"] += max(
-                int(row.get("downloaded_bytes") or 0), 0
-            )
-        elif st == "completed":
-            counts["completed_count"] += 1
-        elif st == "failed":
-            counts["failed_count"] += 1
-        elif st == "skipped":
-            counts["skipped_count"] += 1
-        counts["total_downloaded_bytes"] += max(
-            int(row.get("downloaded_bytes") or 0), 0
-        )
-        upd = float(row.get("updated_at") or 0)
+    for st, bucket in buckets.items():
+        cnt = max(int(bucket.get("count") or 0), 0)
+        down_b = max(int(bucket.get("downloaded_bytes") or 0), 0)
+        tot_b = max(int(bucket.get("total_bytes") or 0), 0)
+        upd = float(bucket.get("max_updated_at") or 0)
+        counts["total_downloaded_bytes"] += down_b
         if upd > counts["updated_at"]:
             counts["updated_at"] = upd
+        if st == "downloading":
+            if global_paused:
+                counts["paused_count"] += cnt
+            else:
+                counts["active_count"] += cnt
+            counts["in_progress_downloaded_bytes"] += down_b
+            counts["in_progress_total_bytes"] += tot_b
+        elif st == "pending":
+            if global_paused:
+                counts["paused_count"] += cnt
+            else:
+                counts["queued_count"] += cnt
+        elif st == "paused":
+            counts["paused_count"] += cnt
+            counts["in_progress_downloaded_bytes"] += down_b
+            counts["in_progress_total_bytes"] += tot_b
+        elif st == "completed":
+            counts["completed_count"] += cnt
+        elif st == "failed":
+            counts["failed_count"] += cnt
+        elif st == "skipped":
+            counts["skipped_count"] += cnt
 
     downloading_tasks: list[dict[str, Any]] = []
     for item in active_merged.values():
         st = item["status"]
-        counts["total_downloaded_bytes"] += max(int(item["downloaded_bytes"] or 0), 0)
+        down_b = max(int(item["downloaded_bytes"] or 0), 0)
+        tot_b = max(int(item["total_bytes"] or 0), 0)
+        counts["total_downloaded_bytes"] += down_b
         upd = float(item.get("updated_at") or 0)
         if upd > counts["updated_at"]:
             counts["updated_at"] = upd
         if st == "downloading":
+            counts["active_count"] += 1
             downloading_tasks.append(item)
-            counts["in_progress_total_bytes"] += max(int(item["total_bytes"] or 0), 0)
-            counts["in_progress_downloaded_bytes"] += max(
-                int(item["downloaded_bytes"] or 0), 0
-            )
+            counts["in_progress_total_bytes"] += tot_b
+            counts["in_progress_downloaded_bytes"] += down_b
+        elif st == "pending":
+            counts["queued_count"] += 1
         elif st == "paused":
             counts["paused_count"] += 1
-            counts["in_progress_total_bytes"] += max(int(item["total_bytes"] or 0), 0)
-            counts["in_progress_downloaded_bytes"] += max(
-                int(item["downloaded_bytes"] or 0), 0
-            )
+            counts["in_progress_total_bytes"] += tot_b
+            counts["in_progress_downloaded_bytes"] += down_b
         elif st == "completed":
             counts["completed_count"] += 1
         elif st == "failed":
@@ -517,7 +887,9 @@ def build_live_view(  # pylint: disable=too-many-locals
     downloading_tasks.sort(
         key=lambda item: float(item.get("updated_at") or 0), reverse=True
     )
-    return downloading_tasks, counts
+    if len(downloading_tasks) > safe_limit or counts["active_count"] > safe_limit:
+        counts["live_tasks_truncated"] = True
+    return downloading_tasks[:safe_limit], counts
 
 
 def _find_mem_stat(chat_id: Any, message_id: Any) -> Optional[dict[str, Any]]:

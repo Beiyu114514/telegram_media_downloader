@@ -1,4 +1,4 @@
-import { computed, reactive, ref } from 'vue'
+import { computed, reactive, ref, shallowRef } from 'vue'
 import * as api from '../api/client'
 import { ApiError } from '../api/client'
 import { createEventStream, type StreamHandle } from '../api/events'
@@ -23,8 +23,10 @@ export type ConnectionState =
   | 'reconnecting'
   | 'polling'
 
+export type DownloadTab = 'active' | 'queued' | 'paused' | 'failed' | 'done'
+
 export interface QueryState {
-  tab: 'active' | 'paused' | 'failed' | 'done'
+  tab: DownloadTab
   statusFilter: 'all' | TaskStatus
   sourceFilter: string
   search: string
@@ -46,7 +48,7 @@ export const meta = ref<Meta | null>(null)
 export const authChecked = ref(false)
 export const authenticated = ref(false)
 export const summary = ref<Summary | null>(null)
-export const activeTasks = ref<Task[]>([])
+export const activeTasks = shallowRef<Task[]>([])
 export const speedSamples = ref<SpeedSample[]>([])
 export const selectedTask = ref<Task | null>(null)
 export const busyTaskIds = reactive<Record<string, boolean>>({})
@@ -97,6 +99,16 @@ export const filteredActive = computed(() => {
     return matchesQuery(task, query.search)
   })
   return sortTasks(filtered, query.sort, query.order)
+})
+
+export const activeTotalPages = computed(() =>
+  Math.max(1, Math.ceil(filteredActive.value.length / query.pageSize)),
+)
+
+export const paginatedActive = computed(() => {
+  const safePage = Math.min(Math.max(1, query.page), activeTotalPages.value)
+  const start = (safePage - 1) * query.pageSize
+  return filteredActive.value.slice(start, start + query.pageSize)
 })
 
 function syncSpeedHistory(nextSummary: Summary): void {
@@ -159,7 +171,7 @@ function startPolling(): void {
         api.getDownloads({
           tab: 'active',
           page: 1,
-          page_size: 200,
+          page_size: 50,
           sort: 'updated_at',
           order: 'desc',
         }),
@@ -173,7 +185,12 @@ function startPolling(): void {
         connection.value = 'polling'
       }
       const sig = `${nextSummary.paused_count ?? 0}:${nextSummary.completed_count}:${nextSummary.failed_count}:${nextSummary.skipped_count}`
-      if (lastDoneSignature && sig !== lastDoneSignature && query.tab !== 'active') {
+      if (
+        lastDoneSignature &&
+        sig !== lastDoneSignature &&
+        query.tab !== 'active' &&
+        query.tab !== 'queued'
+      ) {
         void loadDone()
       }
       lastDoneSignature = sig
@@ -196,7 +213,12 @@ function handleSnapshot(snapshot: LiveSnapshot): void {
   connection.value = 'connected'
 
   const signature = `${snapshot.summary.paused_count ?? 0}:${snapshot.summary.completed_count}:${snapshot.summary.failed_count}:${snapshot.summary.skipped_count}`
-  if (lastDoneSignature && signature !== lastDoneSignature && query.tab !== 'active') {
+  if (
+    lastDoneSignature &&
+    signature !== lastDoneSignature &&
+    query.tab !== 'active' &&
+    query.tab !== 'queued'
+  ) {
     void loadDone()
   }
   lastDoneSignature = signature
@@ -470,7 +492,7 @@ export async function loadDone(resetPage = false): Promise<void> {
   }
 }
 
-export function setTab(tab: 'active' | 'paused' | 'failed' | 'done'): void {
+export function setTab(tab: DownloadTab): void {
   if (query.tab === tab) return
   query.tab = tab
   query.statusFilter = 'all'
@@ -491,6 +513,9 @@ export async function pauseTask(taskId: string): Promise<boolean> {
     summary.value = nextSummary
     syncSpeedHistory(nextSummary)
     activeTasks.value = activeTasks.value.filter((item) => item.id !== taskId)
+    if (query.tab === 'queued') {
+      done.items = done.items.filter((item) => item.id !== taskId)
+    }
     if (selectedTask.value?.id === taskId) {
       selectedTask.value = {
         ...selectedTask.value,
@@ -603,6 +628,9 @@ export async function cancelTask(taskId: string): Promise<boolean> {
     summary.value = nextSummary
     syncSpeedHistory(nextSummary)
     activeTasks.value = activeTasks.value.filter((item) => item.id !== taskId)
+    if (query.tab === 'queued') {
+      done.items = done.items.filter((item) => item.id !== taskId)
+    }
     if (selectedTask.value?.id === taskId) {
       selectedTask.value = {
         ...selectedTask.value,
@@ -694,6 +722,12 @@ export async function refresh(): Promise<void> {
 }
 
 export async function goToPage(page: number): Promise<void> {
+  if (query.tab === 'active') {
+    const maxPage = activeTotalPages.value
+    if (page < 1 || page > maxPage || page === query.page) return
+    query.page = page
+    return
+  }
   if (page < 1 || page > done.totalPages || page === query.page) return
   query.page = page
   await loadDone()
@@ -723,6 +757,8 @@ export function useDownloadStore() {
     query,
     done,
     filteredActive,
+    activeTotalPages,
+    paginatedActive,
     bootstrap,
     login,
     logout,

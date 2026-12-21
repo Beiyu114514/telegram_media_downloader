@@ -222,9 +222,11 @@ def downloads():
     except ValueError:
         return _error("invalid_request", "page and page_size must be integers", 400)
 
-    if tab not in ("active", "paused", "failed", "done", "all"):
+    if tab not in ("active", "queued", "paused", "failed", "done", "all"):
         return _error(
-            "invalid_request", "tab must be active, paused, failed, done or all", 400
+            "invalid_request",
+            "tab must be active, queued, paused, failed, done or all",
+            400,
         )
     if status_filter and status_filter not in service.VALID_STATUSES:
         return _error("invalid_request", "unsupported status filter", 400)

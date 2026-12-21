@@ -12,11 +12,12 @@ from __future__ import annotations
 import contextvars
 import json
 import os
+import sqlite3
 import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Sequence
 
 from loguru import logger
 
@@ -826,13 +827,47 @@ def get_task(chat_id: Any, message_id: Any) -> Optional[dict]:
         return _copy(record) if record else None
 
 
+def get_tasks_by_keys(keys: Iterable[str]) -> Dict[str, dict]:
+    """Return task records indexed by composite key using chunked lookups."""
+    unique_keys = sorted({str(k) for k in keys if k is not None})
+    if not unique_keys:
+        return {}
+    result: Dict[str, dict] = {}
+    with _lock:
+        if _use_sqlite():
+            with _sqlite_db().connect() as conn:
+                for idx in range(0, len(unique_keys), 500):
+                    chunk = unique_keys[idx : idx + 500]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    rows = conn.execute(
+                        f"SELECT * FROM tasks WHERE key IN ({placeholders})",
+                        chunk,
+                    ).fetchall()
+                    for row in rows:
+                        rec = _record_from_row(row)
+                        result[str(rec["key"])] = rec
+            return result
+        tasks = _load_locked()
+        for key in unique_keys:
+            record = tasks.get(key)
+            if record is not None:
+                result[key] = _copy(record)
+    return result
+
+
 def list_tasks(
     status: Optional[str] = None,
     *,
+    statuses: Optional[Sequence[str]] = None,
     source: Optional[str] = None,
     chat_id: Optional[Any] = None,
 ) -> List[dict]:
     """Return task records, optionally filtered."""
+    allowed_statuses: Optional[tuple[str, ...]] = None
+    if statuses is not None:
+        allowed_statuses = tuple(statuses)
+        if not allowed_statuses:
+            return []
     with _lock:
         if _use_sqlite():
             clauses: List[str] = []
@@ -840,6 +875,10 @@ def list_tasks(
             if status is not None:
                 clauses.append("status = ?")
                 params.append(status)
+            elif allowed_statuses is not None:
+                placeholders = ", ".join("?" for _ in allowed_statuses)
+                clauses.append(f"status IN ({placeholders})")
+                params.extend(allowed_statuses)
             if source is not None:
                 clauses.append("source = ?")
                 params.append(source)
@@ -855,6 +894,11 @@ def list_tasks(
     result = []
     for record in records:
         if status is not None and record.get("status") != status:
+            continue
+        if (
+            allowed_statuses is not None
+            and record.get("status") not in allowed_statuses
+        ):
             continue
         if source is not None and record.get("source") != source:
             continue
@@ -1066,6 +1110,294 @@ def update_resume_progress(
             record["ad_notice"] = ad_notice
         record["updated_at"] = now
         _persist_locked()
+
+
+def _escape_like(value: str) -> str:
+    """Escape SQL LIKE wildcard characters using backslash."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+_SQL_SORT_EXPR = {
+    "updated_at": "updated_at",
+    "started_at": "started_at",
+    "file_name": "LOWER(file_name)",
+    "progress": (
+        "CASE "
+        "WHEN status = 'completed' THEN 100.0 "
+        "WHEN total_bytes > 0 THEN ROUND("
+        "MIN(MAX(COALESCE(downloaded_bytes, 0), COALESCE(resume_bytes, 0)) "
+        "* 100.0 / total_bytes, 100.0), 1) "
+        "ELSE 0.0 END"
+    ),
+    "speed_bps": "0",
+    "total_bytes": "total_bytes",
+    "downloaded_bytes": "MAX(COALESCE(downloaded_bytes, 0), COALESCE(resume_bytes, 0))",
+    "message_id": "CAST(message_id AS INTEGER)",
+    "chat_id": "LOWER(chat_id)",
+}
+
+
+def get_live_snapshot_data(  # pylint: disable=too-many-locals
+    mem_keys: Optional[Iterable[str]] = None,
+    *,
+    limit: int = 50,
+) -> dict:
+    """Return capped downloading records plus exact SQL aggregate counts.
+
+    Avoids loading or JSON-parsing thousands of ``pending`` or history rows on
+    every SSE tick while still supplying exact rows for ``mem_keys`` so live
+    in-memory stats can replace DB totals without double counting.
+    """
+    safe_limit = max(1, int(limit))
+    extra_keys = {str(k) for k in (mem_keys or ())}
+    if _use_sqlite():
+        with _sqlite_db().connect() as conn:
+            agg_rows = conn.execute("""
+                SELECT
+                    status,
+                    COUNT(*) AS cnt,
+                    SUM(MAX(COALESCE(downloaded_bytes, 0), COALESCE(resume_bytes, 0)))
+                        AS down_sum,
+                    SUM(COALESCE(total_bytes, 0)) AS total_sum,
+                    MAX(COALESCE(updated_at, 0)) AS max_updated_at
+                FROM tasks
+                GROUP BY status
+                """).fetchall()
+            downloading_rows = conn.execute(
+                """
+                SELECT * FROM tasks
+                WHERE status = 'downloading'
+                ORDER BY updated_at DESC, key DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+            downloading_records = [_record_from_row(row) for row in downloading_rows]
+            override_keys = sorted(
+                extra_keys | {str(rec["key"]) for rec in downloading_records}
+            )
+            override_rows: List[dict] = []
+            for idx in range(0, len(override_keys), 500):
+                chunk = override_keys[idx : idx + 500]
+                placeholders = ", ".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT key, status, downloaded_bytes, resume_bytes,
+                           total_bytes, updated_at
+                    FROM tasks
+                    WHERE key IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    override_rows.append(
+                        {
+                            "key": str(row["key"]),
+                            "status": str(row["status"]),
+                            "downloaded_bytes": max(
+                                int(row["downloaded_bytes"] or 0),
+                                int(row["resume_bytes"] or 0),
+                            ),
+                            "total_bytes": max(int(row["total_bytes"] or 0), 0),
+                            "updated_at": float(row["updated_at"] or 0),
+                        }
+                    )
+        status_buckets = {
+            str(row["status"]): {
+                "count": int(row["cnt"] or 0),
+                "downloaded_bytes": max(int(row["down_sum"] or 0), 0),
+                "total_bytes": max(int(row["total_sum"] or 0), 0),
+                "max_updated_at": float(row["max_updated_at"] or 0),
+            }
+            for row in agg_rows
+        }
+        return {
+            "downloading_records": downloading_records,
+            "status_buckets": status_buckets,
+            "override_rows": override_rows,
+        }
+
+    status_buckets = {}
+    with _lock:
+        records = list(_load_locked().values())
+    downloading_all: List[dict] = []
+    override_rows = []
+    for record in records:
+        key = str(
+            record.get("key")
+            or _task_key(record.get("chat_id"), record.get("message_id"))
+        )
+        st = str(record.get("status") or TASK_STATUS_PENDING)
+        down_b = max(
+            int(record.get("downloaded_bytes") or 0),
+            int(record.get("resume_bytes") or 0),
+        )
+        tot_b = max(int(record.get("total_bytes") or 0), 0)
+        upd = float(record.get("updated_at") or 0)
+        bucket = status_buckets.setdefault(
+            st,
+            {
+                "count": 0,
+                "downloaded_bytes": 0,
+                "total_bytes": 0,
+                "max_updated_at": 0.0,
+            },
+        )
+        bucket["count"] += 1
+        bucket["downloaded_bytes"] += down_b
+        bucket["total_bytes"] += tot_b
+        if upd > bucket["max_updated_at"]:
+            bucket["max_updated_at"] = upd
+        if st == TASK_STATUS_DOWNLOADING:
+            downloading_all.append(_copy(record))
+    downloading_all.sort(
+        key=lambda item: (
+            float(item.get("updated_at") or 0),
+            str(item.get("key") or ""),
+        ),
+        reverse=True,
+    )
+    downloading_records = downloading_all[:safe_limit]
+    override_keys_set = extra_keys | {str(rec["key"]) for rec in downloading_records}
+    for record in records:
+        key = str(
+            record.get("key")
+            or _task_key(record.get("chat_id"), record.get("message_id"))
+        )
+        if key not in override_keys_set:
+            continue
+        override_rows.append(
+            {
+                "key": key,
+                "status": str(record.get("status") or TASK_STATUS_PENDING),
+                "downloaded_bytes": max(
+                    int(record.get("downloaded_bytes") or 0),
+                    int(record.get("resume_bytes") or 0),
+                ),
+                "total_bytes": max(int(record.get("total_bytes") or 0), 0),
+                "updated_at": float(record.get("updated_at") or 0),
+            }
+        )
+    return {
+        "downloading_records": downloading_records,
+        "status_buckets": status_buckets,
+        "override_rows": override_rows,
+    }
+
+
+def query_tasks_page(  # pylint: disable=too-many-locals
+    statuses: Sequence[str],
+    *,
+    exclude_keys: Optional[Iterable[str]] = None,
+    query: str = "",
+    source: str = "",
+    page: int = 1,
+    page_size: int = 50,
+    sort: str = "updated_at",
+    order: str = "desc",
+    hide_file_name: bool = False,
+    display_status_override: Optional[str] = None,
+    limit_override: Optional[int] = None,
+    offset_override: Optional[int] = None,
+) -> Optional[dict]:
+    """Paginate tasks directly in SQLite so large tables only parse one page."""
+    if not _use_sqlite():
+        return None
+    safe_size = max(1, min(int(page_size or 50), 200))
+    if not statuses:
+        return {
+            "records": [],
+            "page": 1,
+            "page_size": safe_size,
+            "total": 0,
+            "total_pages": 1,
+        }
+    sort_expr = _SQL_SORT_EXPR.get(sort, _SQL_SORT_EXPR["updated_at"])
+    excluded = sorted({str(k) for k in (exclude_keys or ())})
+
+    clauses: List[str] = []
+    params: List[Any] = []
+    placeholders = ", ".join("?" for _ in statuses)
+    clauses.append(f"status IN ({placeholders})")
+    params.extend(statuses)
+    if excluded:
+        if len(excluded) <= 500:
+            ex_placeholders = ", ".join("?" for _ in excluded)
+            clauses.append(f"key NOT IN ({ex_placeholders})")
+            params.extend(excluded)
+        else:
+            clauses.append("key NOT IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(excluded, ensure_ascii=False))
+
+    source_filter = (source or "").strip().lower()
+    if source_filter:
+        clauses.append("LOWER(source) = ?")
+        params.append(source_filter)
+
+    needle = (query or "").strip().lower()
+    if needle:
+        pattern = f"%{_escape_like(needle)}%"
+        search_fields = [
+            "LOWER(file_name) LIKE ? ESCAPE '\\'",
+            "LOWER(chat_id) LIKE ? ESCAPE '\\'",
+            "LOWER(COALESCE(message_id, '')) LIKE ? ESCAPE '\\'",
+            "LOWER(source) LIKE ? ESCAPE '\\'",
+            "LOWER(error) LIKE ? ESCAPE '\\'",
+            "LOWER(skip_reason) LIKE ? ESCAPE '\\'",
+            "LOWER(media_group_id) LIKE ? ESCAPE '\\'",
+        ]
+        search_params = [pattern] * len(search_fields)
+        if display_status_override is not None:
+            search_fields.append("LOWER(?) LIKE ? ESCAPE '\\'")
+            search_params.extend([display_status_override.lower(), pattern])
+        else:
+            search_fields.append("LOWER(status) LIKE ? ESCAPE '\\'")
+            search_params.append(pattern)
+        if not hide_file_name:
+            search_fields.append("LOWER(file_path) LIKE ? ESCAPE '\\'")
+            search_params.append(pattern)
+        clauses.append(f"({' OR '.join(search_fields)})")
+        params.extend(search_params)
+
+    where_sql = f"WHERE {' AND '.join(clauses)}"
+    direction = "ASC" if order == "asc" else "DESC"
+
+    try:
+        with _sqlite_db().connect() as conn:
+            total_row = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM tasks {where_sql}",
+                params,
+            ).fetchone()
+            total = int(total_row["cnt"] or 0) if total_row is not None else 0
+            total_pages = max(1, (total + safe_size - 1) // safe_size)
+            safe_page = max(1, min(int(page or 1), total_pages))
+            if limit_override is not None:
+                eff_limit = max(0, int(limit_override))
+                eff_offset = max(0, int(offset_override or 0))
+            else:
+                eff_limit = safe_size
+                eff_offset = (safe_page - 1) * safe_size
+            if eff_limit == 0:
+                rows = []
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT * FROM tasks
+                    {where_sql}
+                    ORDER BY ({sort_expr} IS NULL) ASC, {sort_expr} {direction}, key DESC
+                    LIMIT ? OFFSET ?
+                    """,
+                    [*params, eff_limit, eff_offset],
+                ).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    return {
+        "records": [_record_from_row(row) for row in rows],
+        "page": safe_page,
+        "page_size": safe_size,
+        "total": total,
+        "total_pages": total_pages,
+    }
 
 
 def get_live_snapshot_records() -> tuple[List[dict], List[dict]]:

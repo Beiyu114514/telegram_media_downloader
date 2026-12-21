@@ -41,6 +41,7 @@ const failedSkipped = computed(() => {
 })
 
 const chatsRunning = computed(() => summary.value?.chat_counts?.running ?? 0)
+const queuedTotal = computed(() => summary.value?.queued_count ?? 0)
 const chatsTotal = computed(() => summary.value?.chat_counts?.total ?? 0)
 const botListenCount = computed(() => summary.value?.bot_counts?.listen_count ?? 0)
 const botReady = computed(() => Boolean(summary.value?.bot_counts?.ready))
@@ -97,8 +98,10 @@ const botReady = computed(() => Boolean(summary.value?.bot_counts?.ready))
             {{ summary?.active_count ?? '—' }}
           </CardTitle>
         </CardHeader>
-        <CardContent class="px-4 py-0 text-xs text-muted-foreground">
-          {{ paused ? t('summary.paused') : t('summary.active_note') }}
+        <CardContent class="px-4 py-0 text-xs text-muted-foreground tabular-nums">
+          <template v-if="paused">{{ t('summary.paused') }}</template>
+          <template v-else-if="queuedTotal > 0">{{ t('summary.queued_note', { count: queuedTotal }) }}</template>
+          <template v-else>{{ t('summary.active_note') }}</template>
         </CardContent>
       </Card>
 

@@ -6,7 +6,7 @@ import secrets
 import threading
 import time
 from collections import OrderedDict
-from typing import Any, List, Optional, Tuple, cast
+from typing import Any, List, Optional, Sequence, Tuple, cast
 
 from loguru import logger
 
@@ -20,6 +20,7 @@ from module.download_stat import (
 )
 
 STATUS_DOWNLOADING = "downloading"
+STATUS_PENDING = "pending"
 STATUS_PAUSED = "paused"
 STATUS_COMPLETED = "completed"
 STATUS_FAILED = "failed"
@@ -27,7 +28,9 @@ STATUS_SKIPPED = "skipped"
 
 ACTIVE_STATUSES = (STATUS_DOWNLOADING,)
 DONE_STATUSES = (STATUS_COMPLETED, STATUS_FAILED, STATUS_SKIPPED)
-VALID_STATUSES = set((STATUS_DOWNLOADING, STATUS_PAUSED) + DONE_STATUSES)
+VALID_STATUSES = set(
+    (STATUS_DOWNLOADING, STATUS_PENDING, STATUS_PAUSED) + DONE_STATUSES
+)
 
 MAX_RETRY_JOBS = 64
 _retry_jobs_lock = threading.Lock()
@@ -186,9 +189,15 @@ def _build_tasks_from_raw(
     return tasks
 
 
-def build_tasks(hide_file_name: bool = False) -> List[dict]:
-    """Snapshot all unified tasks (live memory + SQLite metadata), newest first."""
-    tasks = task_hub.build_unified_tasks(hide_file_name=hide_file_name)
+def build_tasks(
+    hide_file_name: bool = False,
+    statuses: Optional[Sequence[str]] = None,
+) -> List[dict]:
+    """Snapshot unified tasks (live memory + SQLite metadata), newest first."""
+    tasks = task_hub.build_unified_tasks(
+        hide_file_name=hide_file_name,
+        statuses=statuses,
+    )
     tasks.sort(
         key=lambda task: (
             _numeric_sort_key(task.get("updated_at")),
@@ -288,11 +297,16 @@ def build_summary(
     hide_file_name: bool = False,
     application=None,
 ) -> dict:
-    """Build the global summary payload from a single consistent snapshot."""
-    _, paused, total_speed = _snapshot()
+    """Build the global summary payload without loading full history/queue JSON."""
     if tasks is None:
-        tasks = build_tasks(hide_file_name=hide_file_name)
+        return cast(
+            dict,
+            build_live_snapshot(hide_file_name=hide_file_name, application=application)[
+                "summary"
+            ],
+        )
 
+    _, paused, total_speed = _snapshot()
     active_tasks = [task for task in tasks if task["status"] in ACTIVE_STATUSES]
     in_progress_tasks = [
         task for task in tasks if task["status"] in (STATUS_DOWNLOADING, STATUS_PAUSED)
@@ -304,6 +318,7 @@ def build_summary(
         "speed_bps": 0 if paused or not active_tasks else max(_as_int(total_speed), 0),
         "speed_history": get_speed_history(),
         "active_count": len(active_tasks),
+        "queued_count": sum(1 for task in tasks if task["status"] == STATUS_PENDING),
         "paused_count": sum(1 for task in tasks if task["status"] == STATUS_PAUSED),
         "completed_count": sum(
             1 for task in tasks if task["status"] == STATUS_COMPLETED
@@ -315,6 +330,7 @@ def build_summary(
         "active_downloaded_bytes": sum(
             task["downloaded_bytes"] for task in in_progress_tasks
         ),
+        "live_tasks_truncated": False,
         "chat_counts": _collect_chat_counts(application),
         "bot_counts": _collect_bot_counts(),
         "updated_at": time.time(),
@@ -345,6 +361,8 @@ def query_tasks(
     """Filter, sort and paginate task DTOs with None always sorted last."""
     if tab == "done":
         selected = [task for task in tasks if task["status"] in DONE_STATUSES]
+    elif tab == "queued":
+        selected = [task for task in tasks if task["status"] == STATUS_PENDING]
     elif tab == "paused":
         selected = [task for task in tasks if task["status"] == STATUS_PAUSED]
     elif tab == "failed":
@@ -416,9 +434,40 @@ def list_downloads(
     order: str = "desc",
     hide_file_name: bool = False,
 ) -> dict:
-    """List download tasks for the REST API."""
+    """List download tasks for the REST API using pure SQL pagination per tab."""
+    if tab in ("queued", "paused", "failed", "done"):
+        paged = task_hub.list_tab_page(
+            tab,
+            query=query,
+            status=status,
+            source=source,
+            page=page,
+            page_size=page_size,
+            sort=sort if sort in SORT_FIELDS else "updated_at",
+            order=order,
+            hide_file_name=hide_file_name,
+        )
+        if paged is not None:
+            return paged
+    if tab == "queued":
+        statuses: Optional[Sequence[str]] = (STATUS_PENDING,)
+    elif tab == "active":
+        statuses = (STATUS_DOWNLOADING,)
+    elif tab == "paused":
+        _, paused, _ = _snapshot()
+        statuses = (
+            (STATUS_PAUSED, STATUS_PENDING, STATUS_DOWNLOADING)
+            if paused
+            else (STATUS_PAUSED,)
+        )
+    elif tab == "failed":
+        statuses = (STATUS_FAILED,)
+    elif tab == "done":
+        statuses = DONE_STATUSES
+    else:
+        statuses = None
     return query_tasks(
-        build_tasks(hide_file_name=hide_file_name),
+        build_tasks(hide_file_name=hide_file_name, statuses=statuses),
         tab=tab,
         query=query,
         status=status,
@@ -432,7 +481,7 @@ def list_downloads(
 
 
 def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
-    """Build the payload pushed over SSE without parsing full history JSON."""
+    """Build capped live SSE snapshot without parsing full queue/history JSON."""
     active_tasks, counts = task_hub.build_live_view(hide_file_name=hide_file_name)
     active_tasks.sort(
         key=lambda task: (
@@ -445,12 +494,14 @@ def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
     _enrich_chat_titles(active_tasks, application)
     paused = bool(counts["global_paused"])
     total_speed = max(_as_int(counts["total_speed"]), 0)
+    active_count = int(counts["active_count"])
     summary = {
         "version": utils.__version__,
         "state": "paused" if paused else "running",
-        "speed_bps": 0 if paused or not active_tasks else total_speed,
+        "speed_bps": 0 if paused or active_count <= 0 else total_speed,
         "speed_history": get_speed_history(),
-        "active_count": len(active_tasks),
+        "active_count": active_count,
+        "queued_count": int(counts["queued_count"]),
         "paused_count": int(counts["paused_count"]),
         "completed_count": int(counts["completed_count"]),
         "failed_count": int(counts["failed_count"]),
@@ -458,6 +509,7 @@ def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
         "total_downloaded_bytes": int(counts["total_downloaded_bytes"]),
         "active_total_bytes": int(counts["in_progress_total_bytes"]),
         "active_downloaded_bytes": int(counts["in_progress_downloaded_bytes"]),
+        "live_tasks_truncated": bool(counts["live_tasks_truncated"]),
         "chat_counts": _collect_chat_counts(application),
         "bot_counts": _collect_bot_counts(),
         "updated_at": _numeric_sort_key(counts["updated_at"]),

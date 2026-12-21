@@ -21,6 +21,7 @@ const mockSummary: Summary = {
   state: 'running',
   speed_bps: 512,
   active_count: 1,
+  queued_count: 5000,
   paused_count: 2,
   completed_count: 3,
   failed_count: 1,
@@ -82,6 +83,15 @@ describe('DownloadBoard', () => {
     done.total = 0
     done.totalPages = 1
     mockedApi.getDownloads.mockImplementation(async (params) => {
+      if (params.tab === 'queued') {
+        return {
+          items: [{ ...activeTask, id: '100:9', message_id: 9, file_name: 'queued.mp4', status: 'pending', speed_bps: 0 }],
+          page: 1,
+          page_size: 25,
+          total: 5000,
+          total_pages: 200,
+        }
+      }
       if (params.tab === 'paused') {
         return {
           items: [pausedTask],
@@ -113,13 +123,15 @@ describe('DownloadBoard', () => {
     })
   })
 
-  it('shows non-overlapping active, paused, failed, and done counts and switches tabs', async () => {
+  it('shows non-overlapping active, queued, paused, failed, and done counts and switches tabs', async () => {
     const wrapper = mount(DownloadBoard)
     const buttons = wrapper.findAll('[role="group"] button')
+    expect(buttons).toHaveLength(5)
     expect(buttons[0].text()).toContain('1')
-    expect(buttons[1].text()).toContain('2')
-    expect(buttons[2].text()).toContain('1')
-    expect(buttons[3].text()).toContain('4')
+    expect(buttons[1].text()).toContain('5000')
+    expect(buttons[2].text()).toContain('2')
+    expect(buttons[3].text()).toContain('1')
+    expect(buttons[4].text()).toContain('4')
 
     // Active tab does not render a redundant paused status pill.
     expect(wrapper.findAll('button').some((b) => b.text() === 'Paused')).toBe(false)
@@ -127,16 +139,50 @@ describe('DownloadBoard', () => {
     await buttons[1].trigger('click')
     await flushPromises()
     expect(mockedApi.getDownloads).toHaveBeenCalledWith(
+      expect.objectContaining({ tab: 'queued' }),
+    )
+    expect(wrapper.text()).toContain('queued.mp4')
+
+    await buttons[2].trigger('click')
+    await flushPromises()
+    expect(mockedApi.getDownloads).toHaveBeenCalledWith(
       expect.objectContaining({ tab: 'paused' }),
     )
     expect(wrapper.text()).toContain('paused.mp4')
 
-    await buttons[2].trigger('click')
+    await buttons[3].trigger('click')
     await flushPromises()
     expect(mockedApi.getDownloads).toHaveBeenCalledWith(
       expect.objectContaining({ tab: 'failed' }),
     )
     expect(wrapper.text()).toContain('failed.mp4')
+  })
+
+  it('paginates active tasks to 25 rows and shows truncation notice when live list is capped', async () => {
+    summary.value = {
+      ...mockSummary,
+      active_count: 120,
+      live_tasks_truncated: true,
+    }
+    activeTasks.value = Array.from({ length: 50 }, (_, idx) => ({
+      ...activeTask,
+      id: `100:${idx + 1}`,
+      message_id: idx + 1,
+      file_name: `clip-${idx + 1}.mp4`,
+      updated_at: 1000 - idx,
+    }))
+    const wrapper = mount(DownloadBoard)
+    expect(wrapper.findAll('tbody tr')).toHaveLength(25)
+    expect(wrapper.text()).toContain('120')
+    expect(wrapper.text()).toContain('50')
+    expect(wrapper.text()).toContain('Page 1 of 2, 50 total')
+
+    const nextBtn = wrapper.findAll('button').find((b) => b.text().includes('Next'))!
+    await nextBtn.trigger('click')
+    await flushPromises()
+    expect(query.page).toBe(2)
+    expect(wrapper.findAll('tbody tr')).toHaveLength(25)
+    expect(wrapper.text()).toContain('clip-50.mp4')
   })
 
   it('filters active tasks by source and triggers retry all failed', async () => {

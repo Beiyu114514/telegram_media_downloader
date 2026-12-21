@@ -1,5 +1,6 @@
 export type TaskStatus =
   | 'downloading'
+  | 'pending'
   | 'paused'
   | 'completed'
   | 'failed'
@@ -69,6 +70,7 @@ export interface Summary {
   speed_bps: number
   speed_history?: SpeedSample[]
   active_count: number
+  queued_count?: number
   paused_count?: number
   completed_count: number
   failed_count: number
@@ -76,6 +78,7 @@ export interface Summary {
   total_downloaded_bytes: number
   active_total_bytes: number
   active_downloaded_bytes: number
+  live_tasks_truncated?: boolean
   chat_counts?: ChatCounts
   bot_counts?: BotCounts
   updated_at: number

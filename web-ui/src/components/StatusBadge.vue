@@ -18,6 +18,8 @@ const dotClass = computed(() => {
   switch (props.status) {
     case 'downloading':
       return 'animate-pulse bg-blue-500'
+    case 'pending':
+      return 'bg-muted-foreground/70'
     case 'paused':
       return 'bg-amber-500'
     case 'completed':

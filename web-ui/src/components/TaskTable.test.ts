@@ -94,4 +94,43 @@ describe('TaskTable', () => {
     expect(api.resumeDownload).toHaveBeenCalledWith('100:2', false)
     expect(api.retryDownload).toHaveBeenCalledWith('100:3', false)
   })
+
+  it('mounts only desktop or mobile layout and supports actions on queued tasks', async () => {
+    const pendingTask: Task = {
+      ...task,
+      id: '100:9',
+      message_id: 9,
+      status: 'pending',
+      speed_bps: 0,
+      eta_seconds: null,
+    }
+    const desktopWrapper = mount(TaskTable, { props: { tasks: [pendingTask] } })
+    expect(desktopWrapper.find('table').exists()).toBe(true)
+    expect(desktopWrapper.findAll('[aria-label="Pause task"]')).toHaveLength(1)
+    expect(desktopWrapper.findAll('[aria-label="Cancel task"]')).toHaveLength(1)
+
+    const origMatchMedia = window.matchMedia
+    Object.defineProperty(window, 'matchMedia', {
+      writable: true,
+      configurable: true,
+      value: vi.fn().mockReturnValue({
+        matches: false,
+        addEventListener: vi.fn(),
+        removeEventListener: vi.fn(),
+      }),
+    })
+    try {
+      const mobileWrapper = mount(TaskTable, { props: { tasks: [pendingTask] } })
+      await flushPromises()
+      expect(mobileWrapper.find('table').exists()).toBe(false)
+      expect(mobileWrapper.findAll('[aria-label="Pause task"]')).toHaveLength(1)
+      expect(mobileWrapper.findAll('[aria-label="Cancel task"]')).toHaveLength(1)
+    } finally {
+      Object.defineProperty(window, 'matchMedia', {
+        writable: true,
+        configurable: true,
+        value: origMatchMedia,
+      })
+    }
+  })
 })

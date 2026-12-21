@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref } from 'vue'
 import { Ban, Copy, Pause, Play, RotateCw, TriangleExclamationPoint } from '@lucide/vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -34,8 +34,27 @@ const { busyTaskIds, cancelTask, pauseTask, resumeTask, retryTask, selectTask } 
 const copiedId = ref<string | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
 
+const isDesktop = ref(true)
+let desktopQuery: MediaQueryList | null = null
+
+function updateViewport(): void {
+  isDesktop.value = desktopQuery ? desktopQuery.matches : true
+}
+
+onMounted(() => {
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    desktopQuery = window.matchMedia('(min-width: 768px)')
+    updateViewport()
+    desktopQuery.addEventListener?.('change', updateViewport)
+  }
+})
+
 function isActive(task: Task): boolean {
-  return task.status === 'downloading' || task.status === 'paused'
+  return (
+    task.status === 'downloading' ||
+    task.status === 'paused' ||
+    task.status === 'pending'
+  )
 }
 
 function sourceLabel(source?: string): string {
@@ -58,13 +77,15 @@ onBeforeUnmount(() => {
     clearTimeout(copiedTimer)
     copiedTimer = null
   }
+  desktopQuery?.removeEventListener?.('change', updateViewport)
+  desktopQuery = null
 })
 </script>
 
 <template>
   <div>
-    <!-- Desktop table -->
-    <div class="hidden md:block">
+    <!-- Desktop table (mount only one layout to halve DOM nodes) -->
+    <div v-if="isDesktop">
       <Table>
         <TableHeader>
           <TableRow class="bg-muted/40 hover:bg-muted/40">
@@ -163,7 +184,7 @@ onBeforeUnmount(() => {
             <TableCell class="pr-5 text-right">
               <div class="inline-flex items-center justify-end gap-1">
                 <Button
-                  v-if="task.status === 'downloading'"
+                  v-if="task.status === 'downloading' || task.status === 'pending'"
                   variant="ghost"
                   size="icon-sm"
                   type="button"
@@ -223,7 +244,7 @@ onBeforeUnmount(() => {
     </div>
 
     <!-- Mobile cards -->
-    <div class="divide-y md:hidden">
+    <div v-else class="divide-y">
       <div
         v-for="task in tasks"
         :key="`m-${task.id}`"
@@ -265,7 +286,7 @@ onBeforeUnmount(() => {
               </template>
             </span>
             <Button
-              v-if="task.status === 'downloading'"
+              v-if="task.status === 'downloading' || task.status === 'pending'"
               variant="ghost"
               size="icon-xs"
               type="button"

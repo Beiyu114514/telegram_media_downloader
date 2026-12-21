@@ -7,6 +7,7 @@ import {
   ChevronRight,
   CircleCheck,
   CirclePause,
+  Clock,
   Download,
   LoaderCircle,
   RefreshCw,
@@ -38,7 +39,10 @@ import TaskTable from './TaskTable.vue'
 const {
   query,
   done,
+  activeTasks,
   filteredActive,
+  activeTotalPages,
+  paginatedActive,
   summary,
   clearingDone,
   retryingAll,
@@ -55,8 +59,10 @@ const confirmClear = ref(false)
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 const activeTotal = computed(() => summary.value?.active_count ?? 0)
+const queuedTotal = computed(() => summary.value?.queued_count ?? 0)
 const pausedTotal = computed(() => summary.value?.paused_count ?? 0)
 const failedTotal = computed(() => summary.value?.failed_count ?? 0)
+const activeTruncated = computed(() => Boolean(summary.value?.live_tasks_truncated))
 const doneTotal = computed(() => {
   const current = summary.value
   if (!current) return 0
@@ -116,11 +122,17 @@ watch(
   },
 )
 
+watch(activeTotalPages, (maxPage) => {
+  if (query.tab === 'active' && query.page > maxPage) {
+    query.page = maxPage
+  }
+})
+
 onBeforeUnmount(() => {
   if (searchTimer) clearTimeout(searchTimer)
 })
 
-function onTabChange(value: 'active' | 'paused' | 'failed' | 'done'): void {
+function onTabChange(value: 'active' | 'queued' | 'paused' | 'failed' | 'done'): void {
   confirmClear.value = false
   if (searchTimer) {
     clearTimeout(searchTimer)
@@ -180,9 +192,9 @@ async function confirmClearDone(): Promise<void> {
     <div class="flex flex-col gap-3 border-b px-4 py-4 sm:px-5">
       <div class="flex flex-wrap items-center justify-between gap-3">
         <div
-          class="inline-flex w-fit items-center gap-1 rounded-lg bg-muted p-1 text-muted-foreground"
+          class="inline-flex w-fit flex-wrap items-center gap-1 rounded-lg bg-muted p-1 text-muted-foreground"
           role="group"
-          :aria-label="`${t('tabs.active')} / ${t('tabs.done')}`"
+          :aria-label="`${t('tabs.active')} / ${t('tabs.queued')} / ${t('tabs.done')}`"
         >
           <Button
             :variant="query.tab === 'active' ? 'secondary' : 'ghost'"
@@ -197,6 +209,21 @@ async function confirmClearDone(): Promise<void> {
             {{ t('tabs.active') }}
             <Badge variant="secondary" class="ml-0.5 h-5 rounded-full px-1.5 font-mono text-[10px] tabular-nums">
               {{ activeTotal }}
+            </Badge>
+          </Button>
+          <Button
+            :variant="query.tab === 'queued' ? 'secondary' : 'ghost'"
+            size="sm"
+            class="gap-1.5"
+            :class="query.tab === 'queued' ? 'bg-background text-foreground shadow-sm hover:bg-background' : ''"
+            type="button"
+            :aria-pressed="query.tab === 'queued'"
+            @click="onTabChange('queued')"
+          >
+            <Clock class="size-4" />
+            {{ t('tabs.queued') }}
+            <Badge variant="secondary" class="ml-0.5 h-5 rounded-full px-1.5 font-mono text-[10px] tabular-nums">
+              {{ queuedTotal }}
             </Badge>
           </Button>
           <Button
@@ -415,9 +442,41 @@ async function confirmClearDone(): Promise<void> {
     <CardContent class="p-0">
       <div :class="{ 'opacity-60 transition-opacity': query.tab !== 'active' && done.loading && done.items.length > 0 }">
         <template v-if="query.tab === 'active'">
-          <TaskTable v-if="filteredActive.length" :tasks="filteredActive" />
+          <div
+            v-if="activeTruncated"
+            class="border-b bg-muted/40 px-5 py-2 text-xs text-muted-foreground"
+          >
+            {{ t('notice.active_truncated', { total: activeTotal, shown: activeTasks.length }) }}
+          </div>
+          <TaskTable v-if="paginatedActive.length" :tasks="paginatedActive" />
           <EmptyState v-else-if="query.search || query.statusFilter !== 'all'" kind="search" />
           <EmptyState v-else kind="active" />
+
+          <div v-if="activeTotalPages > 1" class="flex flex-wrap items-center justify-between gap-3 border-t px-5 py-3">
+            <Button
+              variant="outline"
+              size="sm"
+              type="button"
+              :disabled="query.page <= 1"
+              @click="goToPage(query.page - 1)"
+            >
+              <ChevronLeft class="size-4" />
+              {{ t('pagination.prev') }}
+            </Button>
+            <span class="text-xs tabular-nums text-muted-foreground">
+              {{ t('pagination.info', { page: query.page, pages: activeTotalPages, total: filteredActive.length }) }}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              type="button"
+              :disabled="query.page >= activeTotalPages"
+              @click="goToPage(query.page + 1)"
+            >
+              {{ t('pagination.next') }}
+              <ChevronRight class="size-4" />
+            </Button>
+          </div>
         </template>
 
         <template v-else>
@@ -431,6 +490,7 @@ async function confirmClearDone(): Promise<void> {
             <AlertDescription>{{ t(done.error) }}</AlertDescription>
           </Alert>
           <EmptyState v-else-if="query.search || query.statusFilter !== 'all'" kind="search" />
+          <EmptyState v-else-if="query.tab === 'queued'" kind="queued" />
           <EmptyState v-else kind="done" />
 
           <Alert v-if="done.error && done.items.length" variant="destructive" class="m-4">

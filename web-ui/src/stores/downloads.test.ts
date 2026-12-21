@@ -3,9 +3,12 @@ import * as api from '../api/client'
 import type { Summary, Task } from '../types/download'
 import {
   activeTasks,
+  activeTotalPages,
   cancelTask,
   done,
+  goToPage,
   loadDone,
+  paginatedActive,
   pauseTask,
   query,
   resumeTask,
@@ -191,5 +194,35 @@ describe('downloads store', () => {
     expect(activeTasks.value).toHaveLength(0)
     expect(selectedTask.value?.status).toBe('paused')
     expect(selectedTask.value?.paused_by).toBe('global')
+  })
+
+  it('paginates activeTasks locally without refetching and removes queued items on pause/cancel', async () => {
+    query.tab = 'active'
+    query.page = 1
+    query.pageSize = 25
+    activeTasks.value = Array.from({ length: 60 }, (_, idx) => ({
+      ...sampleTask,
+      id: `10:${idx + 1}`,
+      message_id: idx + 1,
+      updated_at: 1000 - idx,
+    }))
+    expect(activeTotalPages.value).toBe(3)
+    expect(paginatedActive.value).toHaveLength(25)
+
+    await goToPage(3)
+    expect(query.page).toBe(3)
+    expect(paginatedActive.value).toHaveLength(10)
+    expect(mockedApi.getDownloads).not.toHaveBeenCalled()
+
+    query.tab = 'queued'
+    done.items = [{ ...sampleTask, id: '10:99', message_id: 99, status: 'pending' }]
+    mockedApi.pauseDownload.mockResolvedValue({ ...baseSummary, queued_count: 0, paused_count: 1 })
+    expect(await pauseTask('10:99')).toBe(true)
+    expect(done.items).toHaveLength(0)
+
+    done.items = [{ ...sampleTask, id: '10:100', message_id: 100, status: 'pending' }]
+    mockedApi.cancelDownload.mockResolvedValue({ ...baseSummary, queued_count: 0, skipped_count: 1 })
+    expect(await cancelTask('10:100')).toBe(true)
+    expect(done.items).toHaveLength(0)
   })
 })

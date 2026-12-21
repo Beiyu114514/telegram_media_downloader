@@ -1,14 +1,15 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { CircleCheck, CloudDownload, SearchX } from '@lucide/vue'
+import { CircleCheck, Clock, CloudDownload, SearchX } from '@lucide/vue'
 import { t } from '../i18n'
 
 const props = defineProps<{
-  kind: 'active' | 'done' | 'search'
+  kind: 'active' | 'queued' | 'done' | 'search'
 }>()
 
 const icon = computed(() => {
   if (props.kind === 'done') return CircleCheck
+  if (props.kind === 'queued') return Clock
   if (props.kind === 'search') return SearchX
   return CloudDownload
 })
