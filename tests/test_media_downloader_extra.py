@@ -1085,3 +1085,64 @@ class MediaDownloaderExtraTestCase(unittest.TestCase):
                 await task
 
         asyncio.run(_check_restart())
+
+    def test_recover_orphaned_tasks_skips_deleted_config_records(self):
+        media_downloader.app.chat_download_config = {}
+        stale_cfg = TaskNode(chat_id=-100999, config_key=-100999)
+        task_store.mark_pending(-100999, 10, node=stale_cfg)
+        bot_node = TaskNode(chat_id=777, task_id=2, bot=object())
+        task_store.mark_pending(777, 11, node=bot_node)
+
+        with mock.patch(
+            "media_downloader._fetch_recovery_messages",
+            new=mock.AsyncMock(return_value=[_video_message(11, chat_id=777)]),
+        ) as fetch_mock, mock.patch(
+            "media_downloader.add_download_task",
+            new=mock.AsyncMock(return_value=True),
+        ) as add_mock:
+            recovered = asyncio.run(recover_orphaned_tasks(_ClientBase()))
+
+        self.assertEqual(recovered, 1)
+        self.assertEqual(fetch_mock.await_count, 1)
+        self.assertEqual(fetch_mock.call_args.args[1], 777)
+        self.assertEqual(add_mock.await_count, 1)
+        # Leftover config task was NOT re-enqueued.
+        self.assertEqual(
+            task_store.get_task(-100999, 10)["status"], task_store.TASK_STATUS_PENDING
+        )
+
+    def test_worker_and_download_task_skip_reinsert_when_config_deleted(self):
+        node = TaskNode(chat_id=940, task_id=1, config_key=940)
+        node._config_deleted = True
+        node.stop_transmission()
+        msg = _video_message(12, chat_id=940)
+
+        async def _run_worker():
+            old_q = media_downloader.queue
+            media_downloader.queue = asyncio.Queue()
+            orig_running = media_downloader.app.is_running
+            media_downloader.app.is_running = True
+            try:
+                with mock.patch.object(
+                    media_downloader.queue,
+                    "get",
+                    side_effect=[(msg, node, 1), asyncio.CancelledError()],
+                ):
+                    try:
+                        await media_downloader.worker(_ClientBase())
+                    except asyncio.CancelledError:
+                        pass
+            finally:
+                media_downloader.app.is_running = orig_running
+                media_downloader.queue = old_q
+
+        asyncio.run(_run_worker())
+        self.assertIsNone(task_store.get_task(940, 1))
+
+        # Active download_task returning after config deletion must not persist a row.
+        with mock.patch(
+            "media_downloader.download_media",
+            new=mock.AsyncMock(return_value=(DownloadStatus.Paused, None)),
+        ):
+            asyncio.run(media_downloader.download_task(_ClientBase(), msg, node))
+        self.assertIsNone(task_store.get_task(940, 1))

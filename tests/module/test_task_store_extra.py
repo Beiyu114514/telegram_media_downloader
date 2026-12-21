@@ -285,3 +285,61 @@ class TaskStoreExtraTestCase(unittest.TestCase):
         self.assertEqual(failed_rec["status"], task_store.TASK_STATUS_FAILED)
         self.assertEqual(failed_rec["recovery_count"], 1)
         self.assertEqual(failed_rec["error"], "oops")
+
+    def test_delete_config_tasks_and_reindex_config_keys_sqlite(self):
+        db_path = os.path.join(self.tmp.name, "cfg_cleanup.db")
+        task_store.configure_sqlite(db_path)
+
+        n0 = TaskNode(chat_id=-100111, config_key=-100111)
+        n1 = TaskNode(chat_id=-100111, config_key="-100111#1")
+        n2 = TaskNode(chat_id=-100111, config_key="-100111#2")
+        dm = TaskNode(chat_id=-100111)
+        dm.task_source = "dm_forward"
+        task_store.mark_pending(-100111, 1, node=n0)
+        task_store.mark_pending(-100111, 2, node=n1)
+        task_store.mark_pending(-100111, 3, node=n2)
+        task_store.mark_pending(-100111, 4, node=dm)
+        # Legacy config record with empty config_key.
+        task_store.mark_pending(-100111, 5, source="config", config_key="")
+
+        deleted = task_store.delete_config_tasks(
+            "-100111", chat_id=-100111, match_legacy_chat_id=False
+        )
+        self.assertEqual([d["key"] for d in deleted], ["-100111:1"])
+        self.assertIsNotNone(task_store.get_task(-100111, 5))
+
+        renamed = task_store.reindex_config_keys(
+            {"-100111#1": "-100111", "-100111#2": "-100111#1"}
+        )
+        self.assertEqual(renamed, 2)
+        self.assertEqual(str(task_store.get_task(-100111, 2)["config_key"]), "-100111")
+        self.assertEqual(
+            str(task_store.get_task(-100111, 2)["node"]["config_key"]), "-100111"
+        )
+        self.assertEqual(
+            str(task_store.get_task(-100111, 3)["config_key"]), "-100111#1"
+        )
+        # Non-config task remains untouched.
+        self.assertEqual(task_store.get_task(-100111, 4)["source"], "dm_forward")
+
+        deleted_with_legacy = task_store.delete_config_tasks(
+            "-100111", chat_id=-100111, match_legacy_chat_id=True
+        )
+        self.assertEqual(
+            sorted(d["key"] for d in deleted_with_legacy),
+            ["-100111:2", "-100111:5"],
+        )
+
+    def test_delete_config_tasks_and_reindex_config_keys_json(self):
+        task_store.configure(self.path)
+        n0 = TaskNode(chat_id=50, config_key=50)
+        n1 = TaskNode(chat_id=50, config_key="50#1")
+        task_store.mark_pending(50, 1, node=n0)
+        task_store.mark_pending(50, 2, node=n1)
+        task_store.mark_pending(50, 3, source="bot")
+
+        deleted = task_store.delete_config_tasks(50, chat_id=50)
+        self.assertEqual([d["key"] for d in deleted], ["50:1"])
+        self.assertEqual(task_store.reindex_config_keys({"50#1": "50"}), 1)
+        self.assertEqual(str(task_store.get_task(50, 2)["config_key"]), "50")
+        self.assertIsNotNone(task_store.get_task(50, 3))

@@ -7,6 +7,7 @@ from contextlib import nullcontext
 from datetime import datetime
 from typing import Any, Callable, Dict, Optional, Tuple, Union, cast
 
+from module import task_hub, task_store
 from module.filter import Filter
 from utils.format import extract_info_from_link, replace_date_time
 from utils.meta_data import MetaData
@@ -407,13 +408,16 @@ def _run_on_loop(application: Any, func: Callable[[], dict]) -> dict:
     return func()
 
 
-def _stop_runtime_chat(application: Any, cfg: Any) -> None:
+def _stop_runtime_chat(application: Any, cfg: Any, *, deleted: bool = False) -> None:
     """Stop a chat's active TaskNode and cancel its scan task if present."""
+    node = getattr(cfg, "node", None)
+    if deleted and node is not None:
+        # pylint: disable=protected-access
+        node._config_deleted = True
     stopper = getattr(application, "chat_stopper", None)
     if callable(stopper):
         stopper(cfg)
         return
-    node = getattr(cfg, "node", None)
     if node is not None and callable(getattr(node, "stop_transmission", None)):
         node.stop_transmission()
     scan_task = getattr(cfg, "scan_task", None)
@@ -468,33 +472,81 @@ def update_chat(application: Any, chat_key: str, payload: dict) -> dict:
         raise ChatValidationError(errors)
 
     def _op() -> dict:
+        cleared_tasks = 0
+        update_with_reindex = getattr(
+            application, "update_chat_config_with_reindex", None
+        )
         try:
-            new_key, cfg, previous_cfg = application.update_chat_config(
-                chat_key, normalized
-            )
+            if callable(update_with_reindex):
+                (
+                    new_key,
+                    cfg,
+                    previous_cfg,
+                    old_key,
+                    key_remap,
+                    prev_chat_orphaned,
+                ) = update_with_reindex(chat_key, normalized)
+            else:
+                new_key, cfg, previous_cfg = application.update_chat_config(
+                    chat_key, normalized
+                )
+                old_key = str(chat_key)
+                key_remap = {}
+                prev_chat_orphaned = False
         except KeyError as exc:
             raise ChatNotFoundError(chat_key) from exc
         if previous_cfg is not None:
-            _stop_runtime_chat(application, previous_cfg)
+            _stop_runtime_chat(application, previous_cfg, deleted=True)
+            cleared_tasks = task_hub.cleanup_config_tasks(
+                getattr(previous_cfg, "config_key", None) or old_key,
+                getattr(previous_cfg, "chat_id", None),
+                match_legacy_chat_id=prev_chat_orphaned and "#" not in str(old_key),
+                node=getattr(previous_cfg, "node", None),
+            )
+            if key_remap:
+                task_store.reindex_config_keys(key_remap)
         response = _list_chats_unlocked(application)
         response["item"] = _build_chat_item(new_key, cfg)
+        if cleared_tasks:
+            response["cleared_tasks"] = cleared_tasks
         return response
 
     return _run_on_loop(application, _op)
 
 
 def delete_chat(application: Any, chat_key: str) -> dict:
-    """Remove an existing chat configuration and stop any running task for it."""
+    """Remove an existing chat configuration, stop it, and clean up its tasks."""
 
     def _op() -> dict:
+        remove_with_reindex = getattr(
+            application, "remove_chat_config_with_reindex", None
+        )
         try:
-            removed_cfg = application.remove_chat_config(chat_key)
+            if callable(remove_with_reindex):
+                removed_cfg, removed_key, key_remap, has_same_chat = (
+                    remove_with_reindex(chat_key)
+                )
+            else:
+                removed_cfg = application.remove_chat_config(chat_key)
+                removed_key = str(chat_key)
+                key_remap = {}
+                has_same_chat = False
         except KeyError as exc:
             raise ChatNotFoundError(chat_key) from exc
+        cleared_tasks = 0
         if removed_cfg is not None:
-            _stop_runtime_chat(application, removed_cfg)
+            _stop_runtime_chat(application, removed_cfg, deleted=True)
+            cleared_tasks = task_hub.cleanup_config_tasks(
+                removed_key,
+                getattr(removed_cfg, "chat_id", None),
+                match_legacy_chat_id=not has_same_chat and "#" not in str(removed_key),
+                node=getattr(removed_cfg, "node", None),
+            )
+            if key_remap:
+                task_store.reindex_config_keys(key_remap)
         response = _list_chats_unlocked(application)
         response["deleted"] = str(chat_key)
+        response["cleared_tasks"] = cleared_tasks
         return response
 
     return _run_on_loop(application, _op)

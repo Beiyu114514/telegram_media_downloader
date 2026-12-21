@@ -986,7 +986,48 @@ def cancel_task(task_key: str) -> Tuple[bool, str]:
             task_store.TASK_STATUS_SKIPPED,
             skip_reason="cancelled",
         )
+    _invalidate_queued(chat_id, message_id)
     return True, "ok"
+
+
+def cleanup_config_tasks(
+    config_key: Any,
+    chat_id: Optional[Any] = None,
+    *,
+    match_legacy_chat_id: bool = False,
+    node: Any = None,
+) -> int:
+    """Delete DB tasks, clear memory/queue state, and remove config resume files."""
+    removed_rows = task_store.delete_config_tasks(
+        config_key,
+        chat_id=chat_id,
+        match_legacy_chat_id=match_legacy_chat_id,
+    )
+    touched: set[tuple[str, str]] = set()
+    for row in removed_rows:
+        cid = row.get("chat_id")
+        mid = row.get("message_id")
+        if cid is None or mid is None:
+            continue
+        touched.add((str(cid), str(mid)))
+        _invalidate_queued(cid, mid)
+        download_stat.reset_task_stat(cid, mid)
+        download_stat.mark_task_cancelled(cid, mid)
+        resume_path = str(row.get("resume_path") or "")
+        if resume_path:
+            resumable_download.remove_resume_part(resume_path)
+
+    if node is not None:
+        node_chat_id = getattr(node, "chat_id", None)
+        if node_chat_id not in (None, 0, ""):
+            for mid in list(getattr(node, "download_status", {}) or ()):
+                pair = (str(node_chat_id), str(mid))
+                if pair in touched:
+                    continue
+                _invalidate_queued(node_chat_id, mid)
+                download_stat.reset_task_stat(node_chat_id, mid)
+                download_stat.mark_task_cancelled(node_chat_id, mid)
+    return len(removed_rows)
 
 
 async def _enqueue_record(

@@ -14,6 +14,11 @@ export const busyChatKeys = reactive<Record<string, boolean>>({})
 
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 let loadRequestId = 0
+let onChatsChanged: (() => void) | null = null
+
+export function setOnChatsChanged(handler: (() => void) | null): void {
+  onChatsChanged = handler
+}
 
 function clearNoticeTimer(): void {
   if (noticeTimer !== null) {
@@ -126,6 +131,7 @@ export async function saveEditedChat(
   try {
     const res = await api.updateChat(key, payload)
     applyList(res.items, res.client_ready)
+    onChatsChanged?.()
     showNotice('chats.updated')
     return true
   } catch (err) {
@@ -149,6 +155,7 @@ export async function removeChat(key: string): Promise<boolean> {
   try {
     const res = await api.deleteChat(key)
     applyList(res.items, res.client_ready)
+    onChatsChanged?.()
     showNotice('chats.deleted')
     return true
   } catch (err) {

@@ -170,4 +170,31 @@ describe('ChatsPanel', () => {
     await stoppingPill!.trigger('click')
     expect(wrapper.findAll('tbody tr')).toHaveLength(1)
   })
+
+  it('notifies downloads store listener when a chat is deleted', async () => {
+    const { setOnChatsChanged } = await import('../stores/chats')
+    const onChanged = vi.fn()
+    setOnChatsChanged(onChanged)
+    try {
+      mockedApi.getChats.mockResolvedValue({
+        items: [sampleChat],
+        client_ready: true,
+      })
+      mockedApi.deleteChat.mockResolvedValue({
+        deleted: sampleChat.key,
+        items: [],
+        client_ready: true,
+      })
+      const wrapper = mount(ChatsPanel)
+      await flushPromises()
+      await wrapper.findAll('tbody tr')[0].findAll('button')[2].trigger('click')
+      await flushPromises()
+      await wrapper.findAll('tbody tr')[0].findAll('button')[0].trigger('click')
+      await flushPromises()
+      expect(mockedApi.deleteChat).toHaveBeenCalledWith(sampleChat.key)
+      expect(onChanged).toHaveBeenCalledTimes(1)
+    } finally {
+      setOnChatsChanged(null)
+    }
+  })
 })

@@ -663,6 +663,15 @@ async def download_task(  # pylint: disable=too-many-statements
         client, message, app.media_types, app.file_formats, node
     )
 
+    if getattr(node, "_config_deleted", False):
+        rec = task_store.get_task(node.chat_id, message.id)
+        if rec and rec.get("resume_path"):
+            resumable_download.remove_resume_part(str(rec["resume_path"]))
+        if rec and rec.get("source") == "config":
+            task_store.remove_task(node.chat_id, message.id)
+        download_stat.reset_task_stat(node.chat_id, message.id)
+        return
+
     if app.enable_download_txt and message.text and not message.media:
         download_status, file_name = await save_msg_to_file(
             app, node.chat_id, message, getattr(node, "topic_title", None)
@@ -1604,12 +1613,21 @@ async def recover_orphaned_tasks(client, *, schedule_retry: bool = True) -> int:
     # pylint: disable=too-many-locals
     records = task_store.get_unfinished_tasks()
     grouped: dict = {}
+    skipped_deleted_chats: dict[str, int] = {}
     for record in records:
         if _is_config_managed_record(record):
+            continue
+        if record.get("source") == "config":
+            cid_str = str(record.get("chat_id"))
+            skipped_deleted_chats[cid_str] = skipped_deleted_chats.get(cid_str, 0) + 1
             continue
         is_dm = str(record.get("source") or "") == "dm_forward"
         chat_key = (str(record.get("chat_id")), "dm" if is_dm else "user")
         grouped.setdefault(chat_key, []).append(record)
+    for cid_str, count in skipped_deleted_chats.items():
+        logger.info(
+            f"Skipping {count} leftover config task(s) for removed chat {cid_str}"
+        )
 
     recovered = 0
     failed_any = False
@@ -1798,6 +1816,10 @@ async def worker(client: pyrogram.client.Client):
                 )
                 continue
 
+            if getattr(node, "_config_deleted", False):
+                download_stat.reset_task_stat(node.chat_id, message.id)
+                continue
+
             if download_stat.is_task_cancelled(node.chat_id, message.id):
                 await _finalize_skipped_worker_item(node, message, "cancelled")
                 continue
@@ -1854,6 +1876,9 @@ async def worker(client: pyrogram.client.Client):
             if item is not None:
                 try:
                     message, node = item[0], item[1]
+                    if getattr(node, "_config_deleted", False):
+                        download_stat.reset_task_stat(node.chat_id, message.id)
+                        continue
                     if getattr(node, "is_stop_transmission", False):
                         download_status = DownloadStatus.SkipDownload
                     else:

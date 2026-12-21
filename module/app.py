@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 from types import SimpleNamespace
-from typing import Any, Callable, List, Optional, Tuple, Union, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 
 from loguru import logger
 from ruamel import yaml
@@ -231,6 +231,7 @@ class TaskNode:
         self.force_download: bool = False
         self.ad_notice: Optional[dict] = None
         self.album_card_callback: Optional[Callable[..., Any]] = None
+        self._config_deleted: bool = False
 
     @property
     def media_group_ids_lock(self) -> Lock:
@@ -1129,10 +1130,10 @@ class Application:  # pylint: disable=too-many-public-methods
                 raise
             return ordered_keys[-1], cfg
 
-    def update_chat_config(
+    def update_chat_config_with_reindex(
         self, raw_key: Any, updates: dict
-    ) -> Tuple[Any, ChatDownloadConfig, Optional[Any]]:
-        """Update an existing chat entry and return (new_key, cfg, previous_runtime)."""
+    ) -> Tuple[Any, ChatDownloadConfig, Optional[Any], str, Dict[str, str], bool]:
+        """Update a chat entry and return re-index metadata alongside runtime state."""
         with self.config_lock:
             old_key = self.find_chat_config_key(raw_key)
             if old_key is None:
@@ -1145,6 +1146,7 @@ class Application:  # pylint: disable=too-many-public-methods
 
             snap = self._snapshot_chat_state_locked()
             cfg = self.chat_download_config[old_key]
+            old_chat_id = cfg.chat_id
             old_cfg_state = (
                 cfg.chat_id,
                 cfg.last_read_message_id,
@@ -1171,7 +1173,10 @@ class Application:  # pylint: disable=too-many-public-methods
                 self._apply_chat_entry_fields(chat_entries[entry_idx], cfg, updates)
                 if chat_id_changed:
                     previous_runtime = SimpleNamespace(
-                        node=cfg.node, scan_task=cfg.scan_task
+                        node=cfg.node,
+                        scan_task=cfg.scan_task,
+                        chat_id=old_chat_id,
+                        config_key=old_key,
                     )
                     cfg.ids_to_retry = []
                     cfg.ids_to_retry_dict = {}
@@ -1190,6 +1195,15 @@ class Application:  # pylint: disable=too-many-public-methods
                 )
                 target_pos = existing_keys.index(old_key)
                 new_key = ordered_keys[target_pos]
+                key_remap = {
+                    str(prev_k): str(next_k)
+                    for prev_k, next_k in zip(existing_keys, ordered_keys)
+                    if str(prev_k) != str(next_k) and prev_k != old_key
+                }
+                prev_chat_has_survivor = chat_id_changed and any(
+                    str(getattr(surv, "chat_id", None)) == str(old_chat_id)
+                    for surv in survivors
+                )
                 self.update_config(immediate=True)
             except Exception:
                 chat_entries[entry_idx] = old_entry_copy
@@ -1209,10 +1223,28 @@ class Application:  # pylint: disable=too-many-public-methods
                 ) = old_cfg_state
                 self._restore_chat_state_locked(snap)
                 raise
-            return new_key, cfg, previous_runtime
+            return (
+                new_key,
+                cfg,
+                previous_runtime,
+                str(old_key),
+                key_remap,
+                chat_id_changed and not prev_chat_has_survivor,
+            )
 
-    def remove_chat_config(self, raw_key: Any) -> ChatDownloadConfig:
-        """Delete a chat entry, re-index duplicate #N keys, and persist atomically."""
+    def update_chat_config(
+        self, raw_key: Any, updates: dict
+    ) -> Tuple[Any, ChatDownloadConfig, Optional[Any]]:
+        """Update an existing chat entry and return (new_key, cfg, previous_runtime)."""
+        new_key, cfg, previous_runtime, _, _, _ = self.update_chat_config_with_reindex(
+            raw_key, updates
+        )
+        return new_key, cfg, previous_runtime
+
+    def remove_chat_config_with_reindex(
+        self, raw_key: Any
+    ) -> Tuple[ChatDownloadConfig, str, Dict[str, str], bool]:
+        """Delete a chat entry and return re-index metadata and survivor flag."""
         with self.config_lock:
             old_key = self.find_chat_config_key(raw_key)
             if old_key is None:
@@ -1225,17 +1257,38 @@ class Application:  # pylint: disable=too-many-public-methods
 
             snap = self._snapshot_chat_state_locked()
             removed_cfg = self.chat_download_config[old_key]
-            survivors = [
-                self.chat_download_config[k] for k in existing_keys if k != old_key
-            ]
+            surviving_old_keys = [k for k in existing_keys if k != old_key]
+            survivors = [self.chat_download_config[k] for k in surviving_old_keys]
             try:
                 chat_entries.pop(entry_idx)
-                self._reindex_chat_configs_locked(chat_entries, survivors)
+                ordered_keys = self._reindex_chat_configs_locked(
+                    chat_entries, survivors
+                )
+                key_remap = {
+                    str(prev_k): str(next_k)
+                    for prev_k, next_k in zip(surviving_old_keys, ordered_keys)
+                    if str(prev_k) != str(next_k)
+                }
+                has_same_chat_survivor = any(
+                    str(getattr(surv, "chat_id", None))
+                    == str(getattr(removed_cfg, "chat_id", None))
+                    for surv in survivors
+                )
                 self.update_config(immediate=True)
             except Exception:
                 self._restore_chat_state_locked(snap)
                 raise
-            return cast(ChatDownloadConfig, removed_cfg)
+            return (
+                cast(ChatDownloadConfig, removed_cfg),
+                str(old_key),
+                key_remap,
+                has_same_chat_survivor,
+            )
+
+    def remove_chat_config(self, raw_key: Any) -> ChatDownloadConfig:
+        """Delete a chat entry, re-index duplicate #N keys, and persist atomically."""
+        removed_cfg, _, _, _ = self.remove_chat_config_with_reindex(raw_key)
+        return removed_cfg
 
     # pylint: disable = R0912
     def update_config(self, immediate: bool = True):

@@ -13,7 +13,7 @@ import type {
 } from '../types/download'
 import { matchesQuery, sortTasks } from '../utils/task'
 import { resetBotState } from './bot'
-import { resetChatsState } from './chats'
+import { resetChatsState, setOnChatsChanged } from './chats'
 import { resetConfigState } from './config'
 
 export type ConnectionState =
@@ -736,6 +736,22 @@ export async function goToPage(page: number): Promise<void> {
 export function dismissError(): void {
   error.value = ''
 }
+
+setOnChatsChanged(() => {
+  if (!authenticated.value) return
+  void refresh()
+  if (query.tab !== 'active') {
+    const currentSession = sessionVersion
+    void api.getSummary().then(
+      (nextSummary) => {
+        if (currentSession === sessionVersion) {
+          summary.value = nextSummary
+        }
+      },
+      () => {},
+    )
+  }
+})
 
 export function useDownloadStore() {
   return {

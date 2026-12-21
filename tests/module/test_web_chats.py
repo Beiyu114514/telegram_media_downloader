@@ -436,3 +436,95 @@ class RuntimeChatHooksTestCase(unittest.TestCase):
 
         cfg.scan_task = SimpleNamespace(done=lambda: True)
         self.assertEqual(chats_service._chat_status(cfg), "stopped")
+
+    def test_delete_and_update_chat_clean_tasks_and_reindex_duplicates(self):
+        import tempfile
+
+        from module import download_stat, task_hub, task_store
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = os.path.join(tmpdir, "chats_cleanup.db")
+            part_path = os.path.join(tmpdir, "old.mp4.resume.part")
+            with open(part_path, "wb") as fh:
+                fh.write(b"partial")
+
+            prev_file = task_store.get_task_file()
+            prev_sqlite = task_store._use_sqlite()
+            try:
+                task_store.configure_sqlite(db_path)
+                app = Application(
+                    os.path.join(tmpdir, "config.yaml"),
+                    os.path.join(tmpdir, "data.yaml"),
+                    "test",
+                )
+                app.config = {
+                    "chat": [
+                        {"chat_id": -100111},
+                        {"chat_id": -100111},
+                        {"chat_id": -100111},
+                    ]
+                }
+                c0, c1, c2 = (
+                    ChatDownloadConfig(),
+                    ChatDownloadConfig(),
+                    ChatDownloadConfig(),
+                )
+                for cfg in (c0, c1, c2):
+                    cfg.chat_id = -100111
+                c0.node = TaskNode(chat_id=-100111, config_key=-100111)
+                c1.node = TaskNode(chat_id=-100111, config_key="-100111#1")
+                c2.node = TaskNode(chat_id=-100111, config_key="-100111#2")
+                app.chat_download_config = {
+                    -100111: c0,
+                    "-100111#1": c1,
+                    "-100111#2": c2,
+                }
+                app.app_data = {"chat": []}
+
+                task_store.mark_paused(
+                    -100111,
+                    1,
+                    paused_by="global",
+                    resume_path=part_path,
+                    resume_bytes=7,
+                    node=c0.node,
+                )
+                task_store.mark_pending(-100111, 2, node=c1.node)
+                task_store.mark_pending(-100111, 3, node=c2.node)
+                dm_node = TaskNode(chat_id=-100111)
+                dm_node.task_source = "dm_forward"
+                task_store.mark_pending(-100111, 99, node=dm_node)
+
+                with mock.patch.object(
+                    task_hub, "_invalidate_queued"
+                ) as invalidate_mock:
+                    res = chats_service.delete_chat(app, "-100111")
+
+                self.assertEqual(res["cleared_tasks"], 1)
+                self.assertTrue(c0.node._config_deleted)
+                self.assertTrue(c0.node.is_stop_transmission)
+                self.assertFalse(os.path.exists(part_path))
+                self.assertIsNone(task_store.get_task(-100111, 1))
+                self.assertTrue(download_stat.is_task_cancelled(-100111, 1))
+                invalidate_mock.assert_called_with(-100111, 1)
+                self.assertEqual(
+                    str(task_store.get_task(-100111, 2)["config_key"]), "-100111"
+                )
+                self.assertEqual(
+                    str(task_store.get_task(-100111, 3)["config_key"]), "-100111#1"
+                )
+                self.assertIsNotNone(task_store.get_task(-100111, 99))
+
+                # Changing chat_id on the reindexed "-100111" entry cleans its tasks.
+                update_res = chats_service.update_chat(
+                    app, "-100111", {"chat_id": -100222}
+                )
+                self.assertEqual(update_res["cleared_tasks"], 1)
+                self.assertIsNone(task_store.get_task(-100111, 2))
+                self.assertIsNotNone(task_store.get_task(-100111, 3))
+            finally:
+                download_stat.reset_task_stat(-100111, 1)
+                if prev_sqlite:
+                    task_store.configure_sqlite(prev_file)
+                else:
+                    task_store.configure(prev_file)

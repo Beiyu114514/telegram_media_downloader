@@ -1123,10 +1123,174 @@ def remove_task(chat_id: Any, message_id: Any) -> bool:
         return removed
 
 
+def delete_config_tasks(
+    config_key: Any,
+    *,
+    chat_id: Optional[Any] = None,
+    match_legacy_chat_id: bool = False,
+) -> List[dict]:
+    """Delete persisted ``source='config'`` tasks owned by ``config_key``."""
+    str_cfg_key = str(config_key)
+    str_chat_id = None if chat_id is None else str(chat_id)
+    with _lock:
+        if _use_sqlite():
+            flush_batch()
+            if match_legacy_chat_id and str_chat_id is not None:
+                where_sql = (
+                    "source = 'config' AND ("
+                    "config_key = ? OR "
+                    "((config_key IS NULL OR config_key = '') AND chat_id = ?)"
+                    ")"
+                )
+                params: List[Any] = [str_cfg_key, str_chat_id]
+            else:
+                where_sql = "source = 'config' AND config_key = ?"
+                params = [str_cfg_key]
+            with _sqlite_db().transaction() as conn:
+                rows = conn.execute(
+                    f"""
+                    SELECT key, chat_id, message_id, resume_path
+                    FROM tasks
+                    WHERE {where_sql}
+                    """,
+                    params,
+                ).fetchall()
+                deleted = [
+                    {
+                        "key": str(row["key"]),
+                        "chat_id": _coerce_id(row["chat_id"]),
+                        "message_id": _coerce_id(row["message_id"]),
+                        "resume_path": str(row["resume_path"] or ""),
+                    }
+                    for row in rows
+                ]
+                if deleted:
+                    for item in deleted:
+                        _next_key_seq_locked(item["key"])
+                    conn.execute(f"DELETE FROM tasks WHERE {where_sql}", params)
+            return deleted
+
+        tasks = _load_locked()
+        deleted = []
+        keys_to_pop: List[str] = []
+        for key, record in tasks.items():
+            if record.get("source") != "config":
+                continue
+            raw_cfg = record.get("config_key")
+            matches = raw_cfg is not None and str(raw_cfg) == str_cfg_key
+            if (
+                not matches
+                and match_legacy_chat_id
+                and str_chat_id is not None
+                and raw_cfg in (None, "")
+                and str(record.get("chat_id")) == str_chat_id
+            ):
+                matches = True
+            if matches:
+                keys_to_pop.append(str(key))
+                deleted.append(
+                    {
+                        "key": str(key),
+                        "chat_id": record.get("chat_id"),
+                        "message_id": record.get("message_id"),
+                        "resume_path": str(record.get("resume_path") or ""),
+                    }
+                )
+        for key in keys_to_pop:
+            tasks.pop(key, None)
+        if keys_to_pop:
+            _persist_locked()
+        return deleted
+
+
+def reindex_config_keys(mapping: Dict[str, str]) -> int:
+    """Two-phase rename of persisted ``source='config'`` ``config_key`` values."""
+    normalized = {
+        str(old_k): str(new_k)
+        for old_k, new_k in mapping.items()
+        if str(old_k) != str(new_k)
+    }
+    if not normalized:
+        return 0
+
+    with _lock:
+        if _use_sqlite():
+            flush_batch()
+            temp_map = {
+                old_k: f"__tmd_reindex__{idx}__{old_k}"
+                for idx, old_k in enumerate(normalized)
+            }
+            updated = 0
+            with _sqlite_db().transaction() as conn:
+                old_keys = list(normalized.keys())
+                rows: List[Any] = []
+                for idx in range(0, len(old_keys), 500):
+                    chunk = old_keys[idx : idx + 500]
+                    placeholders = ", ".join("?" for _ in chunk)
+                    rows.extend(
+                        conn.execute(
+                            f"""
+                            SELECT key, config_key, node_json
+                            FROM tasks
+                            WHERE source = 'config' AND config_key IN ({placeholders})
+                            """,
+                            chunk,
+                        ).fetchall()
+                    )
+                for row in rows:
+                    key = str(row["key"])
+                    _next_key_seq_locked(key)
+                    new_cfg_key = normalized[str(row["config_key"])]
+                    try:
+                        node_obj = json.loads(row["node_json"] or "{}")
+                    except (TypeError, ValueError):
+                        node_obj = {}
+                    if isinstance(node_obj, dict):
+                        node_obj["config_key"] = _coerce_id(new_cfg_key)
+                    conn.execute(
+                        "UPDATE tasks SET config_key = ?, node_json = ? WHERE key = ?",
+                        (
+                            temp_map[str(row["config_key"])],
+                            json.dumps(node_obj, ensure_ascii=False, default=str),
+                            key,
+                        ),
+                    )
+                    updated += 1
+                for old_k, new_k in normalized.items():
+                    conn.execute(
+                        """
+                        UPDATE tasks
+                        SET config_key = ?
+                        WHERE source = 'config' AND config_key = ?
+                        """,
+                        (new_k, temp_map[old_k]),
+                    )
+            return updated
+
+        tasks = _load_locked()
+        updated = 0
+        for record in tasks.values():
+            if record.get("source") != "config":
+                continue
+            raw_cfg = record.get("config_key")
+            if raw_cfg is None or str(raw_cfg) not in normalized:
+                continue
+            new_cfg_key = normalized[str(raw_cfg)]
+            record["config_key"] = _coerce_id(new_cfg_key)
+            node = record.get("node")
+            if isinstance(node, dict):
+                node["config_key"] = _coerce_id(new_cfg_key)
+            updated += 1
+        if updated:
+            _persist_locked()
+        return updated
+
+
 def clear_history() -> int:
     """Remove finished tasks, keeping unfinished ones."""
     with _lock:
         if _use_sqlite():
+            flush_batch()
             with _sqlite_db().transaction() as conn:
                 cur = conn.execute(
                     "DELETE FROM tasks WHERE status IN ('completed', 'failed', 'skipped')"
