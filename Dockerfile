@@ -25,9 +25,13 @@ COPY --from=build /usr/local/lib/python3.11/site-packages /usr/local/lib/python3
 # Copy rclone to the path expected by the app (matches code default: ./rclone/rclone)
 COPY --from=build /usr/bin/rclone /app/rclone/rclone
 
+# Install timezone database for IANA cron scheduling (e.g. Asia/Shanghai)
+RUN apk add --no-cache tzdata
+
 # Copy app source code and run as non-root user
 RUN adduser -D -u 1000 tdl \
-    && mkdir -p /app/downloads /app/log /app/sessions
+    && mkdir -p /app/downloads /app/log /app/sessions \
+    && chown -R tdl:tdl /app/downloads /app/log /app/sessions
 COPY --chown=tdl:tdl . /app
 RUN chown -R tdl:tdl /app/rclone
 
