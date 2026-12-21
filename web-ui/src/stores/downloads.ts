@@ -5,11 +5,15 @@ import { createEventStream, type StreamHandle } from '../api/events'
 import type {
   LiveSnapshot,
   Meta,
+  SpeedSample,
   Summary,
   Task,
   TaskListResponse,
+  TaskStatus,
 } from '../types/download'
 import { matchesQuery, sortTasks } from '../utils/task'
+import { resetBotState } from './bot'
+import { resetChatsState } from './chats'
 import { resetConfigState } from './config'
 
 export type ConnectionState =
@@ -21,6 +25,7 @@ export type ConnectionState =
 
 export interface QueryState {
   tab: 'active' | 'done'
+  statusFilter: 'all' | TaskStatus
   search: string
   sort: string
   order: 'asc' | 'desc'
@@ -41,6 +46,10 @@ export const authChecked = ref(false)
 export const authenticated = ref(false)
 export const summary = ref<Summary | null>(null)
 export const activeTasks = ref<Task[]>([])
+export const speedSamples = ref<SpeedSample[]>([])
+export const selectedTask = ref<Task | null>(null)
+export const busyTaskIds = reactive<Record<string, boolean>>({})
+export const clearingDone = ref(false)
 export const connection = ref<ConnectionState>('idle')
 export const error = ref('')
 export const loginError = ref('')
@@ -49,6 +58,7 @@ export const busyControl = ref(false)
 
 export const query = reactive<QueryState>({
   tab: 'active',
+  statusFilter: 'all',
   search: '',
   sort: 'updated_at',
   order: 'desc',
@@ -74,11 +84,48 @@ let doneController: AbortController | null = null
 let receivedSnapshot = false
 
 export const filteredActive = computed(() => {
-  const filtered = activeTasks.value.filter((task) =>
-    matchesQuery(task, query.search),
-  )
+  const filtered = activeTasks.value.filter((task) => {
+    if (query.statusFilter !== 'all' && task.status !== query.statusFilter) {
+      return false
+    }
+    return matchesQuery(task, query.search)
+  })
   return sortTasks(filtered, query.sort, query.order)
 })
+
+function syncSpeedHistory(nextSummary: Summary): void {
+  if (Array.isArray(nextSummary.speed_history) && nextSummary.speed_history.length > 0) {
+    speedSamples.value = nextSummary.speed_history.slice(-60)
+    return
+  }
+  const nowTs = Math.round((nextSummary.updated_at || Date.now() / 1000) * 10) / 10
+  const last = speedSamples.value[speedSamples.value.length - 1]
+  if (last && Math.abs(nowTs - last.ts) < 0.7) {
+    speedSamples.value = [
+      ...speedSamples.value.slice(0, -1),
+      { ts: nowTs, bps: Math.max(0, nextSummary.speed_bps) },
+    ]
+    return
+  }
+  speedSamples.value = [
+    ...speedSamples.value.slice(-59),
+    { ts: nowTs, bps: Math.max(0, nextSummary.speed_bps) },
+  ]
+}
+
+function syncSelectedTask(): void {
+  const current = selectedTask.value
+  if (!current) return
+  const fromActive = activeTasks.value.find((item) => item.id === current.id)
+  if (fromActive) {
+    selectedTask.value = fromActive
+    return
+  }
+  const fromDone = done.items.find((item) => item.id === current.id)
+  if (fromDone) {
+    selectedTask.value = fromDone
+  }
+}
 
 function stopPolling(): void {
   pollingActive = false
@@ -114,6 +161,8 @@ function startPolling(): void {
       if (!pollingActive || currentSession !== sessionVersion) return
       summary.value = nextSummary
       activeTasks.value = list.items
+      syncSpeedHistory(nextSummary)
+      syncSelectedTask()
       if (connection.value !== 'connected') {
         connection.value = 'polling'
       }
@@ -136,6 +185,8 @@ function handleSnapshot(snapshot: LiveSnapshot): void {
   receivedSnapshot = true
   summary.value = snapshot.summary
   activeTasks.value = snapshot.tasks
+  syncSpeedHistory(snapshot.summary)
+  syncSelectedTask()
   connection.value = 'connected'
 
   const signature = `${snapshot.summary.completed_count}:${snapshot.summary.failed_count}:${snapshot.summary.skipped_count}`
@@ -188,6 +239,12 @@ function resetData(): void {
   receivedSnapshot = false
   summary.value = null
   activeTasks.value = []
+  speedSamples.value = []
+  selectedTask.value = null
+  clearingDone.value = false
+  for (const key of Object.keys(busyTaskIds)) {
+    delete busyTaskIds[key]
+  }
   lastDoneSignature = ''
   done.items = []
   done.total = 0
@@ -198,10 +255,13 @@ function resetData(): void {
   loginError.value = ''
   busyControl.value = false
   query.tab = 'active'
+  query.statusFilter = 'all'
   query.search = ''
   query.sort = 'updated_at'
   query.order = 'desc'
   query.page = 1
+  resetBotState()
+  resetChatsState()
   resetConfigState()
 }
 
@@ -247,6 +307,7 @@ async function enterApp(): Promise<void> {
     if (!receivedSnapshot) {
       summary.value = nextSummary
       activeTasks.value = list.items
+      syncSpeedHistory(nextSummary)
     }
   } catch {
     // SSE or polling will populate the state shortly.
@@ -374,6 +435,7 @@ export async function loadDone(resetPage = false): Promise<void> {
     const result: TaskListResponse = await api.getDownloads({
       tab: 'done',
       q: query.search.trim(),
+      status: query.statusFilter !== 'all' ? query.statusFilter : undefined,
       page: query.page,
       page_size: query.pageSize,
       sort: query.sort,
@@ -401,10 +463,83 @@ export async function loadDone(resetPage = false): Promise<void> {
 export function setTab(tab: 'active' | 'done'): void {
   if (query.tab === tab) return
   query.tab = tab
+  query.statusFilter = 'all'
   query.page = 1
   if (tab === 'done') {
     void loadDone()
   }
+}
+
+export async function cancelTask(taskId: string): Promise<boolean> {
+  if (busyTaskIds[taskId]) return false
+  const currentSession = sessionVersion
+  busyTaskIds[taskId] = true
+  error.value = ''
+  try {
+    const nextSummary = await api.cancelDownload(taskId)
+    if (currentSession !== sessionVersion) return false
+    summary.value = nextSummary
+    syncSpeedHistory(nextSummary)
+    activeTasks.value = activeTasks.value.filter((item) => item.id !== taskId)
+    if (selectedTask.value?.id === taskId) {
+      selectedTask.value = {
+        ...selectedTask.value,
+        status: 'skipped',
+        speed_bps: 0,
+        eta_seconds: null,
+      }
+    }
+    if (query.tab === 'done') {
+      void loadDone()
+    }
+    return true
+  } catch (err) {
+    if (currentSession !== sessionVersion) return false
+    if (!(err instanceof ApiError && err.status === 401)) {
+      error.value = errorKeyFor(err, 'error.control')
+    }
+    return false
+  } finally {
+    delete busyTaskIds[taskId]
+  }
+}
+
+export async function clearDone(): Promise<boolean> {
+  if (clearingDone.value) return false
+  const currentSession = sessionVersion
+  clearingDone.value = true
+  error.value = ''
+  try {
+    const result = await api.clearDoneDownloads()
+    if (currentSession !== sessionVersion) return false
+    summary.value = result.summary
+    syncSpeedHistory(result.summary)
+    done.items = []
+    done.total = 0
+    done.totalPages = 1
+    query.page = 1
+    if (
+      selectedTask.value &&
+      (selectedTask.value.status === 'completed' ||
+        selectedTask.value.status === 'failed' ||
+        selectedTask.value.status === 'skipped')
+    ) {
+      selectedTask.value = null
+    }
+    return true
+  } catch (err) {
+    if (currentSession !== sessionVersion) return false
+    if (!(err instanceof ApiError && err.status === 401)) {
+      error.value = errorKeyFor(err, 'error.control')
+    }
+    return false
+  } finally {
+    clearingDone.value = false
+  }
+}
+
+export function selectTask(task: Task | null): void {
+  selectedTask.value = task
 }
 
 export async function refresh(): Promise<void> {
@@ -453,6 +588,10 @@ export function useDownloadStore() {
     authenticated,
     summary,
     activeTasks,
+    speedSamples,
+    selectedTask,
+    busyTaskIds,
+    clearingDone,
     connection,
     error,
     loginError,
@@ -466,6 +605,9 @@ export function useDownloadStore() {
     logout,
     stopLive,
     toggleControl,
+    cancelTask,
+    clearDone,
+    selectTask,
     loadDone,
     setTab,
     refresh,

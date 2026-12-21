@@ -4,6 +4,7 @@ import { ApiError } from '../api/client'
 import type { ConfigResponse, ConfigValues } from '../types/config'
 
 export const config = ref<ConfigResponse | null>(null)
+export const configDirty = ref(false)
 export const configLoading = ref(false)
 export const configSaving = ref(false)
 export const configError = ref('')
@@ -92,6 +93,7 @@ export async function saveConfig(
       options: response.options,
     }
     restartRequired.value = response.restart_required
+    configDirty.value = false
     markSaved()
     return true
   } catch (err) {
@@ -125,6 +127,7 @@ export function resetConfigState(): void {
   loadRequestId++
   clearSavedTimer()
   config.value = null
+  configDirty.value = false
   configLoading.value = false
   configSaving.value = false
   configError.value = ''
@@ -136,6 +139,7 @@ export function resetConfigState(): void {
 export function useConfigStore() {
   return {
     config,
+    configDirty,
     configLoading,
     configSaving,
     configError,

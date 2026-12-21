@@ -5,9 +5,29 @@ export type TaskStatus =
   | 'failed'
   | 'skipped'
 
+export interface SpeedSample {
+  ts: number
+  bps: number
+}
+
+export interface ChatCounts {
+  total: number
+  running: number
+  idle: number
+  stopped: number
+  completed: number
+}
+
+export interface BotCounts {
+  ready: boolean
+  active_count: number
+  listen_count: number
+}
+
 export interface Task {
   id: string
   chat_id: string
+  chat_title?: string
   message_id: number | string
   task_id?: number | null
   file_name: string
@@ -26,6 +46,7 @@ export interface Summary {
   version: string
   state: 'running' | 'paused'
   speed_bps: number
+  speed_history?: SpeedSample[]
   active_count: number
   completed_count: number
   failed_count: number
@@ -33,6 +54,8 @@ export interface Summary {
   total_downloaded_bytes: number
   active_total_bytes: number
   active_downloaded_bytes: number
+  chat_counts?: ChatCounts
+  bot_counts?: BotCounts
   updated_at: number
 }
 

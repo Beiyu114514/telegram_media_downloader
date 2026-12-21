@@ -2,11 +2,16 @@
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import {
   CircleCheck,
+  Download,
+  Filter,
+  FolderCog,
+  Gauge,
   LoaderCircle,
   Lock,
   RefreshCw,
   RotateCcw,
   Save,
+  Shield,
   TriangleExclamationPoint,
 } from '@lucide/vue'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -21,11 +26,17 @@ import { t } from '../i18n'
 import { useConfigStore } from '../stores/config'
 import type { ConfigValues } from '../types/config'
 import ConfigSection from './ConfigSection.vue'
+import NamingPreview from './NamingPreview.vue'
 import OrderedOptions from './OrderedOptions.vue'
 import ToggleField from './ToggleField.vue'
 
+type ConfigTab = 'storage' | 'download' | 'filter' | 'performance' | 'readonly'
+
+const activeTab = ref<ConfigTab>('storage')
+
 const {
   config,
+  configDirty,
   configLoading,
   configSaving,
   configError,
@@ -106,6 +117,14 @@ onMounted(() => {
   resetConfigFeedback()
   void loadConfig()
 })
+
+const sectionTabs = computed(() => [
+  { id: 'storage' as ConfigTab, label: t('config.section_storage'), icon: FolderCog },
+  { id: 'download' as ConfigTab, label: t('config.section_download'), icon: Download },
+  { id: 'filter' as ConfigTab, label: t('config.section_filter'), icon: Filter },
+  { id: 'performance' as ConfigTab, label: t('config.section_performance'), icon: Gauge },
+  { id: 'readonly' as ConfigTab, label: t('config.section_readonly'), icon: Shield },
+])
 
 const mediaOptions = computed(() => {
   const configured = config.value?.options.media_types ?? []
@@ -208,12 +227,48 @@ function fieldError(field: string): string {
   return validationErrors.value[field] || configFieldErrors[field] || ''
 }
 
+const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
+  const base = config.value?.values
+  if (!base) {
+    return { storage: false, download: false, filter: false, performance: false, readonly: false }
+  }
+  return {
+    storage:
+      form.save_path !== base.save_path ||
+      form.date_format !== base.date_format ||
+      form.file_name_prefix_split !== base.file_name_prefix_split ||
+      JSON.stringify(form.file_path_prefix) !== JSON.stringify(base.file_path_prefix) ||
+      JSON.stringify(form.file_name_prefix) !== JSON.stringify(base.file_name_prefix),
+    download:
+      form.hide_file_name !== base.hide_file_name ||
+      form.enable_download_txt !== base.enable_download_txt ||
+      JSON.stringify(form.media_types) !== JSON.stringify(base.media_types),
+    filter:
+      JSON.stringify(splitLines(filterText.value)) !==
+        JSON.stringify(base.filter_advertisement_list) ||
+      JSON.stringify(splitLines(replaceText.value)) !==
+        JSON.stringify(base.replace_advertisement_list),
+    performance:
+      form.max_download_task !== base.max_download_task ||
+      form.max_concurrent_chats !== base.max_concurrent_chats,
+    readonly: false,
+  }
+})
+
 const hasValidationErrors = computed(
   () => Object.keys(validationErrors.value).length > 0,
 )
 const dirty = computed(() => !!config.value && serialize() !== baseline.value)
 const canSave = computed(
   () => dirty.value && !hasValidationErrors.value && !configSaving.value,
+)
+
+watch(
+  dirty,
+  (value) => {
+    configDirty.value = value
+  },
+  { immediate: true },
 )
 
 function onMediaToggle(value: string, checked: boolean): void {
@@ -272,8 +327,8 @@ async function submit(): Promise<void> {
   <div class="flex flex-col gap-6 pb-3">
     <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
       <div class="space-y-1">
-        <h1 class="text-2xl font-semibold tracking-tight">{{ t('config.title') }}</h1>
-        <p class="text-sm text-muted-foreground">{{ t('config.subtitle') }}</p>
+        <h1 class="text-2xl font-semibold text-balance">{{ t('config.title') }}</h1>
+        <p class="text-sm text-muted-foreground text-pretty">{{ t('config.subtitle') }}</p>
       </div>
       <Button
         v-if="config"
@@ -324,10 +379,49 @@ async function submit(): Promise<void> {
     </Card>
 
     <template v-else>
+      <!-- Section Tabs -->
+      <div
+        class="flex w-full gap-1 overflow-x-auto rounded-lg bg-muted p-1"
+        role="tablist"
+        :aria-label="t('config.title')"
+      >
+        <button
+          v-for="tab in sectionTabs"
+          :key="tab.id"
+          type="button"
+          role="tab"
+          :aria-selected="activeTab === tab.id"
+          class="relative flex shrink-0 items-center gap-1.5 rounded-md px-3 py-1.5 text-sm font-medium transition-colors"
+          :class="
+            activeTab === tab.id
+              ? 'bg-background text-foreground shadow-sm'
+              : 'text-muted-foreground hover:text-foreground'
+          "
+          @click="activeTab = tab.id"
+        >
+          <component :is="tab.icon" class="size-4" />
+          <span>{{ tab.label }}</span>
+          <span
+            v-if="dirtyByTab[tab.id]"
+            class="size-1.5 rounded-full bg-amber-500"
+            aria-hidden="true"
+          />
+        </button>
+      </div>
+
       <ConfigSection
+        v-show="activeTab === 'storage'"
         :title="t('config.section_storage')"
         :description="t('config.section_storage_desc')"
       >
+        <NamingPreview
+          :save-path="form.save_path"
+          :file-path-prefix="form.file_path_prefix"
+          :file-name-prefix="form.file_name_prefix"
+          :file-name-prefix-split="form.file_name_prefix_split"
+          :date-format="form.date_format"
+        />
+
         <div class="grid gap-2">
           <Label for="config-save-path">{{ t('config.save_path') }}</Label>
           <Input
@@ -348,30 +442,32 @@ async function submit(): Promise<void> {
           </p>
         </div>
 
-        <div class="grid gap-2">
-          <Label>{{ t('config.file_path_prefix') }}</Label>
-          <OrderedOptions
-            :model-value="form.file_path_prefix"
-            :options="pathPrefixOptions"
-            :error="fieldError('file_path_prefix')"
-            @update:model-value="updateList('file_path_prefix', $event)"
-          />
-          <p v-if="!fieldError('file_path_prefix')" class="text-xs text-muted-foreground">
-            {{ t('config.file_path_prefix_hint') }}
-          </p>
-        </div>
+        <div class="grid gap-5 lg:grid-cols-2">
+          <div class="grid gap-2">
+            <Label>{{ t('config.file_path_prefix') }}</Label>
+            <OrderedOptions
+              :model-value="form.file_path_prefix"
+              :options="pathPrefixOptions"
+              :error="fieldError('file_path_prefix')"
+              @update:model-value="updateList('file_path_prefix', $event)"
+            />
+            <p v-if="!fieldError('file_path_prefix')" class="text-xs text-muted-foreground">
+              {{ t('config.file_path_prefix_hint') }}
+            </p>
+          </div>
 
-        <div class="grid gap-2">
-          <Label>{{ t('config.file_name_prefix') }}</Label>
-          <OrderedOptions
-            :model-value="form.file_name_prefix"
-            :options="namePrefixOptions"
-            :error="fieldError('file_name_prefix')"
-            @update:model-value="updateList('file_name_prefix', $event)"
-          />
-          <p v-if="!fieldError('file_name_prefix')" class="text-xs text-muted-foreground">
-            {{ t('config.file_name_prefix_hint') }}
-          </p>
+          <div class="grid gap-2">
+            <Label>{{ t('config.file_name_prefix') }}</Label>
+            <OrderedOptions
+              :model-value="form.file_name_prefix"
+              :options="namePrefixOptions"
+              :error="fieldError('file_name_prefix')"
+              @update:model-value="updateList('file_name_prefix', $event)"
+            />
+            <p v-if="!fieldError('file_name_prefix')" class="text-xs text-muted-foreground">
+              {{ t('config.file_name_prefix_hint') }}
+            </p>
+          </div>
         </div>
 
         <div class="grid gap-5 md:grid-cols-2">
@@ -420,6 +516,7 @@ async function submit(): Promise<void> {
       </ConfigSection>
 
       <ConfigSection
+        v-show="activeTab === 'download'"
         :title="t('config.section_download')"
         :description="t('config.section_download_desc')"
       >
@@ -478,6 +575,7 @@ async function submit(): Promise<void> {
       </ConfigSection>
 
       <ConfigSection
+        v-show="activeTab === 'filter'"
         :title="t('config.section_filter')"
         :description="t('config.section_filter_desc')"
       >
@@ -489,9 +587,9 @@ async function submit(): Promise<void> {
             <Textarea
               id="config-filter-ads"
               v-model="filterText"
-              class="min-h-[120px] font-mono text-xs"
+              class="min-h-[160px] font-mono text-xs"
               :aria-invalid="!!fieldError('filter_advertisement_list') || undefined"
-              rows="5"
+              rows="7"
               spellcheck="false"
               @input="clearFieldError('filter_advertisement_list')"
             />
@@ -510,9 +608,9 @@ async function submit(): Promise<void> {
             <Textarea
               id="config-replace-ads"
               v-model="replaceText"
-              class="min-h-[120px] font-mono text-xs"
+              class="min-h-[160px] font-mono text-xs"
               :aria-invalid="!!fieldError('replace_advertisement_list') || undefined"
-              rows="5"
+              rows="7"
               spellcheck="false"
               @input="clearFieldError('replace_advertisement_list')"
             />
@@ -527,6 +625,7 @@ async function submit(): Promise<void> {
       </ConfigSection>
 
       <ConfigSection
+        v-show="activeTab === 'performance'"
         :title="t('config.section_performance')"
         :description="t('config.section_performance_desc')"
       >
@@ -586,12 +685,13 @@ async function submit(): Promise<void> {
       </ConfigSection>
 
       <ConfigSection
+        v-show="activeTab === 'readonly'"
         :title="t('config.section_readonly')"
         :description="t('config.section_readonly_desc')"
       >
         <div class="grid gap-5 md:grid-cols-2">
           <div class="space-y-2">
-            <h3 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+            <h3 class="text-xs font-medium uppercase text-muted-foreground">
               {{ t('config.secrets') }}
             </h3>
             <div class="divide-y rounded-lg border text-sm">
@@ -627,7 +727,7 @@ async function submit(): Promise<void> {
           </div>
 
           <div class="space-y-2">
-            <h3 class="text-xs font-medium uppercase tracking-wide text-muted-foreground">
+            <h3 class="text-xs font-medium uppercase text-muted-foreground">
               {{ t('config.runtime') }}
             </h3>
             <div class="divide-y rounded-lg border text-sm">
@@ -645,7 +745,7 @@ async function submit(): Promise<void> {
         <p class="text-xs text-muted-foreground">{{ t('config.readonly_note') }}</p>
       </ConfigSection>
 
-      <Card class="sticky bottom-3 z-10 gap-3 px-4 py-3 shadow-lg sm:flex-row sm:items-center sm:justify-between">
+      <Card class="sticky bottom-20 z-10 gap-3 px-4 py-3 shadow-lg sm:flex-row sm:items-center sm:justify-between lg:bottom-4">
         <div class="text-sm">
           <span
             v-if="dirty"
@@ -660,6 +760,9 @@ async function submit(): Promise<void> {
           >
             <CircleCheck class="size-4" />
             {{ restartRequired ? t('config.restart_notice') : t('config.saved') }}
+          </span>
+          <span v-else class="text-xs text-muted-foreground">
+            {{ t('config.clean') }}
           </span>
         </div>
         <div class="flex items-center justify-end gap-2">

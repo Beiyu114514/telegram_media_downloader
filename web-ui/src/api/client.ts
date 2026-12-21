@@ -1,3 +1,11 @@
+import type { BotStatusResponse } from '../types/bot'
+import type {
+  ChatCreateResponse,
+  ChatDeleteResponse,
+  ChatMutationResponse,
+  ChatPayload,
+  ChatsResponse,
+} from '../types/chat'
 import type {
   ConfigResponse,
   ConfigUpdateResponse,
@@ -123,6 +131,7 @@ async function request<T>(
 export interface DownloadQuery {
   tab?: 'active' | 'done' | 'all'
   q?: string
+  status?: string
   page?: number
   page_size?: number
   sort?: string
@@ -156,6 +165,7 @@ export function getDownloads(params: DownloadQuery): Promise<TaskListResponse> {
   const search = new URLSearchParams()
   if (params.tab) search.set('tab', params.tab)
   if (params.q) search.set('q', params.q)
+  if (params.status) search.set('status', params.status)
   if (params.page) search.set('page', String(params.page))
   if (params.page_size) search.set('page_size', String(params.page_size))
   if (params.sort) search.set('sort', params.sort)
@@ -184,4 +194,98 @@ export function updateConfig(
     method: 'PATCH',
     body: JSON.stringify({ values }),
   })
+}
+
+export function getChats(): Promise<ChatsResponse> {
+  return request<ChatsResponse>('/api/v1/chats')
+}
+
+export function createChat(payload: ChatPayload): Promise<ChatCreateResponse> {
+  return request<ChatCreateResponse>('/api/v1/chats', {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function updateChat(
+  key: string,
+  payload: ChatPayload,
+): Promise<ChatMutationResponse> {
+  return request<ChatMutationResponse>(`/api/v1/chats/${encodeURIComponent(key)}`, {
+    method: 'PATCH',
+    body: JSON.stringify(payload),
+  })
+}
+
+export function deleteChat(key: string): Promise<ChatDeleteResponse> {
+  return request<ChatDeleteResponse>(`/api/v1/chats/${encodeURIComponent(key)}`, {
+    method: 'DELETE',
+  })
+}
+
+export function startChat(key: string): Promise<ChatMutationResponse> {
+  return request<ChatMutationResponse>(
+    `/api/v1/chats/${encodeURIComponent(key)}/start`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  )
+}
+
+export function stopChat(key: string): Promise<ChatMutationResponse> {
+  return request<ChatMutationResponse>(
+    `/api/v1/chats/${encodeURIComponent(key)}/stop`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  )
+}
+
+export function cancelDownload(taskId: string): Promise<Summary> {
+  return request<Summary>(`/api/v1/downloads/${encodeURIComponent(taskId)}/cancel`, {
+    method: 'POST',
+    body: JSON.stringify({}),
+  })
+}
+
+export function clearDoneDownloads(): Promise<{ cleared: number; summary: Summary }> {
+  return request<{ cleared: number; summary: Summary }>(
+    '/api/v1/downloads/clear-done',
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  )
+}
+
+export function getBotStatus(): Promise<BotStatusResponse> {
+  return request<BotStatusResponse>('/api/v1/bot')
+}
+
+export function updateBotFilter(downloadFilter: string): Promise<BotStatusResponse> {
+  return request<BotStatusResponse>('/api/v1/bot/filter', {
+    method: 'PATCH',
+    body: JSON.stringify({ download_filter: downloadFilter }),
+  })
+}
+
+export function stopBotTask(taskId: string | number): Promise<BotStatusResponse> {
+  return request<BotStatusResponse>(
+    `/api/v1/bot/tasks/${encodeURIComponent(String(taskId))}/stop`,
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  )
+}
+
+export function stopBotListenRule(chatId: string): Promise<BotStatusResponse> {
+  return request<BotStatusResponse>(
+    `/api/v1/bot/listen/${encodeURIComponent(chatId)}`,
+    {
+      method: 'DELETE',
+    },
+  )
 }
