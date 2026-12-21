@@ -11,7 +11,7 @@ from module import bot_ui
 from module.app import TaskType
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import _t
-from module.pyrogram_extension import parse_link
+from module.pyrogram_extension import parse_link, resolve_chat
 from utils.format import replace_date_time
 
 # pylint: disable=C0301, R0911, R0912, R0913, R0914, R0915, W0212
@@ -105,7 +105,14 @@ async def resolve_latest_range(
     latest_id = 0
     chat_id, _, _ = await parse_link(deps.bot.client, chat_id_or_link)
     if chat_id:
-        async for msg in get_chat_history_v2(deps.bot.client, chat_id, limit=1):  # type: ignore
+        resolved_id = chat_id
+        try:
+            entity = await resolve_chat(deps.bot.client, chat_id)
+            if getattr(entity, "id", None) is not None:
+                resolved_id = entity.id
+        except Exception:  # pylint: disable=broad-except
+            pass
+        async for msg in get_chat_history_v2(deps.bot.client, resolved_id, limit=1):  # type: ignore
             latest_id = int(getattr(msg, "id", 0) or 0)
             break
     if latest_id <= 0:

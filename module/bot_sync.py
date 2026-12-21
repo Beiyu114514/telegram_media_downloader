@@ -17,7 +17,7 @@ from module.download_stat import DownloadState, get_download_snapshot
 from module.language import _t
 from module.media_filter import MEDIA_TYPE_PRESETS
 from module.message_source import normalize_hashtags, parse_date_to_epoch
-from module.pyrogram_extension import parse_link
+from module.pyrogram_extension import parse_link, resolve_chat
 from utils.format import format_byte
 
 dm_intake = DMIntakeManager()
@@ -175,7 +175,7 @@ async def handle_pull_command(  # pylint: disable=too-many-locals,too-many-state
         return
 
     try:
-        entity = await bot_inst.client.get_chat(chat_id)
+        entity = await resolve_chat(bot_inst.client, chat_id)
         title = bot_ui.chat_display_name(entity, chat_id)
         resolved_chat_id = str(entity.id)
     except Exception:
@@ -373,6 +373,11 @@ async def handle_sub_command(  # pylint: disable=too-many-locals,too-many-statem
         if not chat_id:
             await client.send_message(user_id, _t("Invalid chat link"))
             return
+        try:
+            src_entity = await resolve_chat(bot_inst.client, chat_id)
+            chat_id = src_entity.id
+        except Exception:
+            pass
         schedule: dict[str, Any]
         if cron_or_interval.endswith("m") and cron_or_interval[:-1].isdigit():
             schedule = {
@@ -398,6 +403,11 @@ async def handle_sub_command(  # pylint: disable=too-many-locals,too-many-statem
             if not dst_id:
                 await client.send_message(user_id, _t("Invalid chat link"))
                 return
+            try:
+                dst_entity = await resolve_chat(bot_inst.client, dst_id)
+                dst_id = dst_entity.id
+            except Exception:
+                pass
         presets, bad_presets = _parse_type_presets(flags.get("type"))
         if bad_presets:
             await client.send_message(

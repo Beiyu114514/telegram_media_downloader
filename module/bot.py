@@ -42,6 +42,7 @@ from module.pyrogram_extension import (
     proc_cache_forward,
     report_bot_forward_status,
     report_bot_status,
+    resolve_chat,
     retry,
     set_meta_data,
     upload_telegram_chat_message,
@@ -759,23 +760,26 @@ async def _send_link_info(
         )
         return
 
-    entity = await _bot.client.get_chat(chat_id) if chat_id else None
+    entity = await resolve_chat(_bot.client, chat_id) if chat_id else None
     if not entity:
         await _edit_or_send(
             client, target_chat_id, html.escape(fallback_msg), query=query
         )
         return
 
-    title = bot_ui.chat_display_name(entity, chat_id)
+    resolved_chat_id = entity.id
+    title = bot_ui.chat_display_name(entity, resolved_chat_id)
     meta_items = None
     if message_id:
-        _message = await retry(_bot.client.get_messages, args=(chat_id, message_id))
+        _message = await retry(
+            _bot.client.get_messages, args=(resolved_chat_id, message_id)
+        )
         if _message:
             meta_data = MetaData()
             set_meta_data(meta_data, _message)
             meta_items = meta_data.data()
 
-    token = _bot.store_link_context(link, chat_id, message_id, topic_id, title)
+    token = _bot.store_link_context(link, resolved_chat_id, message_id, topic_id, title)
     card_text, keyboard = bot_ui.build_link_info_payload(
         entity=entity,
         chat_id=chat_id,
@@ -920,7 +924,7 @@ async def download_from_link(client: pyrogram.Client, message: pyrogram.types.Me
         )
         return
 
-    entity = await _bot.client.get_chat(chat_id) if chat_id else None
+    entity = await resolve_chat(_bot.client, chat_id) if chat_id else None
     if not entity:
         await client.send_message(
             user_id, msg, parse_mode=pyrogram.enums.ParseMode.HTML
@@ -987,7 +991,7 @@ async def _start_range_download(
 
     try:
         chat_id, _, _ = await parse_link(_bot.client, url)
-        entity = await _bot.client.get_chat(chat_id) if chat_id else None
+        entity = await resolve_chat(_bot.client, chat_id) if chat_id else None
         if not entity:
             await client.send_message(
                 user_id,
@@ -1131,8 +1135,8 @@ async def get_forward_task_node(
         return None
 
     try:
-        src_chat = await _bot.client.get_chat(src_chat_id)
-        dst_chat = await _bot.client.get_chat(dst_chat_id)
+        src_chat = await resolve_chat(_bot.client, src_chat_id)
+        dst_chat = await resolve_chat(_bot.client, dst_chat_id)
     except Exception as e:
         await client.send_message(
             user_id,

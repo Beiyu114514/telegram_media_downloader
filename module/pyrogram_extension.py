@@ -1687,13 +1687,36 @@ def set_meta_data(
     )
 
 
+_PEER_FALLBACK_ERRORS = (
+    ValueError,
+    KeyError,
+    pyrogram.errors.PeerIdInvalid,
+    pyrogram.errors.ChannelInvalid,
+    pyrogram.errors.UsernameInvalid,
+    pyrogram.errors.UsernameNotOccupied,
+)
+
+
+async def resolve_chat(client: pyrogram.Client, chat_id: Any):
+    """Resolve a Telegram chat, retrying raw positive channel/supergroup IDs with ``-100``."""
+    try:
+        return await client.get_chat(chat_id)
+    except _PEER_FALLBACK_ERRORS as first_exc:
+        if isinstance(chat_id, int) and not isinstance(chat_id, bool) and chat_id > 0:
+            try:
+                return await client.get_chat(int(f"-100{chat_id}"))
+            except Exception:
+                pass
+        raise first_exc
+
+
 async def parse_link(client: pyrogram.Client, link_str: str):
     """Parse link"""
     link = extract_info_from_link(link_str)
     if link.comment_id:
         if link.group_id is None:
             return None, None, link.topic_id
-        chat = await client.get_chat(link.group_id)
+        chat = await resolve_chat(client, link.group_id)
         linked_chat = getattr(chat, "linked_chat", None)
         if chat and linked_chat:
             return linked_chat.id, link.comment_id, link.topic_id

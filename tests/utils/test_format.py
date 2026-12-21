@@ -153,6 +153,13 @@ class FormatTestCase(unittest.TestCase):
                 "https://t.me/c/1492447836/251015/251021",
                 Link(group_id=-1001492447836, topic_id=251015, post_id=251021),
             ),
+            ("2305214820", Link(group_id=2305214820)),
+            (" -1002305214820 ", Link(group_id=-1002305214820)),
+            ("-123456", Link(group_id=-123456)),
+            ("0", Link(group_id=None)),
+            ("@example_channel", Link(group_id="example_channel")),
+            ("t.me/c/2305214820/42", Link(group_id=-1002305214820, post_id=42)),
+            ("ME", Link(group_id="me")),
         ]
 
         for link, expected in test_cases:

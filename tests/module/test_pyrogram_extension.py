@@ -1274,6 +1274,34 @@ class StatusAndUtilityTestCase(unittest.TestCase):
         ):
             self.assertEqual(_run(pe.parse_link(client, "link")), (1, 4, 3))
 
+    def test_resolve_chat_retries_raw_positive_id_with_channel_prefix(self):
+        channel = SimpleNamespace(id=-1002305214820, title="Private Channel")
+        client = mock.Mock()
+        client.get_chat = mock.AsyncMock(
+            side_effect=[pe.pyrogram.errors.PeerIdInvalid(), channel]
+        )
+        resolved = _run(pe.resolve_chat(client, 2305214820))
+        self.assertIs(resolved, channel)
+        self.assertEqual(
+            [c.args[0] for c in client.get_chat.call_args_list],
+            [2305214820, -1002305214820],
+        )
+
+        # Does not mask FloodWait with a second lookup
+        fw_client = mock.Mock()
+        fw_client.get_chat = mock.AsyncMock(side_effect=pe.pyrogram.errors.FloodWait(5))
+        with self.assertRaises(pe.pyrogram.errors.FloodWait):
+            _run(pe.resolve_chat(fw_client, 2305214820))
+        self.assertEqual(fw_client.get_chat.call_count, 1)
+
+        # Re-raises original error if -100 retry also fails
+        miss_client = mock.Mock()
+        miss_client.get_chat = mock.AsyncMock(
+            side_effect=[ValueError("bad user"), ValueError("bad channel")]
+        )
+        with self.assertRaisesRegex(ValueError, "bad user"):
+            _run(pe.resolve_chat(miss_client, 2305214820))
+
     def test_update_cloud_upload_stat(self):
         node = SimpleNamespace(cloud_drive_upload_stat_dict={})
         _run(pe.update_cloud_upload_stat("1", "2", "50", "3", "4", node, 9, "f"))

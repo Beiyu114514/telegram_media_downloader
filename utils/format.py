@@ -241,17 +241,33 @@ def truncate_filename(path: str, limit: int = 230) -> str:
 
 
 _TELEGRAM_HOSTS = {"t.me", "telegram.me", "telegram.dog"}
+_NUMERIC_CHAT_ID_RE = re.compile(r"^-?\d+$")
+_USERNAME_HANDLE_RE = re.compile(r"^@[A-Za-z][A-Za-z0-9_]{2,63}$")
+_BARE_TELEGRAM_LINK_RE = re.compile(
+    r"^(?:t\.me|telegram\.me|telegram\.dog)/", re.IGNORECASE
+)
 
 
 def extract_info_from_link(link: str) -> Link:
-    """Extract info from link"""
+    """Extract info from link, @username, me/self, or numeric chat ID."""
     if not isinstance(link, str):
         return Link()
-    if link in ("me", "self"):
-        return Link(group_id=link)
+    cleaned = link.strip()
+    if not cleaned:
+        return Link()
+    lowered = cleaned.lower()
+    if lowered in ("me", "self"):
+        return Link(group_id=lowered)
+    if _NUMERIC_CHAT_ID_RE.match(cleaned):
+        chat_id = int(cleaned)
+        return Link() if chat_id == 0 else Link(group_id=chat_id)
+    if _USERNAME_HANDLE_RE.match(cleaned):
+        return Link(group_id=cleaned[1:])
+    if _BARE_TELEGRAM_LINK_RE.match(cleaned):
+        cleaned = f"https://{cleaned}"
 
     try:
-        u = urlparse(link)
+        u = urlparse(cleaned)
         host = (u.hostname or "").lower()
         if u.scheme not in ("http", "https") or host not in _TELEGRAM_HOSTS:
             return Link()
