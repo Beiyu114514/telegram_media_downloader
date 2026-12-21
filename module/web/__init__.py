@@ -17,9 +17,9 @@ from module.web.auth import (
     WEB_HOST_KEY,
     is_allowed_host,
     is_loopback_host,
-    login_manager as _login_manager,
-    revoke_all_sessions,
 )
+from module.web.auth import login_manager as _login_manager
+from module.web.auth import revoke_all_sessions
 
 # Keep Werkzeug warnings/errors visible while suppressing noisy access logs.
 logging.getLogger("werkzeug").setLevel(logging.WARNING)
@@ -46,15 +46,20 @@ _flask_app.register_blueprint(events.events_bp)
 
 @_flask_app.before_request
 def _check_host_header():
+    """Reject unexpected Host headers outside test mode."""
     if _flask_app.config.get("TESTING"):
         return None
     if not is_allowed_host():
-        return jsonify({"error": "invalid_host", "message": "host header rejected"}), 400
+        return (
+            jsonify({"error": "invalid_host", "message": "host header rejected"}),
+            400,
+        )
     return None
 
 
 @_flask_app.after_request
 def _apply_security_headers(response):
+    """Attach standard security headers to every HTTP response."""
     response.headers.setdefault("X-Content-Type-Options", "nosniff")
     response.headers.setdefault("X-Frame-Options", "DENY")
     response.headers.setdefault("Referrer-Policy", "no-referrer")
@@ -107,7 +112,8 @@ def run_web_server(app: Application):
 
     if debug and not is_loopback_host(host):
         logger.warning(
-            f"Refusing to enable Flask interactive debugger on non-loopback host {host}; disabling debug mode."
+            f"Refusing to enable Flask interactive debugger on non-loopback host "
+            f"{host}; disabling debug mode."
         )
         debug = False
 
@@ -135,7 +141,9 @@ def init_web(app: Application):
     """Configure auth and start the web server thread once."""
     global _server_started  # pylint: disable=global-statement
     raw_secret = app.web_login_secret
-    login_secret = raw_secret if isinstance(raw_secret, str) and raw_secret.strip() else ""
+    login_secret = (
+        raw_secret if isinstance(raw_secret, str) and raw_secret.strip() else ""
+    )
 
     with _init_lock:
         old_secret = _flask_app.config.get(LOGIN_SECRET_KEY, "")
@@ -152,8 +160,9 @@ def init_web(app: Application):
         )
 
         if not login_secret and not is_loopback_host(_flask_app.config[WEB_HOST_KEY]):
+            web_host = _flask_app.config[WEB_HOST_KEY]
             logger.error(
-                f"web_login_secret is empty while web_host={_flask_app.config[WEB_HOST_KEY]}; "
+                f"web_login_secret is empty while web_host={web_host}; "
                 "remote access will be blocked until web_login_secret is configured."
             )
 

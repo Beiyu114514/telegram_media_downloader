@@ -262,6 +262,7 @@ class BotCommandsTestCase(_BotTestBase):
         _run(bot_module.add_filter(client, message))
         self.assertEqual(client.send_message.await_count, 3)
 
+
 class DirectDownloadTestCase(_BotTestBase):
     def test_direct_download_and_forward_media(self):
         bot_module._bot.bot = mock.Mock()

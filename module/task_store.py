@@ -415,6 +415,7 @@ def mark_downloading(
         return _copy(record)
 
 
+# pylint: disable=too-many-arguments
 def mark_finished(
     chat_id: Any,
     message_id: Any,

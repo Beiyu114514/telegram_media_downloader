@@ -1,5 +1,7 @@
 """Meta data for download filter"""
 
+from typing import Any, Optional
+
 
 class ReString:
     """for re match"""
@@ -47,35 +49,35 @@ class MetaData:
 
     def __init__(
         self,
-        message_date: str = None,
-        message_id: int = None,
-        message_caption: str = None,
-        media_file_size: int = None,
-        media_width: int = None,
-        media_height: int = None,
-        media_file_name: str = None,
-        media_duration: int = None,
-        media_type: str = None,
-        file_extension: str = None,
-        sender_id: int = None,
-        sender_name: str = None,
-        reply_to_message_id: int = None,
-        message_thread_id: int = None,
+        message_date: Optional[str] = None,
+        message_id: Optional[int] = None,
+        message_caption: Optional[str] = None,
+        media_file_size: Optional[int] = None,
+        media_width: Optional[int] = None,
+        media_height: Optional[int] = None,
+        media_file_name: Optional[str] = None,
+        media_duration: Optional[int] = None,
+        media_type: Optional[str] = None,
+        file_extension: Optional[str] = None,
+        sender_id: Optional[int] = None,
+        sender_name: Optional[str] = None,
+        reply_to_message_id: Optional[int] = None,
+        message_thread_id: Optional[int] = None,
     ):
-        self.message_date = message_date
-        self.message_id = message_id
-        self.message_caption = message_caption
-        self.media_file_size = media_file_size
-        self.media_width = media_width
-        self.media_height = media_height
-        self.media_file_name = media_file_name
-        self.media_duration = media_duration
-        self.media_type = media_type
-        self.file_extension = file_extension
-        self.sender_id = sender_id
-        self.sender_name = sender_name
-        self.reply_to_message_id = reply_to_message_id
-        self.message_thread_id = message_thread_id
+        self.message_date: Any = message_date
+        self.message_id: Optional[int] = message_id
+        self.message_caption: Optional[str] = message_caption
+        self.media_file_size: Optional[int] = media_file_size
+        self.media_width: Optional[int] = media_width
+        self.media_height: Optional[int] = media_height
+        self.media_file_name: Optional[str] = media_file_name
+        self.media_duration: Optional[int] = media_duration
+        self.media_type: Optional[str] = media_type
+        self.file_extension: Optional[str] = file_extension
+        self.sender_id: Optional[int] = sender_id
+        self.sender_name: Optional[str] = sender_name
+        self.reply_to_message_id: Optional[int] = reply_to_message_id
+        self.message_thread_id: Optional[int] = message_thread_id
 
     def data(self) -> dict:
         """Meta map"""

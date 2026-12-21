@@ -39,6 +39,7 @@ class User(UserMixin):
 
 
 def _prune_sessions_locked(now: float) -> None:
+    """Remove expired sessions while holding ``_session_lock``."""
     expired = [sid for sid, exp in _active_sessions.items() if exp <= now]
     for sid in expired:
         _active_sessions.pop(sid, None)
@@ -121,7 +122,9 @@ def is_allowed_host() -> bool:
     if not hostname:
         return False
 
-    configured_host = str(current_app.config.get(WEB_HOST_KEY, "") or "").strip().lower()
+    configured_host = (
+        str(current_app.config.get(WEB_HOST_KEY, "") or "").strip().lower()
+    )
     if hostname in ("127.0.0.1", "localhost", "::1"):
         return True
     if configured_host and configured_host not in ("0.0.0.0", "::"):

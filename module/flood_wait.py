@@ -13,7 +13,7 @@ import contextvars
 import math
 import threading
 import time
-from typing import Optional
+from typing import Any, Optional
 
 from loguru import logger
 
@@ -31,7 +31,8 @@ _waited_cooldown: contextvars.ContextVar[float] = contextvars.ContextVar(
 )
 
 
-def _safe_float(raw: object, default: float = 0.0) -> float:
+def _safe_float(raw: Any, default: float = 0.0) -> float:
+    """Convert raw input to a finite float, falling back to default."""
     try:
         value = float(raw or 0)
     except (TypeError, ValueError):

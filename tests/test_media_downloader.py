@@ -1,4 +1,5 @@
 """Unittest module for media downloader."""
+
 import asyncio
 import os
 import platform

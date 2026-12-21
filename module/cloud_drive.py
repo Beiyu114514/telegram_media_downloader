@@ -1,4 +1,5 @@
 """provide upload cloud drive"""
+
 import asyncio
 import functools
 import importlib
@@ -27,7 +28,9 @@ def _safe_remove(path: str):
         pass
 
 
-def _build_remote_dir(base_remote_dir: str, save_path: str, local_file_path: str) -> str:
+def _build_remote_dir(
+    base_remote_dir: str, save_path: str, local_file_path: str
+) -> str:
     """Compute a normalized POSIX remote directory path without traversal."""
     local_dir = os.path.dirname(os.path.abspath(local_file_path))
     rel_dir = ""
@@ -147,7 +150,9 @@ class CloudDrive:
         stdout, _ = await proc.communicate()
         if proc.returncode != 0:
             detail = (stdout or b"").decode(errors="replace").strip()
-            logger.error(f"rclone mkdir {target} failed (rc={proc.returncode}): {detail}")
+            logger.error(
+                f"rclone mkdir {target} failed (rc={proc.returncode}): {detail}"
+            )
             return False
         return True
 
@@ -210,13 +215,13 @@ class CloudDrive:
             raise
         return zip_file_name
 
-    # pylint: disable = R0914
+    # pylint: disable = R0914,too-many-nested-blocks
     @staticmethod
     async def rclone_upload_file(
         drive_config: CloudDriveConfig,
         save_path: str,
         local_file_path: str,
-        progress_callback: Callable = None,
+        progress_callback: Optional[Callable] = None,
         progress_args: tuple = (),
     ) -> bool:
         """Use Rclone to upload a file without invoking a shell."""
@@ -269,7 +274,7 @@ class CloudDrive:
                             continue
                         logger.debug(f"rclone: {s}")
                         transferred_match = re.search(pattern, s)
-                        if transferred_match and progress_callback:
+                        if transferred_match and progress_callback is not None:
                             func = functools.partial(
                                 progress_callback,
                                 transferred_match.group(1),
@@ -417,5 +422,6 @@ class CloudDrive:
 
 
 def _locked_get(lock: threading.Lock, mapping: dict, key: str):
+    """Read a mapping key while holding the provided lock."""
     with lock:
         return mapping.get(key)

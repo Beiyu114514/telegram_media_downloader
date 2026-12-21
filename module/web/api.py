@@ -53,6 +53,7 @@ def _json_object():
 
 
 def _prune_deque(bucket: Deque[float], cutoff: float) -> None:
+    """Drop timestamps older than or equal to cutoff from the front."""
     while bucket and bucket[0] <= cutoff:
         bucket.popleft()
 
@@ -75,6 +76,7 @@ def _check_login_rate_limit(remote_ip: str) -> int:
 
 
 def _record_login_failure(remote_ip: str) -> None:
+    """Record a failed login attempt for the client IP and global bucket."""
     now = time.monotonic()
     with _rate_lock:
         _ip_failures[remote_ip].append(now)
@@ -82,11 +84,13 @@ def _record_login_failure(remote_ip: str) -> None:
 
 
 def _clear_login_failures(remote_ip: str) -> None:
+    """Clear recorded login failure history for the given client IP."""
     with _rate_lock:
         _ip_failures.pop(remote_ip, None)
 
 
 def _hide_file_name_flag() -> bool:
+    """Return whether file names/paths should be redacted in API responses."""
     application = _application()
     return bool(getattr(application, "hide_file_name", False))
 
@@ -247,7 +251,7 @@ def control():
 
 @api_bp.route("/config", methods=["GET", "PATCH"])
 @login_required
-def config():
+def config():  # pylint: disable=too-many-return-statements
     """Read or update whitelisted download settings."""
     application = _application()
     if application is None:

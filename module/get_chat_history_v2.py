@@ -1,7 +1,7 @@
 """Rewrite pyrogram.get_chat_history"""
 
 from datetime import datetime
-from typing import AsyncGenerator, Union
+from typing import Any, AsyncGenerator, Union, cast
 
 import pyrogram
 from loguru import logger
@@ -40,9 +40,9 @@ async def get_chunk_v2(
         client,
         await client.invoke(
             raw.functions.messages.GetHistory(
-                peer=await client.resolve_peer(chat_id),
+                peer=cast(Any, await client.resolve_peer(chat_id)),
                 offset_id=from_message_id,
-                offset_date=utils.datetime_to_timestamp(from_date),
+                offset_date=utils.datetime_to_timestamp(from_date) or 0,
                 add_offset=offset * (-1 if reverse else 1) - (limit if reverse else 0),
                 limit=limit,
                 max_id=max_id,
@@ -60,7 +60,7 @@ async def get_chunk_v2(
     return messages
 
 
-# pylint: disable = C0301
+# pylint: disable = C0301,too-many-locals
 async def get_chat_history_v2(
     self: pyrogram.Client,
     chat_id: Union[int, str],

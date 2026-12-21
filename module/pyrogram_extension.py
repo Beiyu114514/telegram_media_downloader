@@ -11,7 +11,7 @@ from datetime import datetime
 from functools import wraps
 from io import BytesIO, StringIO
 from mimetypes import MimeTypes
-from typing import Callable, Iterable, List, Optional, Tuple, Union
+from typing import Any, Callable, Iterable, List, Optional, Tuple, Union, cast
 
 import pyrogram
 from loguru import logger
@@ -83,32 +83,37 @@ def get_utf16_length(text: str) -> int:
 
 def get_media_obj(
     message: pyrogram.types.Message,
-    media: str = None,
-    caption: str = None,
-    caption_entities: List[pyrogram.types.MessageEntity] = None,
+    media: Optional[str] = None,
+    caption: Optional[str] = None,
+    caption_entities: Optional[List[pyrogram.types.MessageEntity]] = None,
     parse_mode: Optional[enums.ParseMode] = None,
-) -> Union[
-    types.InputMediaPhoto,
-    types.InputMediaVideo,
-    types.InputMediaAudio,
-    types.InputMediaDocument,
-    types.InputMediaAnimation,
+) -> Optional[
+    Union[
+        types.InputMediaPhoto,
+        types.InputMediaVideo,
+        types.InputMediaAudio,
+        types.InputMediaDocument,
+        types.InputMediaAnimation,
+    ]
 ]:
     """Get media object"""
     media_type = message.media
+    media_arg = cast(str, media)
+    caption_arg = cast(str, caption)
+    entities_arg = cast(Any, caption_entities)
     if media_type == pyrogram.enums.MessageMediaType.PHOTO:
         return types.InputMediaPhoto(
-            media,
-            caption=caption,
-            caption_entities=caption_entities,
+            media_arg,
+            caption=caption_arg,
+            caption_entities=entities_arg,
             parse_mode=parse_mode,
         )
 
     if media_type == pyrogram.enums.MessageMediaType.VIDEO:
         return types.InputMediaVideo(
-            media,
-            caption=caption,
-            caption_entities=caption_entities,
+            media_arg,
+            caption=caption_arg,
+            caption_entities=entities_arg,
             width=message.video.width,
             height=message.video.height,
             duration=message.video.duration,
@@ -120,25 +125,25 @@ def get_media_obj(
         pyrogram.enums.MessageMediaType.VOICE,
     ]:
         return types.InputMediaAudio(
-            media,
-            caption=caption,
-            caption_entities=caption_entities,
+            media_arg,
+            caption=caption_arg,
+            caption_entities=entities_arg,
             parse_mode=parse_mode,
         )
 
     if media_type == pyrogram.enums.MessageMediaType.DOCUMENT:
         return types.InputMediaDocument(
-            media,
-            caption=caption,
-            caption_entities=caption_entities,
+            media_arg,
+            caption=caption_arg,
+            caption_entities=entities_arg,
             parse_mode=parse_mode,
         )
 
     if media_type == pyrogram.enums.MessageMediaType.ANIMATION:
         return types.InputMediaAnimation(
-            media,
-            caption=caption,
-            caption_entities=caption_entities,
+            media_arg,
+            caption=caption_arg,
+            caption_entities=entities_arg,
             parse_mode=parse_mode,
         )
 
@@ -241,9 +246,13 @@ async def download_thumbnail(
     thumbnail_file = None
     if message and getattr(message, "video", None) and message.video.thumbs:
         message = await fetch_message(client, message)
-        if not message or not getattr(message, "video", None) or not message.video.thumbs:
+        if (
+            not message
+            or not getattr(message, "video", None)
+            or not message.video.thumbs
+        ):
             return None
-        thumbnail = message.video.thumbs[0]
+        thumbnail: Optional[types.Thumbnail] = message.video.thumbs[0]
         thumb_dir = os.path.join(temp_path, "thumbnail")
         os.makedirs(thumb_dir, exist_ok=True)
         unique_name = os.path.join(
@@ -256,11 +265,12 @@ async def download_thumbnail(
             try:
                 if not thumbnail:
                     raise ValueError("Missing thumbnail reference")
-                thumbnail_file = await client.download_media(
-                    thumbnail, file_name=unique_name
+                downloaded = await client.download_media(
+                    cast(Any, thumbnail), file_name=unique_name
                 )
-                if not thumbnail_file or not os.path.exists(thumbnail_file):
+                if not isinstance(downloaded, str) or not os.path.exists(downloaded):
                     raise ValueError("Thumbnail download returned no file")
+                thumbnail_file = downloaded
 
                 if os.path.getsize(thumbnail_file) == thumbnail.file_size:
                     break
@@ -288,7 +298,11 @@ async def download_thumbnail(
                     )
                     await asyncio.sleep(2)
                     refetched = await fetch_message(client, message)
-                    if refetched and getattr(refetched, "video", None) and refetched.video.thumbs:
+                    if (
+                        refetched
+                        and getattr(refetched, "video", None)
+                        and refetched.video.thumbs
+                    ):
                         message = refetched
                         thumbnail = refetched.video.thumbs[0]
                     else:
@@ -298,12 +312,12 @@ async def download_thumbnail(
 
 async def upload_telegram_chat(
     client: pyrogram.Client,
-    upload_user: pyrogram.Client,
+    upload_user: Optional[pyrogram.Client],
     app: Application,
     node: TaskNode,
     message: pyrogram.types.Message,
     download_status: DownloadStatus,
-    file_name: str = None,
+    file_name: Optional[str] = None,
 ):
     """Upload telegram chat"""
     # upload telegram
@@ -350,11 +364,11 @@ async def upload_telegram_chat(
 
 async def upload_telegram_chat_message(
     client: pyrogram.Client,
-    upload_user: pyrogram.Client,
+    upload_user: Optional[pyrogram.Client],
     app: Application,
     node: TaskNode,
     message: pyrogram.types.Message,
-    file_name: str = None,
+    file_name: Optional[str] = None,
 ) -> ForwardStatus:
     """See upload telegram_chat"""
     forward_status = ForwardStatus.FailedForward
@@ -427,13 +441,13 @@ async def _upload_signal_message(
                 )
             else:
                 await upload_user.send_video(
-                    upload_telegram_chat_id,
-                    file_name,
+                    cast(Union[int, str], upload_telegram_chat_id),
+                    cast(str, file_name),
                     thumb=thumbnail_file,
                     width=message.video.width,
                     height=message.video.height,
                     duration=message.video.duration,
-                    caption=caption,
+                    caption=caption or "",
                     parse_mode=pyrogram.enums.ParseMode.HTML,
                     progress=update_upload_stat,
                     progress_args=(
@@ -460,9 +474,9 @@ async def _upload_signal_message(
             )
         else:
             await upload_user.send_photo(
-                upload_telegram_chat_id,
-                file_name,
-                caption=caption,
+                cast(Union[int, str], upload_telegram_chat_id),
+                cast(str, file_name),
+                caption=caption or "",
                 progress=update_upload_stat,
                 progress_args=(
                     message.id,
@@ -482,9 +496,9 @@ async def _upload_signal_message(
             )
         else:
             await upload_user.send_document(
-                upload_telegram_chat_id,
-                file_name,
-                caption=caption,
+                cast(Union[int, str], upload_telegram_chat_id),
+                cast(str, file_name),
+                caption=caption or "",
                 progress=update_upload_stat,
                 progress_args=(
                     message.id,
@@ -504,9 +518,9 @@ async def _upload_signal_message(
             )
         else:
             await upload_user.send_voice(
-                upload_telegram_chat_id,
-                file_name,
-                caption=caption,
+                cast(Union[int, str], upload_telegram_chat_id),
+                cast(str, file_name),
+                caption=caption or "",
                 progress=update_upload_stat,
                 progress_args=(
                     message.id,
@@ -525,8 +539,8 @@ async def _upload_signal_message(
             )
         else:
             await upload_user.send_video_note(
-                upload_telegram_chat_id,
-                file_name,
+                cast(Union[int, str], upload_telegram_chat_id),
+                cast(str, file_name),
                 progress=update_upload_stat,
                 progress_args=(
                     message.id,
@@ -546,7 +560,7 @@ async def _upload_signal_message(
             )
         else:
             await upload_user.send_message(
-                upload_telegram_chat_id,
+                cast(Union[int, str], upload_telegram_chat_id),
                 message.text if text is None else text,
                 message_thread_id=node.topic_id,
                 parse_mode=enums.ParseMode.HTML if text is not None else None,
@@ -555,9 +569,9 @@ async def _upload_signal_message(
 
 def truncate_caption(
     text: str,
-    entities: Optional[List[pyrogram.raw.base.MessageEntity]] = None,
+    entities: Optional[List[Any]] = None,
     limit: int = 1024,
-) -> Tuple[str, Optional[List[pyrogram.types.MessageEntity]]]:
+) -> Tuple[str, Optional[List[Any]]]:
     """
     Truncate caption to ensure it doesn't exceed Telegram limits
 
@@ -688,11 +702,11 @@ def convert_message_entity(
         type=entity_type,
         offset=entity.offset,
         length=entity.length,
-        url=getattr(entity, "url", None),
-        user=types.User(id=user_id) if user_id is not None else None,
-        language=getattr(entity, "language", None),
-        custom_emoji_id=getattr(entity, "document_id", None),
-        expandable=getattr(entity, "collapsed", None),
+        url=cast(Any, getattr(entity, "url", None)),
+        user=cast(Any, types.User(id=user_id) if user_id is not None else None),
+        language=cast(Any, getattr(entity, "language", None)),
+        custom_emoji_id=cast(Any, getattr(entity, "document_id", None)),
+        expandable=cast(Any, getattr(entity, "collapsed", None)),
         client=client,
     )
 
@@ -726,11 +740,11 @@ async def convect_caption_entities(client, text):
 
 async def _upload_telegram_chat_message(
     client: pyrogram.Client,
-    upload_user: pyrogram.Client,
+    upload_user: Optional[pyrogram.Client],
     app: Application,
     node: TaskNode,
     message: pyrogram.types.Message,
-    file_name: str = None,
+    file_name: Optional[str] = None,
 ):
     """
     Uploads a Telegram chat message to the destination chat.
@@ -781,9 +795,9 @@ async def _upload_telegram_chat_message(
                     await node.reply_to_message.reply(
                         new_text if new_text is not None else message.text,
                         message_thread_id=node.topic_id,
-                        parse_mode=enums.ParseMode.HTML
-                        if new_text is not None
-                        else None,
+                        parse_mode=(
+                            enums.ParseMode.HTML if new_text is not None else None
+                        ),
                     )
                 elif message.photo:
                     await node.reply_to_message.reply_photo(
@@ -818,14 +832,14 @@ async def _upload_telegram_chat_message(
                     )
                 else:
                     await message.copy(
-                        node.upload_telegram_chat_id,
+                        cast(Union[int, str], node.upload_telegram_chat_id),
                         caption=caption,
                         parse_mode=enums.ParseMode.HTML,
                     )
         else:
             await _upload_signal_message(
                 client,
-                upload_user,
+                cast(pyrogram.Client, upload_user),
                 app,
                 node,
                 node.upload_telegram_chat_id,
@@ -844,7 +858,7 @@ async def _upload_telegram_chat_message(
 # pylint: disable=R0912
 async def forward_multi_media(
     client: pyrogram.Client,
-    _: pyrogram.Client,
+    _: Optional[pyrogram.Client],
     app: Application,
     node: TaskNode,
     message: pyrogram.types.Message,
@@ -906,11 +920,17 @@ async def forward_multi_media(
                     if app.hide_file_name
                     else file_name
                 )
-                media_obj.thumb = (
-                    await download_thumbnail(client, app.temp_save_path, message)
-                    if message.video
-                    else None
-                )
+                if not isinstance(media_obj, types.InputMediaPhoto):
+                    media_obj.thumb = cast(
+                        Any,
+                        (
+                            await download_thumbnail(
+                                client, app.temp_save_path, message
+                            )
+                            if message.video
+                            else None
+                        ),
+                    )
 
             _media = await cache_media(
                 client,
@@ -928,7 +948,12 @@ async def forward_multi_media(
         except Exception as e:
             logger.exception(f"{e}")
         finally:
-            if file_name and message.video and media_obj.thumb:
+            if (
+                file_name
+                and message.video
+                and not isinstance(media_obj, types.InputMediaPhoto)
+                and media_obj.thumb
+            ):
                 try:
                     os.remove(str(media_obj.thumb))
                 except FileNotFoundError:
@@ -1247,7 +1272,7 @@ async def _report_bot_status(
         if new_msg_str != node.last_edit_msg:
             node.last_edit_msg = new_msg_str
             await client.edit_message_text(
-                node.from_user_id,
+                cast(Union[int, str], node.from_user_id),
                 node.reply_message_id,
                 new_msg_str,
                 parse_mode=pyrogram.enums.ParseMode.MARKDOWN,
@@ -1390,7 +1415,9 @@ async def check_user_permission(
 
 
 def set_meta_data(
-    meta_data: MetaData, message: pyrogram.types.Message, caption: str = None
+    meta_data: MetaData,
+    message: pyrogram.types.Message,
+    caption: Optional[str] = None,
 ):
     """Get all meta data"""
     # message
@@ -1405,7 +1432,9 @@ def set_meta_data(
     meta_data.sender_id = from_user.id if from_user else 0
     meta_data.sender_name = (from_user.username if from_user else "") or ""
     reply_msg_id = getattr(message, "reply_to_message_id", None)
-    meta_data.reply_to_message_id = 1 if reply_msg_id is None else reply_msg_id  # 1 for General
+    meta_data.reply_to_message_id = (
+        1 if reply_msg_id is None else reply_msg_id
+    )  # 1 for General
 
     meta_data.message_thread_id = getattr(message, "message_thread_id", 1)
     # media
@@ -1430,9 +1459,12 @@ async def parse_link(client: pyrogram.Client, link_str: str):
     """Parse link"""
     link = extract_info_from_link(link_str)
     if link.comment_id:
+        if link.group_id is None:
+            return None, None, link.topic_id
         chat = await client.get_chat(link.group_id)
-        if chat and getattr(chat, "linked_chat", None):
-            return chat.linked_chat.id, link.comment_id, link.topic_id
+        linked_chat = getattr(chat, "linked_chat", None)
+        if chat and linked_chat:
+            return linked_chat.id, link.comment_id, link.topic_id
         return None, None, link.topic_id
 
     return link.group_id, link.post_id, link.topic_id
@@ -1621,13 +1653,13 @@ async def forward_messages(
     chat_id: Union[int, str, None],
     from_chat_id: Union[int, str],
     message_ids: Union[int, Iterable[int]],
-    disable_notification: bool = None,
-    schedule_date: datetime = None,
-    protect_content: bool = None,
-    drop_author: bool = None,
-    topic_id: int = None,
-    caption: str = None,
-    caption_entities: List[pyrogram.types.MessageEntity] = None,
+    disable_notification: Optional[bool] = None,
+    schedule_date: Optional[datetime] = None,
+    protect_content: Optional[bool] = None,
+    drop_author: Optional[bool] = None,
+    topic_id: Optional[int] = None,
+    caption: Optional[str] = None,
+    caption_entities: Optional[List[pyrogram.types.MessageEntity]] = None,
 ) -> Union["types.Message", List["types.Message"]]:
     """Forward messages of any kind."""
 
@@ -1636,8 +1668,8 @@ async def forward_messages(
 
     r = await client.invoke(
         pyrogram.raw.functions.messages.ForwardMessages(
-            to_peer=await client.resolve_peer(chat_id),
-            from_peer=await client.resolve_peer(from_chat_id),
+            to_peer=cast(Any, await client.resolve_peer(cast(Any, chat_id))),
+            from_peer=cast(Any, await client.resolve_peer(from_chat_id)),
             id=message_ids,
             silent=disable_notification or None,
             random_id=[client.rnd_id() for _ in message_ids],
@@ -1669,12 +1701,14 @@ async def forward_messages(
 
     if caption and not is_iterable and forwarded_messages:
         await client.edit_message_caption(
-            chat_id,
+            cast(Union[int, str], chat_id),
             forwarded_messages[0].id,
             caption=caption,
-            caption_entities=caption_entities,
+            caption_entities=cast(Any, caption_entities),
         )
 
     if not is_iterable and not forwarded_messages:
-        raise RuntimeError(f"Failed to forward message {message_ids} from {from_chat_id}")
+        raise RuntimeError(
+            f"Failed to forward message {message_ids} from {from_chat_id}"
+        )
     return types.List(forwarded_messages) if is_iterable else forwarded_messages[0]

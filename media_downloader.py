@@ -1,4 +1,5 @@
 """Downloads media from telegram."""
+
 import asyncio
 import errno
 import logging
@@ -7,7 +8,7 @@ import re
 import shutil
 import signal
 import time
-from typing import List, Optional, Tuple, Union
+from typing import List, Optional, Tuple, Union, cast
 
 import pyrogram
 from loguru import logger
@@ -149,7 +150,7 @@ def _check_download_finish(media_size: int, download_path: str, ui_file_name: st
 
     """
     download_size = os.path.getsize(download_path)
-    if media_size == download_size or (media_size <= 0 and download_size > 0):
+    if media_size == download_size or media_size <= 0 < download_size:
         logger.success(f"{_t('Successfully downloaded')} - {ui_file_name}")
     else:
         logger.warning(
@@ -425,12 +426,7 @@ async def _get_media_meta(
         )
         media_date = getattr(media_obj, "date", None) or message.date
         date_tag = media_date.isoformat() if media_date else "0"
-        file_name = "{} - {}_{}.{}".format(
-            message.id,
-            _type,
-            date_tag,
-            file_format,
-        )
+        file_name = f"{message.id} - {_type}_{date_tag}.{file_format}"
         file_name = validate_title(file_name)
         temp_file_name = os.path.join(app.temp_save_path, dirname, file_name)
 
@@ -994,8 +990,8 @@ def _node_from_task_record(record: dict) -> TaskNode:
     """Reconstruct a TaskNode from a persisted task record."""
     data = record.get("node") or {}
     chat_id = data.get("chat_id", record.get("chat_id"))
-    node = TaskNode(  # type: ignore[arg-type]
-        chat_id=chat_id,
+    node = TaskNode(
+        chat_id=cast(Union[int, str], chat_id),
         from_user_id=data.get("from_user_id"),
         reply_message_id=_as_int(data.get("reply_message_id"), 0),
         upload_telegram_chat_id=data.get("upload_telegram_chat_id"),
@@ -1358,7 +1354,7 @@ async def download_chat_task(
         async for message in messages_iter:  # type: ignore
             meta_data = MetaData()
 
-            caption = message.caption
+            caption: Optional[str] = message.caption
             if caption:
                 caption = validate_title(caption)
                 app.set_caption_name(node.chat_id, message.media_group_id, caption)

@@ -72,7 +72,9 @@ class CloudDriveTestCase(unittest.TestCase):
             ok = _run(CloudDrive.rclone_mkdir(config, "/remote"))
             self.assertTrue(ok)
             exec_mock.assert_awaited_once()
-            self.assertEqual(exec_mock.call_args[0][:3], ("rclone", "mkdir", "/remote/"))
+            self.assertEqual(
+                exec_mock.call_args[0][:3], ("rclone", "mkdir", "/remote/")
+            )
 
     def test_aligo_mkdir(self):
         aligo = mock.Mock()
@@ -172,7 +174,9 @@ class CloudDriveTestCase(unittest.TestCase):
     def test_rclone_upload_file_error_returns_false(self):
         config = CloudDriveConfig(enable_upload_file=True)
         with mock.patch.object(
-            CloudDrive, "rclone_mkdir", new=mock.AsyncMock(side_effect=RuntimeError("boom"))
+            CloudDrive,
+            "rclone_mkdir",
+            new=mock.AsyncMock(side_effect=RuntimeError("boom")),
         ):
             result = _run(CloudDrive.rclone_upload_file(config, "", "missing.mp4"))
         self.assertFalse(result)

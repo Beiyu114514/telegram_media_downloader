@@ -150,20 +150,27 @@ def replace_date_time(text: str, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
         return text
 
     date_patterns = [
-        (r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}\s+\d{1,2}:\d{1,2}:\d{1,2}", "%Y-%m-%d %H:%M:%S"),
+        (
+            r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}\s+\d{1,2}:\d{1,2}:\d{1,2}",
+            "%Y-%m-%d %H:%M:%S",
+        ),
         (r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}\s+\d{1,2}:\d{1,2}", "%Y-%m-%d %H:%M"),
         (r"\d{4}[-/\.]\d{1,2}[-/\.]\d{1,2}", "%Y-%m-%d"),
         (r"\d{4}[-/\.]\d{1,2}", "%Y-%m"),
     ]
-    combined = "|".join(f"(?P<dt_{idx}>{pat})" for idx, (pat, _) in enumerate(date_patterns))
+    combined = "|".join(
+        f"(?P<dt_{idx}>{pat})" for idx, (pat, _) in enumerate(date_patterns)
+    )
 
     def _replace(match: re.Match) -> str:
         group_name = match.lastgroup
         if not group_name:
-            return match.group(0)
+            return str(match.group(0))
         idx = int(group_name.split("_", 1)[1])
-        raw = match.group(0)
-        normalized = re.sub(r"\s+", " ", raw.replace("/", "-").replace(".", "-")).strip()
+        raw = str(match.group(0))
+        normalized = re.sub(
+            r"\s+", " ", raw.replace("/", "-").replace(".", "-")
+        ).strip()
         try:
             return datetime.strptime(normalized, date_patterns[idx][1]).strftime(fmt)
         except ValueError:

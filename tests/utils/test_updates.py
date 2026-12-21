@@ -1,4 +1,5 @@
 """Unittest module for update checker."""
+
 import json
 import sys
 import unittest

@@ -12,7 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union
 
 from loguru import logger
 from ruamel import yaml
@@ -23,13 +23,12 @@ from module.language import Language, set_language
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
+
 def _atomic_dump_yaml(path: str, data) -> None:
     """Atomically write YAML to path via sibling temp file, fsync, and replace."""
     target_dir = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(target_dir, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=".tmd_yaml_", suffix=".tmp", dir=target_dir
-    )
+    fd, tmp_path = tempfile.mkstemp(prefix=".tmd_yaml_", suffix=".tmp", dir=target_dir)
     yaml_dumper = yaml.YAML()
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as yaml_file:
@@ -149,12 +148,12 @@ class TaskNode:
     def __init__(
         self,
         chat_id: Union[int, str],
-        from_user_id: Union[int, str] = None,
+        from_user_id: Optional[Union[int, str]] = None,
         reply_message_id: int = 0,
-        replay_message: str = None,
-        upload_telegram_chat_id: Union[int, str] = None,
+        replay_message: Optional[str] = None,
+        upload_telegram_chat_id: Optional[Union[int, str]] = None,
         has_protected_content: bool = False,
-        download_filter: str = None,
+        download_filter: Optional[str] = None,
         limit: int = 0,
         start_offset_id: int = 0,
         end_offset_id: int = 0,
@@ -187,13 +186,13 @@ class TaskNode:
         self.last_edit_msg: str = ""
         self.total_download_byte = 0
         self.forward_msg_detail_str: str = ""
-        self.upload_user = None
+        self.upload_user: Any = None
         self.total_forward_task: int = 0
         self.success_forward_task: int = 0
         self.failed_forward_task: int = 0
         self.skip_forward_task: int = 0
         self.is_running: bool = False
-        self.client = None
+        self.client: Any = None
         self.upload_success_count: int = 0
         self.is_stop_transmission = False
         self.media_group_ids: dict = {}
@@ -348,7 +347,7 @@ class ChatDownloadConfig:
         self.ids_to_retry_dict: dict = {}
 
         # need storage
-        self.download_filter: str = None
+        self.download_filter: Optional[str] = None
         self.ids_to_retry: list = []
         self.last_read_message_id = 0
         self.total_task: int = 0
@@ -490,7 +489,7 @@ class Application:
             min(32, (os.cpu_count() or 0) + 4), thread_name_prefix="multi_task"
         )
 
-    # pylint: disable = R0915
+    # pylint: disable = R0915,too-many-locals
     def assign_config(self, _config: dict) -> bool:
         """assign config from str.
 
@@ -726,9 +725,9 @@ class Application:
             ]
 
             if download_filter_dict and self._chat_id in download_filter_dict:
-                self.chat_download_config[
-                    self._chat_id
-                ].download_filter = download_filter_dict[self._chat_id]
+                self.chat_download_config[self._chat_id].download_filter = (
+                    download_filter_dict[self._chat_id]
+                )
                 self.config["chat"][0]["download_filter"] = download_filter_dict[
                     self._chat_id
                 ]
@@ -784,7 +783,7 @@ class Application:
     async def upload_file(
         self,
         local_file_path: str,
-        progress_callback: Callable = None,
+        progress_callback: Optional[Callable] = None,
         progress_args: tuple = (),
     ) -> bool:
         """Upload file"""
@@ -952,7 +951,7 @@ class Application:
         with self.config_lock:
             self._update_config_locked(immediate)
 
-    # pylint: disable = R0912
+    # pylint: disable = R0912,too-many-locals
     def _update_config_locked(self, immediate: bool = True):
         """Update config while holding ``config_lock``."""
         chat_entries = self.config.setdefault("chat", [])
@@ -972,9 +971,7 @@ class Application:
 
         app_chat_entries = self.app_data.get("chat")
         if not app_chat_entries and chat_entries:
-            app_chat_entries = [
-                {"chat_id": cfg_key} for cfg_key in ordered_keys
-            ]
+            app_chat_entries = [{"chat_id": cfg_key} for cfg_key in ordered_keys]
             self.app_data["chat"] = app_chat_entries
         elif app_chat_entries is None:
             app_chat_entries = []
@@ -1099,7 +1096,10 @@ class Application:
         return False
 
     def set_caption_name(
-        self, chat_id: Union[int, str], media_group_id: Optional[str], caption: str
+        self,
+        chat_id: Union[int, str],
+        media_group_id: Optional[Union[int, str]],
+        caption: str,
     ):
         """set caption name map
 
@@ -1127,7 +1127,9 @@ class Application:
             chat_cache.popitem(last=False)
 
     def get_caption_name(
-        self, chat_id: Union[int, str], media_group_id: Optional[str]
+        self,
+        chat_id: Union[int, str],
+        media_group_id: Optional[Union[int, str]],
     ) -> Optional[str]:
         """set caption name map
                 media_group_id: Optional[str]
@@ -1147,7 +1149,10 @@ class Application:
         return str(self.caption_name_dict[chat_id][media_group_id])
 
     def set_caption_entities(
-        self, chat_id: Union[int, str], media_group_id: Optional[str], caption_entities
+        self,
+        chat_id: Union[int, str],
+        media_group_id: Optional[Union[int, str]],
+        caption_entities,
     ):
         """
         set caption entities map
@@ -1165,7 +1170,9 @@ class Application:
             chat_cache.popitem(last=False)
 
     def get_caption_entities(
-        self, chat_id: Union[int, str], media_group_id: Optional[str]
+        self,
+        chat_id: Union[int, str],
+        media_group_id: Optional[Union[int, str]],
     ):
         """
         get caption entities map

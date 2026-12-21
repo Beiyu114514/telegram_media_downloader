@@ -10,7 +10,7 @@ import os
 import threading
 from contextlib import nullcontext
 from datetime import datetime
-from typing import Any, Callable, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import utils
 
@@ -108,6 +108,7 @@ def _runtime_info(application) -> dict:
 
 
 def _build_config_unlocked(application) -> dict:
+    """Build the config payload assuming the caller holds config_lock."""
     values = {
         "save_path": str(getattr(application, "save_path", "") or ""),
         "media_types": _as_list(getattr(application, "media_types", None)),
@@ -158,6 +159,7 @@ def build_config(application) -> dict:
 
 
 def _is_valid_utf8(text: str) -> bool:
+    """Return True when text can be encoded as valid UTF-8."""
     try:
         text.encode("utf-8")
         return True
@@ -255,12 +257,7 @@ def _validate_date_format(value: str, errors: Dict[str, str]) -> Optional[str]:
     if (
         not rendered
         or rendered in (".", "..")
-        or "/" in rendered
-        or "\\" in rendered
-        or ".." in rendered
-        or "\x00" in rendered
-        or "\n" in rendered
-        or "\r" in rendered
+        or any(sep in rendered for sep in ("/", "\\", "..", "\x00", "\n", "\r"))
     ):
         errors["date_format"] = "must not render path separators or control characters"
         return None
@@ -293,6 +290,7 @@ def _validate_int(
     return value
 
 
+# pylint: disable=too-many-return-statements
 def _validate_string_list(
     field: str,
     value,
@@ -531,7 +529,7 @@ def _apply_normalized(application, normalized: dict) -> dict:
         return payload
 
 
-def _run_application_update(application, func: Callable[[], Any]):
+def _run_application_update(application, func: Callable[[], dict]) -> dict:
     """Run an update on the application's event loop when it is active."""
     loop = getattr(application, "loop", None)
     if loop is not None and loop.is_running():
@@ -541,7 +539,7 @@ def _run_application_update(application, func: Callable[[], Any]):
 
         future = asyncio.run_coroutine_threadsafe(_coro(), loop)
         try:
-            return future.result(timeout=30)
+            return cast(dict, future.result(timeout=30))
         except TimeoutError:
             future.cancel()
             raise

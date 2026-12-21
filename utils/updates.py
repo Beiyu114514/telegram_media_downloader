@@ -1,4 +1,5 @@
 """Utility module to check for new release of telegram-media-downloader"""
+
 import json
 from typing import Optional
 from urllib.parse import quote
@@ -38,11 +39,14 @@ def _redact_proxy_creds(text: str, proxy_config: Optional[dict]) -> str:
         raw = proxy_config.get(field)
         if raw:
             secret = str(raw)
-            result = result.replace(secret, "***").replace(quote(secret, safe=""), "***")
+            result = result.replace(secret, "***").replace(
+                quote(secret, safe=""), "***"
+            )
     return result
 
 
 def _parse_version(tag: str):
+    """Parse a semantic version tag string into an integer tuple."""
     cleaned = tag.strip().lstrip("vV")
     parts = cleaned.split(".")
     try:
@@ -52,7 +56,7 @@ def _parse_version(tag: str):
 
 
 # pylint: disable = C0301
-def get_latest_release(proxy_config: dict = None) -> dict:
+def get_latest_release(proxy_config: Optional[dict] = None) -> dict:
     """
     Get the latest release information.
 
@@ -96,7 +100,7 @@ def get_latest_release(proxy_config: dict = None) -> dict:
     return {}
 
 
-def check_for_updates(proxy_config: dict = None):
+def check_for_updates(proxy_config: Optional[dict] = None):
     """Checks for new releases.
 
     Using Github API checks for new release and prints information of new release if available.

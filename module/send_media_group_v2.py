@@ -1,12 +1,14 @@
 """send media group"""
+
 import os
 import re
 from datetime import datetime
-from typing import Callable, List, Optional, Union
+from typing import Any, Callable, List, Optional, Union, cast
 
 import pyrogram
 from pyrogram import raw, types, utils
 from pyrogram.file_id import FileType
+
 
 # pylint: disable = R0915, R0902, R0912
 async def cache_media(
@@ -17,8 +19,9 @@ async def cache_media(
         "types.InputMediaVideo",
         "types.InputMediaAudio",
         "types.InputMediaDocument",
+        "types.InputMediaAnimation",
     ],
-    progress: Callable = None,
+    progress: Optional[Callable] = None,
     progress_args: tuple = (),
 ) -> raw.base.InputSingleMedia:
     """
@@ -34,11 +37,11 @@ async def cache_media(
             if os.path.isfile(media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaUploadedPhoto(
                             file=await client.save_file(
                                 media_obj.media,
-                                progress=progress,
+                                progress=cast(Any, progress),
                                 progress_args=progress_args,
                             )
                         ),
@@ -55,7 +58,7 @@ async def cache_media(
             elif re.match("^https?://", media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaPhotoExternal(url=media_obj.media),
                     )
                 )
@@ -74,11 +77,11 @@ async def cache_media(
         else:
             media = await client.invoke(
                 raw.functions.messages.UploadMedia(
-                    peer=await client.resolve_peer(chat_id),
+                    peer=cast(Any, await client.resolve_peer(chat_id)),
                     media=raw.types.InputMediaUploadedPhoto(
                         file=await client.save_file(
                             media_obj.media,
-                            progress=progress,
+                            progress=cast(Any, progress),
                             progress_args=progress_args,
                         )
                     ),
@@ -97,11 +100,11 @@ async def cache_media(
             if os.path.isfile(media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaUploadedDocument(
                             file=await client.save_file(
                                 media_obj.media,
-                                progress=progress,
+                                progress=cast(Any, progress),
                                 progress_args=progress_args,
                             ),
                             thumb=await client.save_file(media_obj.thumb),
@@ -134,7 +137,7 @@ async def cache_media(
             elif re.match("^https?://", media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaDocumentExternal(url=media_obj.media),
                     )
                 )
@@ -153,11 +156,11 @@ async def cache_media(
         else:
             media = await client.invoke(
                 raw.functions.messages.UploadMedia(
-                    peer=await client.resolve_peer(chat_id),
+                    peer=cast(Any, await client.resolve_peer(chat_id)),
                     media=raw.types.InputMediaUploadedDocument(
                         file=await client.save_file(
                             media_obj.media,
-                            progress=progress,
+                            progress=cast(Any, progress),
                             progress_args=progress_args,
                         ),
                         thumb=await client.save_file(media_obj.thumb),
@@ -194,13 +197,13 @@ async def cache_media(
             if os.path.isfile(media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaUploadedDocument(
                             mime_type=client.guess_mime_type(media_obj.media)
                             or "audio/mpeg",
                             file=await client.save_file(
                                 media_obj.media,
-                                progress=progress,
+                                progress=cast(Any, progress),
                                 progress_args=progress_args,
                             ),
                             thumb=await client.save_file(media_obj.thumb),
@@ -228,7 +231,7 @@ async def cache_media(
             elif re.match("^https?://", media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaDocumentExternal(url=media_obj.media),
                     )
                 )
@@ -247,7 +250,7 @@ async def cache_media(
         else:
             media = await client.invoke(
                 raw.functions.messages.UploadMedia(
-                    peer=await client.resolve_peer(chat_id),
+                    peer=cast(Any, await client.resolve_peer(chat_id)),
                     media=raw.types.InputMediaUploadedDocument(
                         mime_type=client.guess_mime_type(
                             getattr(media_obj.media, "name", None) or "audio.mp3"
@@ -255,7 +258,7 @@ async def cache_media(
                         or "audio/mpeg",
                         file=await client.save_file(
                             media_obj.media,
-                            progress=progress,
+                            progress=cast(Any, progress),
                             progress_args=progress_args,
                         ),
                         thumb=await client.save_file(media_obj.thumb),
@@ -286,13 +289,13 @@ async def cache_media(
             if os.path.isfile(media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaUploadedDocument(
                             mime_type=client.guess_mime_type(media_obj.media)
                             or "application/zip",
                             file=await client.save_file(
                                 media_obj.media,
-                                progress=progress,
+                                progress=cast(Any, progress),
                                 progress_args=progress_args,
                             ),
                             thumb=await client.save_file(media_obj.thumb),
@@ -315,7 +318,7 @@ async def cache_media(
             elif re.match("^https?://", media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaDocumentExternal(url=media_obj.media),
                     )
                 )
@@ -334,7 +337,7 @@ async def cache_media(
         else:
             media = await client.invoke(
                 raw.functions.messages.UploadMedia(
-                    peer=await client.resolve_peer(chat_id),
+                    peer=cast(Any, await client.resolve_peer(chat_id)),
                     media=raw.types.InputMediaUploadedDocument(
                         mime_type=client.guess_mime_type(
                             getattr(media_obj.media, "name", None) or "file.zip"
@@ -342,7 +345,7 @@ async def cache_media(
                         or "application/zip",
                         file=await client.save_file(
                             media_obj.media,
-                            progress=progress,
+                            progress=cast(Any, progress),
                             progress_args=progress_args,
                         ),
                         thumb=await client.save_file(media_obj.thumb),
@@ -368,11 +371,11 @@ async def cache_media(
             if os.path.isfile(media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaUploadedDocument(
                             file=await client.save_file(
                                 media_obj.media,
-                                progress=progress,
+                                progress=cast(Any, progress),
                                 progress_args=progress_args,
                             ),
                             thumb=await client.save_file(media_obj.thumb),
@@ -403,7 +406,7 @@ async def cache_media(
             elif re.match("^https?://", media_obj.media):
                 media = await client.invoke(
                     raw.functions.messages.UploadMedia(
-                        peer=await client.resolve_peer(chat_id),
+                        peer=cast(Any, await client.resolve_peer(chat_id)),
                         media=raw.types.InputMediaDocumentExternal(url=media_obj.media),
                     )
                 )
@@ -422,11 +425,11 @@ async def cache_media(
             file_name = getattr(media_obj.media, "name", None) or "animation.mp4"
             media = await client.invoke(
                 raw.functions.messages.UploadMedia(
-                    peer=await client.resolve_peer(chat_id),
+                    peer=cast(Any, await client.resolve_peer(chat_id)),
                     media=raw.types.InputMediaUploadedDocument(
                         file=await client.save_file(
                             media_obj.media,
-                            progress=progress,
+                            progress=cast(Any, progress),
                             progress_args=progress_args,
                         ),
                         thumb=await client.save_file(media_obj.thumb),
@@ -461,14 +464,14 @@ async def cache_media(
     parsed = await utils.parse_text_entities(
         client,
         caption_text,
-        getattr(media_obj, "parse_mode", None),
-        getattr(media_obj, "caption_entities", None),
+        cast(Any, getattr(media_obj, "parse_mode", None)),
+        cast(Any, getattr(media_obj, "caption_entities", None)),
     )
 
     return raw.types.InputSingleMedia(
         media=media,
         random_id=client.rnd_id(),
-        **parsed,
+        **cast(dict[str, Any], parsed),
     )
 
 
@@ -477,40 +480,53 @@ async def send_media_group_v2(
     client: pyrogram.Client,
     chat_id: Union[int, str],
     multi_media: List[raw.types.InputSingleMedia],
-    disable_notification: bool = None,
-    schedule_date: datetime = None,
-    quote_text: str = None,
+    disable_notification: Optional[bool] = None,
+    schedule_date: Optional[datetime] = None,
+    quote_text: Optional[str] = None,
     parse_mode: Optional["pyrogram.enums.ParseMode"] = None,
-    message_thread_id: int = None,
-    reply_to_message_id: int = None,
-    reply_to_chat_id: Union[int, str] = None,
-    reply_to_story_id: int = None,
-    quote_entities: List["types.MessageEntity"] = None,
-    quote_offset: int = None,
-    show_above_text: bool = None,
+    message_thread_id: Optional[int] = None,
+    reply_to_message_id: Optional[int] = None,
+    reply_to_chat_id: Optional[Union[int, str]] = None,
+    reply_to_story_id: Optional[int] = None,
+    quote_entities: Optional[List["types.MessageEntity"]] = None,
+    quote_offset: Optional[int] = None,
+    show_above_text: Optional[bool] = None,
 ):
     """
     see pyrogram
     """
-    quote_text, quote_entities = (
-        await utils.parse_text_entities(client, quote_text, parse_mode, quote_entities)
-    ).values()
+    parsed_quote: dict[str, Any] = await utils.parse_text_entities(
+        client,
+        quote_text or "",
+        cast(Any, parse_mode),
+        cast(Any, quote_entities),
+    )
+    quote_text_val = cast(Optional[str], parsed_quote.get("message"))
+    quote_entities_val = cast(Any, parsed_quote.get("entities"))
 
     r = await client.invoke(
         raw.functions.messages.SendMultiMedia(
-            peer=await client.resolve_peer(chat_id),
+            peer=cast(Any, await client.resolve_peer(chat_id)),
             multi_media=multi_media,
             silent=disable_notification or None,
-            reply_to=utils.get_reply_to(
-                reply_to_message_id=reply_to_message_id,
-                message_thread_id=message_thread_id,
-                reply_to_peer=await client.resolve_peer(reply_to_chat_id)
-                if reply_to_chat_id
-                else None,
-                reply_to_story_id=reply_to_story_id,
-                quote_text=quote_text,
-                quote_entities=quote_entities,
-                quote_offset=quote_offset,
+            reply_to=cast(
+                Any,
+                utils.get_reply_to(
+                    reply_to_message_id=reply_to_message_id,
+                    message_thread_id=message_thread_id,
+                    reply_to_peer=cast(
+                        Any,
+                        (
+                            await client.resolve_peer(reply_to_chat_id)
+                            if reply_to_chat_id
+                            else None
+                        ),
+                    ),
+                    reply_to_story_id=reply_to_story_id,
+                    quote_text=quote_text_val,
+                    quote_entities=quote_entities_val,
+                    quote_offset=quote_offset,
+                ),
             ),
             schedule_date=utils.datetime_to_timestamp(schedule_date),
             invert_media=show_above_text,

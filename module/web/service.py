@@ -34,6 +34,7 @@ SORT_FIELDS = {
 
 
 def _snapshot() -> Tuple[dict, bool, int]:
+    """Return download stats, paused flag, and total speed as a tuple."""
     raw, state, total_speed = get_download_snapshot()
     return raw, state is DownloadState.StopDownload, total_speed
 
@@ -63,6 +64,7 @@ def _message_id_value(message_id):
 
 
 def _numeric_sort_key(value) -> float:
+    """Convert numeric values to finite floats for stable descending sort."""
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return float(value) if math.isfinite(value) else 0.0
     return 0.0
@@ -155,6 +157,7 @@ def _build_task(
 def _build_tasks_from_raw(
     raw: dict, paused: bool, hide_file_name: bool = False
 ) -> List[dict]:
+    """Build sorted Task DTOs from a raw download stats mapping."""
     tasks = []
     for chat_id, messages in raw.items():
         for message_id, stat in messages.items():
@@ -207,6 +210,7 @@ def build_summary(
 
 
 def _sort_key(value):
+    """Build a comparable tuple key placing numeric values before strings."""
     if isinstance(value, bool):
         return (0, float(int(value)))
     if isinstance(value, (int, float)):

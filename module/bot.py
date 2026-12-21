@@ -4,7 +4,7 @@ import asyncio
 import os
 import tempfile
 from datetime import datetime
-from typing import Callable, List, Union
+from typing import Callable, List, Optional, Union
 
 import pyrogram
 from loguru import logger
@@ -98,7 +98,7 @@ class DownloadBot:
                 if task:
                     task.stop_transmission()
             except Exception:
-                return
+                pass
 
     async def update_reply_message(self):
         """Update reply message"""
@@ -462,10 +462,10 @@ async def set_language(client: pyrogram.Client, message: pyrogram.types.Message)
         )
         return
 
-    language = message.text.split()[1]
+    language_str = message.text.split()[1]
 
     try:
-        language = Language[language.upper()]
+        language = Language[language_str.upper()]
         _bot.app.set_language(language)
         await client.send_message(
             message.from_user.id, f"{_t('Language set to')} {language.name}"
@@ -564,7 +564,9 @@ async def add_filter(client: pyrogram.Client, message: pyrogram.types.Message):
         return
 
     filter_str = replace_date_time(args[1])
-    res, err = _bot._validation_filter.check_filter(filter_str)
+    res, err = _bot._validation_filter.check_filter(  # pylint: disable=protected-access
+        filter_str
+    )
     if res:
         _bot.download_filter = filter_str
         _bot.update_config()
@@ -583,7 +585,7 @@ async def direct_download(
     chat_id: Union[str, int],
     message: pyrogram.types.Message,
     download_message: pyrogram.types.Message,
-    client: pyrogram.Client = None,
+    client: Optional[pyrogram.Client] = None,
 ):
     """Direct Download"""
 
@@ -749,13 +751,17 @@ async def download_from_bot(client: pyrogram.Client, message: pyrogram.types.Mes
 
         limit = end_offset_id - start_offset_id + 1
 
-    download_filter = args[4] if len(args) > 4 else None
+    download_filter: Optional[str] = args[4] if len(args) > 4 else None
     if not download_filter:
         download_filter = _bot.download_filter or None
 
     if download_filter:
         download_filter = replace_date_time(download_filter)
-        res, err = _bot._validation_filter.check_filter(download_filter)
+        res, err = (
+            _bot._validation_filter.check_filter(  # pylint: disable=protected-access
+                download_filter
+            )
+        )
         if not res:
             await client.send_message(
                 message.from_user.id, err, reply_to_message_id=message.id
@@ -824,7 +830,7 @@ async def get_forward_task_node(
     dst_chat_link: str,
     offset_id: int = 0,
     end_offset_id: int = 0,
-    download_filter: str = None,
+    download_filter: Optional[str] = None,
     reply_comment: bool = False,
 ):
     """Get task node"""
@@ -879,7 +885,11 @@ async def get_forward_task_node(
         download_filter = _bot.download_filter or None
     if download_filter:
         download_filter = replace_date_time(download_filter)
-        res, err = _bot._validation_filter.check_filter(download_filter)
+        res, err = (
+            _bot._validation_filter.check_filter(  # pylint: disable=protected-access
+                download_filter
+            )
+        )
         if not res:
             await client.send_message(
                 message.from_user.id, err, reply_to_message_id=message.id
@@ -1210,10 +1220,14 @@ async def set_listen_forward_msg(
     node.is_running = True
     _bot.listen_forward_chat[node.chat_id] = node
 
-    if not hasattr(_bot, "monitor_task") or _bot.monitor_task is None or (
-        hasattr(_bot.monitor_task, "done")
-        and callable(_bot.monitor_task.done)
-        and _bot.monitor_task.done()
+    if (
+        not hasattr(_bot, "monitor_task")
+        or _bot.monitor_task is None
+        or (
+            hasattr(_bot.monitor_task, "done")
+            and callable(_bot.monitor_task.done)
+            and _bot.monitor_task.done()
+        )
     ):
         _bot.monitor_task = _bot.app.loop.create_task(start_message_monitor())
 
@@ -1252,7 +1266,7 @@ async def stop_task(
 ):
     """Stop task"""
     if query.data == queryHandler:
-        buttons: List[InlineKeyboardButton] = []
+        buttons: List[List[InlineKeyboardButton]] = []
         temp_buttons: List[InlineKeyboardButton] = []
         for key, value in _bot.task_node.copy().items():
             if not value.is_finish() and value.task_type is task_type:
@@ -1289,7 +1303,13 @@ async def stop_task(
                 f"{_t('No Task')}",
             )
     else:
-        parts = (query.data or "").split(" ")
+        raw_data = query.data
+        data_text = (
+            raw_data.decode("utf-8", errors="replace")
+            if isinstance(raw_data, bytes)
+            else (raw_data or "")
+        )
+        parts = data_text.split(" ")
         if len(parts) < 3:
             return
         task_id = parts[2]
@@ -1317,7 +1337,12 @@ async def on_query_handler(
     if hasattr(query, "answer") and callable(query.answer):
         await query.answer()
 
-    data = query.data or ""
+    raw_data = query.data
+    data = (
+        raw_data.decode("utf-8", errors="replace")
+        if isinstance(raw_data, bytes)
+        else (raw_data or "")
+    )
     for it in QueryHandler:
         queryHandler = QueryHandlerStr.get_str(it.value)
         if data == queryHandler or data.startswith(f"{queryHandler} "):
