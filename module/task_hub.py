@@ -591,16 +591,11 @@ def _mem_matching_tasks(
         dto
         for dto in mem_merged.values()
         if dto["status"] in target_statuses
-        and (
-            not source_filter
-            or str(dto.get("source") or "").lower() == source_filter
-        )
+        and (not source_filter or str(dto.get("source") or "").lower() == source_filter)
         and _matches_task_query(dto, needle, hide_file_name)
     ]
     mem_matching.sort(
-        key=functools.cmp_to_key(
-            lambda a, b: _compare_dtos(a, b, sort, reverse)
-        )
+        key=functools.cmp_to_key(lambda a, b: _compare_dtos(a, b, sort, reverse))
     )
     return mem_matching
 

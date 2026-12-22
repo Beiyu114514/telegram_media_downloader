@@ -1818,7 +1818,8 @@ def get_live_snapshot_data(  # pylint: disable=too-many-locals
     extra_keys = {str(k) for k in (mem_keys or ())}
     if _use_sqlite():
         with _sqlite_db().connect() as conn:
-            agg_rows = conn.execute("""
+            agg_rows = conn.execute(
+                """
                 SELECT
                     status,
                     COUNT(*) AS cnt,
@@ -1830,7 +1831,8 @@ def get_live_snapshot_data(  # pylint: disable=too-many-locals
                     MAX(COALESCE(updated_at, 0)) AS max_updated_at
                 FROM tasks
                 GROUP BY status
-                """).fetchall()
+                """
+            ).fetchall()
             downloading_rows = conn.execute(
                 """
                 SELECT * FROM tasks
@@ -2146,11 +2148,13 @@ def get_live_snapshot_records() -> tuple[List[dict], List[dict]]:
             active_rows = conn.execute(
                 "SELECT * FROM tasks WHERE status IN ('pending', 'downloading')"
             ).fetchall()
-            other_rows = conn.execute("""
+            other_rows = conn.execute(
+                """
                 SELECT key, status, downloaded_bytes, resume_bytes, updated_at
                 FROM tasks
                 WHERE status NOT IN ('pending', 'downloading')
-                """).fetchall()
+                """
+            ).fetchall()
         return (
             [_record_from_row(row) for row in active_rows],
             [

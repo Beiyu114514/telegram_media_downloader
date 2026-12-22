@@ -510,7 +510,7 @@ def cancel_download(task_key: str):
 @api_bp.route("/downloads/batch", methods=["POST"])
 @login_required
 @_require_mutation("configure web_login_secret to control downloads remotely")
-def batch_downloads():
+def batch_downloads():  # pylint: disable=too-many-return-statements
     """Apply pause/resume/retry/cancel/delete to selected download tasks."""
     data = _json_object()
     if data is None:
@@ -551,9 +551,7 @@ def batch_downloads():
                 return _error(
                     "invalid_request", "excluded_task_keys must be a list", 400
                 )
-            excluded_keys = {
-                str(item) for item in raw_excluded if str(item).strip()
-            }
+            excluded_keys = {str(item) for item in raw_excluded if str(item).strip()}
         resolved_keys = service.list_filtered_download_keys(
             tab=filter_tab,
             query=filter_query,
