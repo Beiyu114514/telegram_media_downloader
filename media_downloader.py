@@ -23,6 +23,7 @@ from module import db as state_db
 from module import (
     dedup,
     download_stat,
+    fast_download,
     resumable_download,
     speed_limiter,
     subscriptions,
@@ -2321,6 +2322,7 @@ async def stop_server(client: pyrogram.Client):
     """
     Stop the server using the provided client.
     """
+    await fast_download.close_all_pools()
     await client.stop()
 
 
@@ -2365,11 +2367,20 @@ def main():
         init_web(app)
 
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
+        crypto_workers = fast_download.configure_pyrogram_crypto_executor()
+        dc_pool_size = fast_download.effective_dc_pool_size(
+            app.max_concurrent_transmissions
+        )
         logger.info(
             f"Concurrency settings: max_download_task={app.max_download_task}, "
             f"max_concurrent_transmissions={app.max_concurrent_transmissions}, "
             f"max_concurrent_chats={app.max_concurrent_chats}, "
             f"download_speed_limit={app.download_speed_limit} KB/s"
+        )
+        logger.info(
+            f"Fast transport: tgcrypto={fast_download.is_tgcrypto_enabled()}, "
+            f"crypto_workers={crypto_workers}, dc_pool_size={dc_pool_size}, "
+            f"pipeline_depth={fast_download.DEFAULT_PIPELINE_DEPTH}"
         )
 
         app.loop.run_until_complete(start_server(client))
