@@ -964,3 +964,12 @@ class TaskHubTestCase(unittest.TestCase):
             self.assertIsNotNone(task_store.get_task(860, 3))
             self.assertIsNotNone(task_store.get_task(860, 4))
             self.assertIsNone(task_hub._find_mem_stat(860, 1))
+
+    def test_byte_progress_known_requires_all_active_tasks_to_have_total_bytes(self):
+        task_store.mark_downloading(870, 1, total_bytes=1024)
+        _, counts_known = task_hub.build_live_view()
+        self.assertTrue(counts_known["byte_progress_known"])
+
+        task_store.mark_downloading(870, 2)
+        _, counts_partial = task_hub.build_live_view()
+        self.assertFalse(counts_partial["byte_progress_known"])

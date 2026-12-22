@@ -792,6 +792,10 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
         bucket["total_bytes"] = max(
             0, int(bucket.get("total_bytes") or 0) - int(row["total_bytes"])
         )
+        if int(row["total_bytes"]) <= 0:
+            bucket["unknown_size_count"] = max(
+                0, int(bucket.get("unknown_size_count") or 0) - 1
+            )
 
     active_merged: dict[str, dict[str, Any]] = {}
     for rec in snap.get("downloading_records") or []:
@@ -853,6 +857,8 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
         "completed_downloaded_bytes": 0,
         "downloading_total_bytes": 0,
         "downloading_downloaded_bytes": 0,
+        "downloading_unknown_size_count": 0,
+        "byte_progress_known": False,
         "paused_total_bytes": 0,
         "paused_downloaded_bytes": 0,
         "in_progress_total_bytes": 0,
@@ -880,6 +886,9 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
                 counts["active_count"] += cnt
                 counts["downloading_downloaded_bytes"] += down_b
                 counts["downloading_total_bytes"] += tot_b
+                counts["downloading_unknown_size_count"] += max(
+                    int(bucket.get("unknown_size_count") or 0), 0
+                )
             counts["in_progress_downloaded_bytes"] += down_b
             counts["in_progress_total_bytes"] += tot_b
         elif st == "pending":
@@ -917,6 +926,8 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
             downloading_tasks.append(item)
             counts["downloading_total_bytes"] += tot_b
             counts["downloading_downloaded_bytes"] += down_b
+            if tot_b <= 0:
+                counts["downloading_unknown_size_count"] += 1
             counts["in_progress_total_bytes"] += tot_b
             counts["in_progress_downloaded_bytes"] += down_b
         elif st == "pending":
@@ -935,6 +946,11 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
         elif st == "skipped":
             counts["skipped_count"] += 1
 
+    counts["byte_progress_known"] = bool(
+        counts["active_count"] > 0
+        and counts["downloading_unknown_size_count"] == 0
+        and counts["downloading_total_bytes"] > 0
+    )
     downloading_tasks.sort(
         key=lambda item: float(item.get("updated_at") or 0), reverse=True
     )

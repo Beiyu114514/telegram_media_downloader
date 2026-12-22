@@ -34,4 +34,30 @@ describe('SummaryBar byte semantics', () => {
     expect(text).toContain('40 MB / 100 MB')
     expect(text).not.toContain('45 MB / 120 MB')
   })
+
+  it('shows pending sizes label instead of misleading 0.0% when byte_progress_known is false', () => {
+    summary.value = {
+      version: '3.0.0',
+      state: 'running',
+      speed_bps: 0,
+      active_count: 5,
+      queued_count: 10,
+      paused_count: 0,
+      completed_count: 0,
+      failed_count: 0,
+      skipped_count: 0,
+      total_downloaded_bytes: 0,
+      downloading_total_bytes: 0,
+      downloading_downloaded_bytes: 0,
+      byte_progress_known: false,
+      active_total_bytes: 0,
+      active_downloaded_bytes: 0,
+      updated_at: 200,
+    }
+
+    const wrapper = mount(SummaryBar)
+    const text = wrapper.text()
+    expect(text).toContain('Pending sizes')
+    expect(text).not.toContain('0.0%')
+  })
 })

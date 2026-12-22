@@ -1688,6 +1688,8 @@ def get_live_snapshot_data(  # pylint: disable=too-many-locals
                     SUM(MAX(COALESCE(downloaded_bytes, 0), COALESCE(resume_bytes, 0)))
                         AS down_sum,
                     SUM(COALESCE(total_bytes, 0)) AS total_sum,
+                    SUM(CASE WHEN COALESCE(total_bytes, 0) <= 0 THEN 1 ELSE 0 END)
+                        AS unknown_size_cnt,
                     MAX(COALESCE(updated_at, 0)) AS max_updated_at
                 FROM tasks
                 GROUP BY status
@@ -1736,6 +1738,7 @@ def get_live_snapshot_data(  # pylint: disable=too-many-locals
                 "count": int(row["cnt"] or 0),
                 "downloaded_bytes": max(int(row["down_sum"] or 0), 0),
                 "total_bytes": max(int(row["total_sum"] or 0), 0),
+                "unknown_size_count": max(int(row["unknown_size_cnt"] or 0), 0),
                 "max_updated_at": float(row["max_updated_at"] or 0),
             }
             for row in agg_rows
@@ -1769,12 +1772,15 @@ def get_live_snapshot_data(  # pylint: disable=too-many-locals
                 "count": 0,
                 "downloaded_bytes": 0,
                 "total_bytes": 0,
+                "unknown_size_count": 0,
                 "max_updated_at": 0.0,
             },
         )
         bucket["count"] += 1
         bucket["downloaded_bytes"] += down_b
         bucket["total_bytes"] += tot_b
+        if tot_b <= 0:
+            bucket["unknown_size_count"] += 1
         if upd > bucket["max_updated_at"]:
             bucket["max_updated_at"] = upd
         if st == TASK_STATUS_DOWNLOADING:

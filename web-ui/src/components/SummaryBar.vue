@@ -46,9 +46,27 @@ const completedDownloaded = computed(() => {
   return current.completed_downloaded_bytes ?? current.total_downloaded_bytes
 })
 
+const byteProgressKnown = computed(() => {
+  const current = summary.value
+  if (!current) return false
+  if (typeof current.byte_progress_known === 'boolean') {
+    return current.byte_progress_known
+  }
+  return downloadingTotal.value > 0
+})
+
 const activeProgress = computed(() => {
-  if (downloadingTotal.value <= 0) return 0
+  if (!byteProgressKnown.value || downloadingTotal.value <= 0) return 0
   return Math.min(100, (downloadingDownloaded.value / downloadingTotal.value) * 100)
+})
+
+const progressLabel = computed(() => {
+  const current = summary.value
+  if (!current) return '—'
+  if (current.active_count > 0 && !byteProgressKnown.value) {
+    return t('summary.progress_unknown')
+  }
+  return formatPercent(activeProgress.value)
 })
 
 const failedSkipped = computed(() => {
@@ -92,7 +110,7 @@ const botReady = computed(() => Boolean(summary.value?.bot_counts?.ready))
           <div class="flex items-center justify-between text-xs text-muted-foreground tabular-nums">
             <span>
               {{ t('summary.progress') }} ·
-              {{ summary ? formatPercent(activeProgress) : '—' }}
+              {{ progressLabel }}
             </span>
             <span class="font-mono">
               {{ formatBytes(downloadingDownloaded) }} /

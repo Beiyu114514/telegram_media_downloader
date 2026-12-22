@@ -79,6 +79,7 @@ export interface Summary {
   completed_downloaded_bytes?: number
   downloading_total_bytes?: number
   downloading_downloaded_bytes?: number
+  byte_progress_known?: boolean
   paused_total_bytes?: number
   paused_downloaded_bytes?: number
   active_total_bytes: number

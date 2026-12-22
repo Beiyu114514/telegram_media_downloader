@@ -336,6 +336,9 @@ def build_summary(
         "downloading_downloaded_bytes": sum(
             task["downloaded_bytes"] for task in active_tasks
         ),
+        "byte_progress_known": bool(
+            active_tasks and all(task["total_bytes"] > 0 for task in active_tasks)
+        ),
         "paused_total_bytes": sum(
             task["total_bytes"] for task in tasks if task["status"] == STATUS_PAUSED
         ),
@@ -528,6 +531,7 @@ def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
         "completed_downloaded_bytes": int(counts["completed_downloaded_bytes"]),
         "downloading_total_bytes": int(counts["downloading_total_bytes"]),
         "downloading_downloaded_bytes": int(counts["downloading_downloaded_bytes"]),
+        "byte_progress_known": bool(counts.get("byte_progress_known", False)),
         "paused_total_bytes": int(counts["paused_total_bytes"]),
         "paused_downloaded_bytes": int(counts["paused_downloaded_bytes"]),
         "active_total_bytes": int(counts["in_progress_total_bytes"]),
