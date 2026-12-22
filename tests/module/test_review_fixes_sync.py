@@ -151,7 +151,7 @@ class ReviewFixesSyncTestCase(unittest.TestCase):
         )
 
     def test_db_import_legacy_tolerates_malformed_numeric_field(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             json_path = os.path.join(tmpdir, "tasks.json")
             with open(json_path, "w", encoding="utf-8") as fh:
                 json.dump(

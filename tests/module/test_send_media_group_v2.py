@@ -36,7 +36,7 @@ def _run(coro):
 
 class CacheMediaTestCase(unittest.TestCase):
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.tmp = self._tmp.name
         self.file_path = os.path.join(self.tmp, "clip.mp4")
         with open(self.file_path, "wb") as handle:

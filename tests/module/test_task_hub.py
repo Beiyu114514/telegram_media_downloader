@@ -242,7 +242,7 @@ class TaskHubTestCase(unittest.TestCase):
         import os
         import tempfile
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             part_path = os.path.join(tmpdir, "clip.mp4.resume.part")
             with open(part_path, "wb") as fh:
                 fh.write(b"partial")
@@ -923,7 +923,7 @@ class TaskHubTestCase(unittest.TestCase):
         self.assertEqual(order, ["mark_finished", "invalidate"])
 
     def test_clear_queued_tasks_skips_active_and_cleans_resume_and_queue(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             part_path = os.path.join(tmpdir, "queued.mp4.resume.part")
             with open(part_path, "wb") as handle:
                 handle.write(b"1234")

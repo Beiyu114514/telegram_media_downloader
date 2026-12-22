@@ -45,7 +45,7 @@ class ResumableDownloadTestCase(unittest.TestCase):
     """Verify alignment, mismatch protection, pause/resume, cancel, and truncation."""
 
     def test_align_resume_file_truncates_partial_chunk_and_drops_oversized(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             part = os.path.join(tmp, "video.mp4.resume.part")
             with open(part, "wb") as fh:
                 fh.write(b"a" * (rd.CHUNK_SIZE + 512))
@@ -63,7 +63,7 @@ class ResumableDownloadTestCase(unittest.TestCase):
     def test_pause_resume_cancel_and_uid_mismatch(self):
         payload = b"A" * rd.CHUNK_SIZE + b"B" * rd.CHUNK_SIZE + b"C" * 4096
         media = SimpleNamespace(file_id="FID1")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "clip.mp4")
             flushed: list[tuple[str, int]] = []
             paused = {"flag": False}
@@ -150,7 +150,7 @@ class ResumableDownloadTestCase(unittest.TestCase):
     def test_silent_truncation_keeps_aligned_resume_part(self):
         payload = b"1" * rd.CHUNK_SIZE + b"2" * rd.CHUNK_SIZE + b"3" * 2048
         media = SimpleNamespace(file_id="FID2")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "doc.bin")
             client = _ChunkClient(payload, fail_after_bytes=rd.CHUNK_SIZE)
             with mock.patch.object(rd, "FileId", _FakeFileId):
@@ -169,7 +169,7 @@ class ResumableDownloadTestCase(unittest.TestCase):
             self.assertIn("early", outcome.error)
 
     def test_cleanup_stale_temp_files_preserves_protected_resume_part(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             save_dir = os.path.join(tmp, "downloads")
             temp_dir = os.path.join(save_dir, "temp")
             os.makedirs(temp_dir, exist_ok=True)
@@ -208,7 +208,7 @@ class ResumableDownloadTestCase(unittest.TestCase):
         async def progress_cb(current: int, total: int):
             events.append(("progress", current, total))
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "slow.bin")
             with mock.patch.object(rd, "FileId", _FakeFileId):
                 outcome = asyncio.run(
@@ -268,7 +268,7 @@ class ResumableDownloadTestCase(unittest.TestCase):
         async def progress_cb(current: int, _total: int):
             events.append(f"progress:{current}")
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "paced.bin")
             with mock.patch.object(rd, "FileId", _FakeFileId):
                 outcome = asyncio.run(
@@ -311,7 +311,7 @@ class ResumableDownloadTestCase(unittest.TestCase):
         from module import fast_download as fd
 
         total = 3 * rd.CHUNK_SIZE + 128
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "ooo.bin")
             part = rd.resume_part_path(target)
             bmap_path = rd.resume_bitmap_path(part)

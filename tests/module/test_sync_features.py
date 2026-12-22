@@ -100,7 +100,7 @@ def _make_msg(
 
 class SyncFeaturesTestCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.db_path = os.path.join(self.tmp.name, "tmd.db")
         state_db.configure_db(self.db_path)
         task_store.configure_sqlite(self.db_path)

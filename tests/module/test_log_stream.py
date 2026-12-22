@@ -53,7 +53,7 @@ class LogStreamTestCase(unittest.TestCase):
         self.assertEqual(log_stream.stats()["buffered"], 0)
 
     def test_seed_from_file_and_stdlib_capture(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             path = os.path.join(tmp, "tdl.log")
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(

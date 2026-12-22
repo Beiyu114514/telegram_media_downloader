@@ -166,7 +166,7 @@ class TopicAndProgressTestCase(unittest.TestCase):
 
         import yaml
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             config_path = os.path.join(tmp, "config.yaml")
             data_path = os.path.join(tmp, "data.yaml")
             app = Application(config_path, data_path)

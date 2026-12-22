@@ -227,7 +227,7 @@ class PolishTestCase(unittest.TestCase):
         return result
 
     def test_pyrogram_extension_remaining_branches(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             thumb = SimpleNamespace(file_size=3)
             message = SimpleNamespace(
                 id=1,

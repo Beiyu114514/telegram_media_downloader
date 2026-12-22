@@ -428,7 +428,7 @@ class ConfigApiTestCase(unittest.TestCase):
 
     def setUp(self):
         self.flask_app = get_flask_app()
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.config_path = os.path.join(self.tmp.name, "config.yaml")
         self.data_path = os.path.join(self.tmp.name, "data.yaml")
         self.application = Application(self.config_path, self.data_path)

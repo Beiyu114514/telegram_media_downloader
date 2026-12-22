@@ -12,7 +12,7 @@ from module.app import TaskNode, TaskType
 
 class TaskStoreTestCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.path = os.path.join(self.tmp.name, "tasks.json")
         task_store.configure(self.path)
 

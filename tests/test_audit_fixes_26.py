@@ -70,7 +70,7 @@ class AuditFixesBatch1TestCase(unittest.TestCase):
         asyncio.run(fd.close_all_pools())
 
     def test_01_yaml_atomic_dump_falls_back_on_ebusy_and_dockerfile_owns_app(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "config.yaml")
             with open(target, "w", encoding="utf-8") as fh:
                 fh.write("old: 1\n")
@@ -110,7 +110,7 @@ class AuditFixesBatch1TestCase(unittest.TestCase):
                 raise pyrogram.StopTransmission
 
         async def _run():
-            with tempfile.TemporaryDirectory() as tmp:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 target = os.path.join(tmp, "deadlock.bin")
                 with mock.patch.object(rd, "FileId", _FakeFileId), mock.patch.object(
                     fd, "iter_file_chunks_unordered", side_effect=_fast_producer
@@ -149,7 +149,7 @@ class AuditFixesBatch1TestCase(unittest.TestCase):
             yield 3, payload[3 * rd.CHUNK_SIZE :]
             raise FloodWait(value=1)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "sparse.bin")
             part = rd.resume_part_path(target)
             bmap = rd.resume_bitmap_path(part)
@@ -339,7 +339,7 @@ class AuditFixesBatch1TestCase(unittest.TestCase):
         self.assertEqual(len(sent_groups[0]), 2)
 
     def test_11_recovery_skips_active_worker_tasks_without_marking_skipped(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             db_path = os.path.join(tmp, "rec.db")
             prev_file = task_store.get_task_file()
             prev_sqlite = task_store._use_sqlite()
@@ -485,7 +485,7 @@ class AuditFixesBatch1TestCase(unittest.TestCase):
 
     def test_17_resumable_releases_disk_reservation_on_early_decode_error(self):
         media = SimpleNamespace(file_id="INVALID_FILE_ID")
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "bad.bin")
             part = rd.resume_part_path(target)
             with mock.patch.object(
@@ -512,7 +512,7 @@ class AuditFixesBatch1TestCase(unittest.TestCase):
         async def _short_gen(*_args, **_kwargs):
             yield 0, b"X" * 100  # way shorter than CHUNK_SIZE
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "short.bin")
             with mock.patch.object(rd, "FileId", _FakeFileId), mock.patch.object(
                 fd, "iter_file_chunks_unordered", side_effect=_short_gen
@@ -653,7 +653,7 @@ class AuditFixesBatch2TestCase(unittest.TestCase):
             log_stream.reset_for_tests()
 
     def test_20_task_store_cross_context_batch_cannot_resurrect_deleted_tasks(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             db_path = os.path.join(tmp, "batch_race.db")
             prev_file = task_store.get_task_file()
             prev_sqlite = task_store._use_sqlite()
@@ -729,7 +729,7 @@ class AuditFixesBatch3And4TestCase(unittest.TestCase):
     """Regression tests for Bot, DM Intake, Sync Engine, Scheduler, and Packaging/CI."""
 
     def setUp(self):
-        self._tmp = tempfile.TemporaryDirectory()
+        self._tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self._prev_db = state_db.get_db().path
         state_db.configure_db(os.path.join(self._tmp.name, "state.db"))
         self._prev_ts = task_store.get_task_file()
@@ -889,7 +889,7 @@ class AuditFixesBatch3And4TestCase(unittest.TestCase):
 
     def test_13_dm_resume_rebinds_card_preserves_origin_and_both_keeps_local_file(self):
         # (a) kind="both" sets keep_local_file=True and upload_telegram_chat does not delete local file.
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             local_file = os.path.join(tmp, "keep.mp4")
             with open(local_file, "wb") as fh:
                 fh.write(b"video")
@@ -1149,7 +1149,7 @@ class AuditFixesRemainingMediumTestCase(unittest.TestCase):
 
         import yaml
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             config_path = os.path.join(tmp, "config.yaml")
             data_path = os.path.join(tmp, "data.yaml")
             app = Application(config_path, data_path)

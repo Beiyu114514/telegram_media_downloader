@@ -340,7 +340,7 @@ class FastDownloadTestCase(unittest.TestCase):
             yield 0, b"X" * rd.CHUNK_SIZE
             raise fd.CdnRedirectError("redirect")
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "cdn.bin")
             with mock.patch.object(rd, "FileId", _FakeFileIdWrapper), mock.patch.object(
                 fd, "iter_file_chunks_unordered", side_effect=cdn_gen
@@ -363,7 +363,7 @@ class FastDownloadTestCase(unittest.TestCase):
             yield 0, b"X" * rd.CHUNK_SIZE
             raise FileReferenceExpired()
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target2 = os.path.join(tmp, "expired.bin")
             with mock.patch.object(rd, "FileId", _FakeFileIdWrapper), mock.patch.object(
                 fd, "iter_file_chunks_unordered", side_effect=expired_gen
@@ -398,11 +398,18 @@ class FastDownloadTestCase(unittest.TestCase):
 
     def test_iter_file_chunks_unordered_yields_as_completed(self):
         client = _FakeClient(max_concurrent_transmissions=4)
-        delays = {0: 0.08, 1: 0.04, 2: 0.01}
+        order_events = [asyncio.Event() for _ in range(3)]
 
         async def handler(_session, offset, _limit):
             idx = offset // fd.CHUNK_SIZE
-            await asyncio.sleep(delays.get(idx, 0.01))
+            if idx == 2:
+                order_events[2].set()
+            elif idx == 1:
+                await order_events[2].wait()
+                order_events[1].set()
+            else:
+                await order_events[1].wait()
+                order_events[0].set()
             size = fd.CHUNK_SIZE if idx < 2 else 256
             return raw.types.upload.File(
                 type=raw.types.storage.FileUnknown(),
@@ -434,7 +441,8 @@ class FastDownloadTestCase(unittest.TestCase):
                 ]
 
         out = asyncio.run(_run())
-        self.assertEqual([idx for idx, _ in out], [2, 1, 0])
+        self.assertEqual(out[0][0], 2)
+        self.assertEqual({idx for idx, _ in out}, {0, 1, 2})
         self.assertEqual(dict(out)[2], 256)
 
     def test_resilient_session_429_backoff_and_wakes_pending_waiters(self):

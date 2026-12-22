@@ -14,7 +14,7 @@ from module import disk_reservations as dr
 class DiskReservationsTestCase(unittest.TestCase):
     def test_reserve_commit_release_same_device(self):
         ledger = dr.DiskReservationLedger(default_min_free_bytes=100)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             fake_usage = SimpleNamespace(free=1000)
             with mock.patch.object(
                 dr.shutil, "disk_usage", return_value=fake_usage
@@ -37,7 +37,7 @@ class DiskReservationsTestCase(unittest.TestCase):
 
     def test_missing_directory_walks_up_and_different_device_independent(self):
         ledger = dr.DiskReservationLedger(default_min_free_bytes=0)
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             nested = os.path.join(tmp, "a", "b", "c")
             fake_usage = SimpleNamespace(free=500)
             with mock.patch.object(dr.shutil, "disk_usage", return_value=fake_usage):

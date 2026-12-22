@@ -97,7 +97,7 @@ class CloudDriveTestCase(unittest.TestCase):
         self.assertIsNone(CloudDrive.aligo_mkdir(config, "/remote"))
 
     def test_zip_file(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             file_path = os.path.join(tmp, "sample.txt")
             with open(file_path, "w", encoding="utf-8") as handle:
                 handle.write("hello")
@@ -107,7 +107,7 @@ class CloudDriveTestCase(unittest.TestCase):
             self.assertNotEqual(zip_path, file_path)
 
     def test_rclone_upload_file_success_and_delete(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             local_file = os.path.join(tmp, "video.mp4")
             with open(local_file, "wb") as handle:
                 handle.write(b"data")
@@ -131,7 +131,7 @@ class CloudDriveTestCase(unittest.TestCase):
             self.assertFalse(os.path.exists(local_file))
 
     def test_rclone_upload_file_zip_and_progress_callback(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             local_file = os.path.join(tmp, "video.mp4")
             with open(local_file, "wb") as handle:
                 handle.write(b"data")
@@ -187,7 +187,7 @@ class CloudDriveTestCase(unittest.TestCase):
         self.assertFalse(_run(CloudDrive.upload_file(config, "/tmp", "/tmp/a")))
 
     def test_aligo_upload_file_success(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             local_file = os.path.join(tmp, "video.mp4")
             with open(local_file, "wb") as handle:
                 handle.write(b"data")
@@ -207,7 +207,7 @@ class CloudDriveTestCase(unittest.TestCase):
             self.assertEqual(config.dir_cache["/remote/"], "folder")
 
     def test_aligo_upload_file_zip(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             local_file = os.path.join(tmp, "video.mp4")
             with open(local_file, "wb") as handle:
                 handle.write(b"data")
@@ -264,7 +264,7 @@ class CloudDriveTestCase(unittest.TestCase):
 
 class RcloneArgumentHardeningTestCase(unittest.TestCase):
     def test_rclone_upload_places_options_before_argument_terminator(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             local_file = os.path.join(tmp, "-leading-dash.mp4")
             with open(local_file, "wb") as handle:
                 handle.write(b"data")

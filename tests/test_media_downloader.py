@@ -1038,7 +1038,7 @@ class MediaDownloaderTestCase(unittest.TestCase):
         rest_app(MOCK_CONF)
         import tempfile
 
-        with tempfile.TemporaryDirectory() as tmp_dir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp_dir:
             old_db = getattr(app, "state_db_path", "")
             app.state_db_path = os.path.join(tmp_dir, "tmd.db")
             try:

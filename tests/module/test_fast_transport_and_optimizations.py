@@ -66,7 +66,7 @@ class Phase0ControlPlaneOptimizationsTestCase(unittest.TestCase):
     """Verify lazy fetch_message, zero sleep(0.5), small-file fast path, and O(1) bitmap."""
 
     def test_lazy_fetch_message_skips_upfront_rpc_and_no_post_download_sleep(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             prev_save = media_downloader.app.save_path
             prev_temp = media_downloader.app.temp_save_path
             media_downloader.app.save_path = tmp
@@ -148,7 +148,7 @@ class Phase0ControlPlaneOptimizationsTestCase(unittest.TestCase):
                 media_downloader.app.temp_save_path = prev_temp
 
     def test_expired_file_ref_refreshes_immediately_without_60s_backoff(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             prev_save = media_downloader.app.save_path
             prev_temp = media_downloader.app.temp_save_path
             media_downloader.app.save_path = tmp
@@ -238,7 +238,7 @@ class Phase0ControlPlaneOptimizationsTestCase(unittest.TestCase):
         async def fast_gen(*_a, **_kw):
             yield 0, payload
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "photo.jpg")
             bmap_path = rd.resume_bitmap_path(rd.resume_part_path(target))
             with mock.patch.object(
@@ -286,7 +286,7 @@ class Phase0ControlPlaneOptimizationsTestCase(unittest.TestCase):
         self.assertTrue(bm.is_complete())
         self.assertEqual(bm.total_done_bytes(), 3 * rd.CHUNK_SIZE + 100)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             cfg_path = os.path.join(tmp, "config.yaml")
             data_path = os.path.join(tmp, "data.yaml")
             app_inst = Application(cfg_path, data_path, "test_app")
@@ -492,8 +492,9 @@ class Phase2PipelinePoolDcCdnTestCase(unittest.TestCase):
             ("91.105.192.101", 443),
         )
 
+    @unittest.skipIf(os.name == "nt", "POSIX file modes are not available on Windows")
     def test_persistent_dc_auth_key_store_uses_0600_in_sessions_dir(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             cli = SimpleNamespace(workdir=tmp, name="unit_client", in_memory=False)
             key = os.urandom(256)
             ft.put_cached_dc_auth_key(cli, dc_id=4, test_mode=False, auth_key=key)
@@ -838,7 +839,7 @@ class Phase3RoutingAndAccountPoolTestCase(unittest.TestCase):
         self.assertIs(origin_map[801][0], user_cli)
 
         # Downloading uses user_cli first; if user_cli fails BadRequest, falls back to bot_cli.
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             prev_save = media_downloader.app.save_path
             prev_temp = media_downloader.app.temp_save_path
             media_downloader.app.save_path = tmp
@@ -1357,7 +1358,7 @@ class ReviewFixesRegressionTestCase(unittest.TestCase):
             async def stop(self):
                 return None
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             cli = _WeakFakeClient(
                 max_concurrent_transmissions=4,
                 workdir=tmp,
@@ -1432,7 +1433,7 @@ class ReviewFixesRegressionTestCase(unittest.TestCase):
         self.assertEqual(fn(10, 50), 24)
 
     def test_off_loop_yaml_persistence_generation_guard_prevents_stale_overwrite(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             cfg_path = os.path.join(tmp, "config.yaml")
             data_path = os.path.join(tmp, "data.yaml")
             app_inst = Application(cfg_path, data_path, "gen_test")
@@ -1943,7 +1944,7 @@ class Wave2PerformanceOptimizationsTestCase(unittest.TestCase):
             if down >= rd.CHUNK_SIZE:
                 paused["flag"] = True
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "video.mp4")
             with mock.patch.object(
                 rd,
@@ -1986,7 +1987,7 @@ class Wave2PerformanceOptimizationsTestCase(unittest.TestCase):
             ds._live_keys.clear()  # pylint: disable=protected-access
 
         try:
-            with tempfile.TemporaryDirectory() as tmp:
+            with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
                 task_store.configure_sqlite(os.path.join(tmp, "stat.db"))
                 for mid in range(1, 201):
                     ds.mark_download_finished(
@@ -2020,7 +2021,7 @@ class Wave2PerformanceOptimizationsTestCase(unittest.TestCase):
                 ds._live_keys.clear()  # pylint: disable=protected-access
 
     def test_default_transmissions_floor_and_scan_backpressure(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             app_inst = Application(
                 os.path.join(tmp, "c.yaml"),
                 os.path.join(tmp, "d.yaml"),
@@ -2096,7 +2097,7 @@ class Wave2PerformanceOptimizationsTestCase(unittest.TestCase):
         asyncio.run(_run_bp())
 
     def test_download_task_passes_prefetched_record_and_skips_redundant_get_task(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             prev_save = media_downloader.app.save_path
             prev_temp = media_downloader.app.temp_save_path
             prev_types = list(media_downloader.app.media_types)
@@ -2619,7 +2620,7 @@ class Wave3RealWorldOptimizationsTestCase(unittest.TestCase):
         asyncio.run(_run())
 
     def test_task_store_batch_known_key_cache_skips_per_message_selects(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             task_store.configure_sqlite(os.path.join(tmp, "batch_scan.db"))
             try:
                 # Seed 1 pre-existing record with resume state.

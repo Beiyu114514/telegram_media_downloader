@@ -98,7 +98,7 @@ class ChatValidationTestCase(unittest.TestCase):
 
 class ApplicationChatCrudTestCase(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.config_path = os.path.join(self.tmpdir.name, "config.yaml")
         self.data_path = os.path.join(self.tmpdir.name, "data.yaml")
         with open(self.config_path, "w", encoding="utf-8") as f:
@@ -245,7 +245,7 @@ class ApplicationChatCrudTestCase(unittest.TestCase):
 
 class WebChatsApiTestCase(unittest.TestCase):
     def setUp(self):
-        self.tmpdir = tempfile.TemporaryDirectory()
+        self.tmpdir = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.config_path = os.path.join(self.tmpdir.name, "config.yaml")
         self.data_path = os.path.join(self.tmpdir.name, "data.yaml")
         with open(self.config_path, "w", encoding="utf-8") as f:
@@ -442,7 +442,7 @@ class RuntimeChatHooksTestCase(unittest.TestCase):
 
         from module import download_stat, task_hub, task_store
 
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmpdir:
             db_path = os.path.join(tmpdir, "chats_cleanup.db")
             part_path = os.path.join(tmpdir, "old.mp4.resume.part")
             with open(part_path, "wb") as fh:

@@ -208,7 +208,10 @@ class ApplicationConfigTestCase(unittest.TestCase):
         app = Application("", "")
         app.save_path = "/root"
         app.file_path_prefix = ["media_type"]
-        self.assertEqual(app.get_file_save_path("video", "chat", "date"), "/root/video")
+        self.assertEqual(
+            app.get_file_save_path("video", "chat", "date"),
+            os.path.join("/root", "video"),
+        )
         app.file_name_prefix = ["message_id", "file_name", "caption"]
         self.assertEqual(app.get_file_name(1, "file", "caption"), "1 - file - caption")
         self.assertEqual(app.get_file_name(1, None, None), "1")
@@ -282,7 +285,7 @@ class ApplicationConfigTestCase(unittest.TestCase):
             set_lang.assert_called_once_with(app_module.Language.ZH)
         self.assertEqual(app.language, app_module.Language.ZH)
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             app.session_file_path = os.path.join(tmp, "sessions")
             with mock.patch.object(
                 app.cloud_drive_config, "pre_run"

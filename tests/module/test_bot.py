@@ -30,7 +30,7 @@ def _mock_create_task(result=None):
 
 class _BotTestBase(unittest.TestCase):
     def setUp(self):
-        self._db_tmp = tempfile.TemporaryDirectory()
+        self._db_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         state_db.configure_db(os.path.join(self._db_tmp.name, "tmd.db"))
         self._snapshot = dict(bot_module._bot.__dict__)
         bot_module._bot.task_node = {}
@@ -104,7 +104,7 @@ class DownloadBotCoreTestCase(_BotTestBase):
         self.assertTrue(bot.assign_config({"download_filter": "x"}))
         self.assertEqual(bot.download_filter, "x")
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             bot.config_path = os.path.join(tmp, "bot.yaml")
             bot.update_config()
             with open(bot.config_path, encoding="utf-8") as handle:
@@ -134,7 +134,7 @@ class DownloadBotCoreTestCase(_BotTestBase):
         fake_bot.add_handler = mock.Mock()
         fake_bot.stop = mock.AsyncMock()
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             config_path = os.path.join(tmp, "bot.yaml")
             with open(config_path, "w", encoding="utf-8") as handle:
                 handle.write("download_filter: test\n")
@@ -189,7 +189,7 @@ class DownloadBotCoreTestCase(_BotTestBase):
         fake_bot.get_me = mock.AsyncMock(return_value=SimpleNamespace(id=99))
         fake_bot.set_bot_commands = mock.AsyncMock()
         fake_bot.add_handler = mock.Mock()
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             bot.config_path = os.path.join(tmp, "missing.yaml")
             with mock.patch.object(
                 bot_module.pyrogram, "Client", return_value=fake_bot

@@ -124,7 +124,7 @@ class SpeedLimiterTestCase(unittest.TestCase):
                 return False
 
         fake_limiter = _AbortLimiter()
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             target = os.path.join(tmp, "throttled.bin")
             with mock.patch.object(rd, "FileId", _FakeFileId):
                 outcome = asyncio.run(

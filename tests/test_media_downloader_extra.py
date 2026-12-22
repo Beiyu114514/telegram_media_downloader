@@ -109,7 +109,7 @@ async def _fetch_identity(_client, message):
 
 class MediaDownloaderExtraTestCase(unittest.TestCase):
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.task_file = os.path.join(self.tmp.name, "tasks.json")
         task_store.configure(self.task_file)
         task_store.reset()

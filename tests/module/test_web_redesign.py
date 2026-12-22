@@ -27,7 +27,7 @@ class WebRedesignApiTestCase(unittest.TestCase):
     """Verify summary enrichments, task cancellation, clear-done, and /bot API."""
 
     def setUp(self):
-        self._db_tmp = tempfile.TemporaryDirectory()
+        self._db_tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         state_db.configure_db(os.path.join(self._db_tmp.name, "tmd.db"))
         self.flask_app = get_flask_app()
         self.flask_app.config.update(

@@ -260,7 +260,7 @@ class DownloadThumbnailTestCase(unittest.TestCase):
         self.assertIsNone(_run(pe.download_thumbnail(mock.Mock(), "/tmp", message)))
 
     def test_download_thumbnail_success(self):
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             thumb = SimpleNamespace(file_size=3)
             message = SimpleNamespace(
                 id=1,
@@ -327,7 +327,7 @@ class UploadTestCase(unittest.TestCase):
             )
         )
 
-        with tempfile.TemporaryDirectory() as tmp:
+        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
             path = os.path.join(tmp, "f.mp4")
             open(path, "w", encoding="utf-8").close()
             with mock.patch.object(
