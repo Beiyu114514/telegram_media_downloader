@@ -758,7 +758,7 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
     *, hide_file_name: bool = False, limit: int = MAX_LIVE_SNAPSHOT_TASKS
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Build capped downloading DTOs and exact counts without parsing history JSON."""
-    raw_mem, global_state, total_speed = download_stat.get_download_snapshot()
+    raw_mem, global_state, total_speed = download_stat.get_live_download_snapshot()
     global_paused = global_state is DownloadState.StopDownload
     safe_limit = max(1, int(limit))
     mem_keys = {
@@ -961,16 +961,7 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
 
 def _find_mem_stat(chat_id: Any, message_id: Any) -> Optional[dict[str, Any]]:
     """Return a copy of the matching in-memory stat row if present."""
-    raw_mem, _, _ = download_stat.get_download_snapshot()
-    target_chat = str(chat_id)
-    target_msg = str(message_id)
-    for raw_chat, messages in raw_mem.items():
-        if str(raw_chat) != target_chat:
-            continue
-        for raw_msg, stat in messages.items():
-            if str(raw_msg) == target_msg:
-                return dict(stat)
-    return None
+    return download_stat.get_task_stat(chat_id, message_id)
 
 
 def pause_task(task_key: str, *, paused_by: str = "task") -> Tuple[bool, str]:

@@ -29,6 +29,7 @@ import sys
 import threading
 import time
 from binascii import crc32
+from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
 from typing import Any, Dict, List, Optional, Tuple, Type, cast
@@ -76,6 +77,83 @@ for _name in dir(raw.types.storage):
 
 _uvloop_checked = False
 _uvloop_installed = False
+_proxy_exec_lock = threading.Lock()
+_proxy_connect_executor: Optional[ThreadPoolExecutor] = None
+_linux_buf_policy_lock = threading.Lock()
+_linux_buf_policy: Optional[Tuple[bool, bool]] = None
+
+
+def _read_proc_ints(path: str) -> List[int]:
+    """Read whitespace-separated integers from a Linux ``/proc/sys`` file."""
+    try:
+        with open(path, "r", encoding="ascii") as fh:
+            return [int(tok) for tok in fh.read().strip().split()]
+    except (OSError, ValueError):
+        return []
+
+
+def _linux_tcp_buf_policy() -> Tuple[bool, bool]:
+    """Return ``(set_rcvbuf, set_sndbuf)`` without breaking Linux TCP DRS autotuning.
+
+    On default Linux/Docker hosts ``net.core.rmem_max`` is only 208 KiB while
+    ``net.ipv4.tcp_rmem`` autotunes up to 6 MiB via Dynamic Right-Sizing
+    (``tcp_moderate_rcvbuf=1``).  Calling ``setsockopt(SO_RCVBUF, 4 MiB)`` sets
+    ``SOCK_RCVBUF_LOCK``, disables DRS permanently, and clamps the TCP window
+    to ``2 * rmem_max`` (~416 KiB) — shrinking high-RTT windows by ~10x.
+    Only set explicit buffer sizes on non-Linux OSes or when kernel ``rmem_max``
+    / ``wmem_max`` is configured at least as large as the autotuning ceiling.
+    """
+    global _linux_buf_policy  # pylint: disable=global-statement
+    with _linux_buf_policy_lock:
+        if _linux_buf_policy is not None:
+            return _linux_buf_policy
+        if sys.platform != "linux":
+            _linux_buf_policy = (True, True)
+            return _linux_buf_policy
+        drs_vals = _read_proc_ints("/proc/sys/net/ipv4/tcp_moderate_rcvbuf")
+        rmem_max_vals = _read_proc_ints("/proc/sys/net/core/rmem_max")
+        wmem_max_vals = _read_proc_ints("/proc/sys/net/core/wmem_max")
+        tcp_rmem_vals = _read_proc_ints("/proc/sys/net/ipv4/tcp_rmem")
+        tcp_wmem_vals = _read_proc_ints("/proc/sys/net/ipv4/tcp_wmem")
+
+        drs_enabled = bool(drs_vals[0]) if drs_vals else True
+        rmem_max = rmem_max_vals[0] if rmem_max_vals else 0
+        wmem_max = wmem_max_vals[0] if wmem_max_vals else 0
+        tcp_rmem_max = tcp_rmem_vals[2] if len(tcp_rmem_vals) >= 3 else 0
+        tcp_wmem_max = tcp_wmem_vals[2] if len(tcp_wmem_vals) >= 3 else 0
+
+        set_rcvbuf = bool(
+            (not drs_enabled and rmem_max >= FAST_SOCKET_RCVBUF)
+            or (
+                rmem_max >= FAST_SOCKET_RCVBUF
+                and (tcp_rmem_max == 0 or rmem_max >= tcp_rmem_max)
+            )
+        )
+        set_sndbuf = bool(
+            wmem_max >= FAST_SOCKET_SNDBUF
+            and (tcp_wmem_max == 0 or wmem_max >= tcp_wmem_max)
+        )
+        _linux_buf_policy = (set_rcvbuf, set_sndbuf)
+        return _linux_buf_policy
+
+
+def _reset_linux_buf_policy_cache() -> None:
+    """Clear cached Linux TCP buffer policy (used by unit tests)."""
+    global _linux_buf_policy  # pylint: disable=global-statement
+    with _linux_buf_policy_lock:
+        _linux_buf_policy = None
+
+
+def _get_proxy_connect_executor() -> ThreadPoolExecutor:
+    """Return a dedicated thread pool for blocking SOCKS5 proxy handshakes."""
+    global _proxy_connect_executor  # pylint: disable=global-statement
+    with _proxy_exec_lock:
+        if _proxy_connect_executor is None:
+            _proxy_connect_executor = ThreadPoolExecutor(
+                max_workers=16,
+                thread_name_prefix="FastProxyConnect",
+            )
+        return _proxy_connect_executor
 
 
 def create_event_loop() -> asyncio.AbstractEventLoop:
@@ -138,14 +216,17 @@ def tune_socket(sock: Any) -> None:
                 sock.setsockopt(socket.IPPROTO_TCP, opt, val)
             except OSError:
                 pass
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, FAST_SOCKET_RCVBUF)
-    except OSError:
-        pass
-    try:
-        sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, FAST_SOCKET_SNDBUF)
-    except OSError:
-        pass
+    set_rcvbuf, set_sndbuf = _linux_tcp_buf_policy()
+    if set_rcvbuf:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, FAST_SOCKET_RCVBUF)
+        except OSError:
+            pass
+    if set_sndbuf:
+        try:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, FAST_SOCKET_SNDBUF)
+        except OSError:
+            pass
 
 
 class FastTCP(TCP):
@@ -215,7 +296,7 @@ class FastTCP(TCP):
                 _close_sock_once()
 
         loop = asyncio.get_running_loop()
-        fut = loop.run_in_executor(None, _connect_blocking)
+        fut = loop.run_in_executor(_get_proxy_connect_executor(), _connect_blocking)
         fut.add_done_callback(
             lambda _done: _close_sock_once() if aborted.is_set() else None
         )
@@ -536,6 +617,9 @@ def update_dc_options(config_obj: Any, *, test_mode: bool = False) -> int:
         return 0
     with _dc_options_lock:
         for key, addrs in grouped.items():
+            # Prefer standard HTTPS port 443 first (less likely to be filtered
+            # by firewalls/proxies than 80 or 5222) while preserving multi-IP RR.
+            addrs.sort(key=lambda pair: (0 if pair[1] == 443 else 1, pair[1]))
             _dc_options_table[key] = addrs
         _dc_options_populated.add(bool(test_mode))
     return count
@@ -616,6 +700,47 @@ class FastConnection(Connection):  # pylint: disable=too-many-instance-attribute
         self.protocol_factory = wrap_protocol_factory(protocol_factory)
         self.address = resolve_dc_address(dc_id, test_mode, ipv6, media, is_cdn=is_cdn)
         self.protocol: Optional[TCP] = None
+
+    async def connect(self) -> None:
+        """Connect with per-attempt DC endpoint rotation across live ``dc_options``."""
+        for attempt in range(Connection.MAX_CONNECTION_ATTEMPTS):
+            if attempt > 0:
+                next_addr = resolve_dc_address(
+                    self.dc_id,
+                    self.test_mode,
+                    self.ipv6,
+                    self.media,
+                    is_cdn=self.is_cdn,
+                )
+                self.address = next_addr
+            self.protocol = self.protocol_factory(
+                ipv6=self.ipv6, proxy=cast(Any, self.proxy)
+            )
+            try:
+                log.info("Connecting to DC%s %s...", self.dc_id, self.address)
+                await self.protocol.connect(self.address)
+            except OSError as exc:
+                log.warning(
+                    "Unable to connect to DC%s %s: %s",
+                    self.dc_id,
+                    self.address,
+                    exc,
+                )
+                if self.protocol is not None:
+                    await self.protocol.close()
+                await asyncio.sleep(0.3 if attempt == 0 else 1.0)
+            else:
+                log.info(
+                    "Connected! %s DC%s%s - IPv%s (%s)",
+                    "Test" if self.test_mode else "Production",
+                    self.dc_id,
+                    " (media)" if self.media else "",
+                    "6" if self.ipv6 else "4",
+                    self.address,
+                )
+                return
+        log.warning("Connection failed for DC%s!", self.dc_id)
+        raise ConnectionError
 
 
 # ---------------------------------------------------------------------------

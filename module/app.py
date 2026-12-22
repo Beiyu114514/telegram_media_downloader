@@ -641,7 +641,9 @@ class Application:  # pylint: disable=too-many-public-methods
         else:
             logger.warning("max_concurrent_chats is not int")
 
-        self.max_concurrent_transmissions = self.max_download_task * 5
+        self.max_concurrent_transmissions = max(
+            self.max_download_task * 5, fast_download.MAX_DC_POOL_SIZE * 2
+        )
 
         if "max_concurrent_transmissions" in _config:
             raw_transmissions = _config.get("max_concurrent_transmissions")

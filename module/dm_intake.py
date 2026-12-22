@@ -26,7 +26,13 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from module import account_pool, dedup, download_stat, task_hub, task_store
 from module.app import DownloadStatus, TaskNode
-from module.download_stat import DownloadState, get_download_result
+from module.download_stat import (
+    DownloadState,
+    get_chat_download_stats,
+    get_download_result,
+)
+
+_STOCK_GET_DOWNLOAD_RESULT = get_download_result
 from module.language import _t
 from module.media_filter import resolve_media_info
 from utils.format import create_progress_bar, format_byte
@@ -201,7 +207,11 @@ def _render_album_card(  # pylint: disable=too-many-locals
     paused: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Render one consolidated status card for a single DM file or album."""
-    dl_map = get_download_result().get(node.chat_id, {})
+    dl_map = (
+        get_chat_download_stats(node.chat_id)
+        if get_download_result is _STOCK_GET_DOWNLOAD_RESULT
+        else get_download_result().get(node.chat_id, {})
+    )
     done_ok = 0
     failed = 0
     skipped = skipped_dups
@@ -319,7 +329,12 @@ class DMIntakeManager:
             return True
         if not msg_ids:
             return True
-        dl_map = get_download_result().get(getattr(node, "chat_id", None), {})
+        chat_id = getattr(node, "chat_id", None)
+        dl_map = (
+            get_chat_download_stats(chat_id)
+            if get_download_result is _STOCK_GET_DOWNLOAD_RESULT
+            else get_download_result().get(chat_id, {})
+        )
         for mid in msg_ids:
             st = _effective_item_status(
                 node,

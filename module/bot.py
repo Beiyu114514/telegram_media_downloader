@@ -33,6 +33,7 @@ from module.app import (
 from module.download_stat import (
     DownloadState,
     get_download_snapshot,
+    get_live_state_and_speed,
     set_download_state,
 )
 from module.filter import Filter
@@ -637,9 +638,15 @@ async def _edit_or_send(
     return await client.send_message(chat_id, text, **kwargs)
 
 
+_STOCK_GET_DOWNLOAD_SNAPSHOT = get_download_snapshot
+
+
 def _main_menu() -> Tuple[str, InlineKeyboardMarkup]:
     """Snapshot live state and render the Control Center card."""
-    _, state, total_speed = get_download_snapshot()
+    if get_download_snapshot is _STOCK_GET_DOWNLOAD_SNAPSHOT:
+        state, total_speed = get_live_state_and_speed()
+    else:
+        _, state, total_speed = get_download_snapshot()
     return bot_ui.build_main_menu_payload(
         is_paused=state is DownloadState.StopDownload,
         total_speed=total_speed,

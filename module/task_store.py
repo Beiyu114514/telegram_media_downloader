@@ -15,6 +15,7 @@ import contextvars
 import json
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -58,6 +59,7 @@ _active_sqlite_batches: int = 0
 _sqlite_seq_counter: int = 0
 _sqlite_key_seq: Dict[str, int] = {}
 _sqlite_trim_counter: int = 0
+_sqlite_write_gen: int = 0
 
 
 class _BatchState:
@@ -71,6 +73,7 @@ class _BatchState:
         "max_interval",
         "sqlite_ops",
         "sqlite_mode",
+        "known_keys_cache",
     )
 
     def __init__(self, max_ops: int, max_interval: float, *, sqlite_mode: bool = False):
@@ -81,6 +84,7 @@ class _BatchState:
         self.max_interval = max_interval
         self.sqlite_ops: Dict[str, tuple[int, dict, bool]] = {}
         self.sqlite_mode = sqlite_mode
+        self.known_keys_cache: Optional[tuple[int, set[str]]] = None
 
 
 _batch_state: contextvars.ContextVar[Optional[_BatchState]] = contextvars.ContextVar(
@@ -341,6 +345,7 @@ def _should_trim_history_locked() -> bool:
 
 def _sqlite_upsert(record: dict, *, trim_history: bool = False) -> None:
     """Insert or replace one task record in SQLite, optionally trimming history."""
+    global _sqlite_write_gen  # pylint: disable=global-statement
     key = str(record["key"])
     _next_key_seq_locked(key)
     do_trim = trim_history and _should_trim_history_locked()
@@ -348,10 +353,20 @@ def _sqlite_upsert(record: dict, *, trim_history: bool = False) -> None:
         conn.execute(_SQLITE_UPSERT_SQL, _sqlite_record_params(record))
         if do_trim:
             _sqlite_trim_history(conn)
+    _sqlite_write_gen += 1
+
+
+def _notify_terminal_persisted(chat_id: Any, message_id: Any) -> None:
+    """Inform ``download_stat`` that a terminal task is safely committed in store."""
+    mod = sys.modules.get("module.download_stat")
+    mark_fn = getattr(mod, "mark_terminal_persisted", None) if mod is not None else None
+    if callable(mark_fn):
+        mark_fn(chat_id, message_id)
 
 
 def _sqlite_flush_ops_locked(state: _BatchState) -> None:
     """Commit buffered SQLite upserts in a single transaction, skipping stale keys."""
+    global _sqlite_write_gen  # pylint: disable=global-statement
     if not state.sqlite_ops:
         state.dirty = False
         state.pending_ops = 0
@@ -374,6 +389,15 @@ def _sqlite_flush_ops_locked(state: _BatchState) -> None:
             )
             if trim_needed:
                 _sqlite_trim_history(conn)
+        _sqlite_write_gen += 1
+        if state.known_keys_cache is not None:
+            _, cached_keys = state.known_keys_cache
+            for rec in to_write:
+                cached_keys.add(str(rec["key"]))
+            state.known_keys_cache = (_sqlite_write_gen, cached_keys)
+        for rec in to_write:
+            if rec.get("status") in HISTORY_STATUSES:
+                _notify_terminal_persisted(rec.get("chat_id"), rec.get("message_id"))
     state.sqlite_ops.clear()
     state.dirty = False
     state.pending_ops = 0
@@ -400,6 +424,18 @@ def _write_sqlite_record_locked(record: dict, *, trim_history: bool = False) -> 
     _sqlite_upsert(record, trim_history=trim_history)
 
 
+def _ensure_batch_known_keys_locked(state: _BatchState) -> set[str]:
+    """Load existing SQLite task keys once per batch to avoid per-message SELECTs."""
+    cache = state.known_keys_cache
+    if cache is not None and cache[0] == _sqlite_write_gen:
+        return cache[1]
+    with _sqlite_db().connect() as conn:
+        rows = conn.execute("SELECT key FROM tasks").fetchall()
+    keys = {str(row["key"]) for row in rows}
+    state.known_keys_cache = (_sqlite_write_gen, keys)
+    return keys
+
+
 def _sqlite_get(key: str) -> Optional[dict]:
     """Fetch a single task record from SQLite (overlaying active context batch)."""
     state = _batch_state.get()
@@ -407,6 +443,9 @@ def _sqlite_get(key: str) -> Optional[dict]:
         buffered = state.sqlite_ops.get(key)
         if buffered is not None:
             return _copy(buffered[1])
+        known = _ensure_batch_known_keys_locked(state)
+        if key not in known:
+            return None
     with _sqlite_db().connect() as conn:
         row = conn.execute("SELECT * FROM tasks WHERE key = ?", (key,)).fetchone()
     return _record_from_row(row) if row is not None else None
@@ -843,6 +882,18 @@ def mark_downloading(
         return _copy(record)
 
 
+def _persist_finished_locked(record: dict, chat_id: Any, message_id: Any) -> None:
+    """Persist a finished task record and notify ``download_stat`` once committed."""
+    if _use_sqlite():
+        _write_sqlite_record_locked(record, trim_history=True)
+        state = _batch_state.get()
+        if state is None or not state.sqlite_mode or not state.sqlite_ops:
+            _notify_terminal_persisted(chat_id, message_id)
+    else:
+        _persist_locked()
+        _notify_terminal_persisted(chat_id, message_id)
+
+
 # pylint: disable=too-many-arguments
 def mark_finished(
     chat_id: Any,
@@ -924,10 +975,7 @@ def mark_finished(
             record["error"] = str(error)
         if skip_reason is not None:
             record["skip_reason"] = str(skip_reason)
-        if _use_sqlite():
-            _write_sqlite_record_locked(record, trim_history=True)
-        else:
-            _persist_locked()
+        _persist_finished_locked(record, resolved_chat_id, message_id)
         return _copy(record)
 
 

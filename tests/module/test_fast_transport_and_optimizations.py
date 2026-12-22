@@ -33,6 +33,7 @@ from module import (
 )
 from module import bot as bot_module
 from module import dm_intake
+from module import download_stat as ds
 from module import fast_download as fd
 from module import fast_transport as ft
 from module import resumable_download as rd
@@ -568,20 +569,31 @@ class Phase2PipelinePoolDcCdnTestCase(unittest.TestCase):
         self.assertGreaterEqual(seen_on_first_yield, 3)
 
     def test_shared_slot_timeout_isolation_and_single_file_auto_scaling(self):
-        client = _WeakFakeClient(max_concurrent_transmissions=12)
+        client = _WeakFakeClient(max_concurrent_transmissions=25)
         aimd = fd.get_aimd_controller(client, base_depth=4)
-        # Auto mode scales single large file up to DC pool cap (8).
+        # Auto mode scales single large file to 2x DC pool cap (16) by default,
+        # bounded by max_trans, and steps up to 3x (24) on fast links.
         fd._adjust_active_files(client, 1)  # pylint: disable=protected-access
         try:
-            depth = fd._resolve_window_depth(  # pylint: disable=protected-access
+            depth_capped = fd._resolve_window_depth(  # pylint: disable=protected-access
                 client, aimd, remaining_now=100, max_trans=12, explicit_depth=False
             )
-            self.assertEqual(depth, fd.effective_dc_pool_size(12))
+            self.assertEqual(depth_capped, 12)
+            depth_2x = fd._resolve_window_depth(  # pylint: disable=protected-access
+                client, aimd, remaining_now=100, max_trans=25, explicit_depth=False
+            )
+            self.assertEqual(depth_2x, fd.effective_dc_pool_size(25) * 2)
+            estimator = fd.get_speed_estimator(client)
+            estimator.on_sample(10 * 1024 * 1024 * 8, 1000.0)
+            depth_3x = fd._resolve_window_depth(  # pylint: disable=protected-access
+                client, aimd, remaining_now=100, max_trans=25, explicit_depth=False
+            )
+            self.assertEqual(depth_3x, fd.effective_dc_pool_size(25) * 3)
             # After AIMD backoff, auto mode strictly obeys backed-off depth (2).
             aimd.on_flood_wait(5.0)
             depth_after_flood = (
                 fd._resolve_window_depth(  # pylint: disable=protected-access
-                    client, aimd, remaining_now=100, max_trans=12, explicit_depth=False
+                    client, aimd, remaining_now=100, max_trans=25, explicit_depth=False
                 )
             )
             self.assertEqual(depth_after_flood, 2)
@@ -1523,3 +1535,1110 @@ class ReviewFixesRegressionTestCase(unittest.TestCase):
         with mock.patch.object(ft.socks, "socksocket", _SlowSock):
             asyncio.run(_run_proxy_timeout())
         self.assertTrue(timeout_closed.wait(timeout=2.0))
+
+
+class Wave2PerformanceOptimizationsTestCase(unittest.TestCase):
+    """Verify Wave-2 (Phases 4A-4C) protocol, pool, pipeline, disk, stat, and queue fixes."""
+
+    def tearDown(self):
+        asyncio.run(fd.close_all_pools())
+
+    def test_pipelined_out_of_order_msg_id_allowed_while_replay_and_evicted_rejected(
+        self,
+    ):
+        import time as _time  # pylint: disable=import-outside-toplevel
+
+        auth_key = os.urandom(256)
+        auth_key_id = hashlib.sha1(auth_key).digest()[-8:]
+        session_id = os.urandom(8)
+
+        async def _run():
+            closed = {"count": 0}
+            fake_client = SimpleNamespace(
+                disconnect_handler=None, handle_updates=mock.AsyncMock()
+            )
+            sess = fd.ResilientSession(
+                fake_client, dc_id=2, auth_key=auth_key, test_mode=False, is_media=True
+            )
+            sess.session_id = session_id
+            sess.salt = 999
+            sess.is_started.set()
+
+            async def _close():
+                closed["count"] += 1
+
+            sess.connection = SimpleNamespace(close=_close, send=mock.AsyncMock())
+            now_s = int(_time.time())
+            t_older = (now_s << 32) | 1
+            t_newer = (now_s << 32) | 5
+
+            # Server returns newer msg_id first, then slightly older pipelined msg_id.
+            p_newer = _pack_incoming_mtproto(
+                raw.types.Pong(msg_id=t_newer - 1, ping_id=1),
+                auth_key=auth_key,
+                auth_key_id=auth_key_id,
+                session_id=session_id,
+                msg_id=t_newer,
+                seq_no=1,
+            )
+            p_older = _pack_incoming_mtproto(
+                raw.types.Pong(msg_id=t_older - 1, ping_id=2),
+                auth_key=auth_key,
+                auth_key_id=auth_key_id,
+                session_id=session_id,
+                msg_id=t_older,
+                seq_no=3,
+            )
+            await sess.handle_packet(p_newer)
+            await sess.handle_packet(p_older)
+            self.assertEqual(closed["count"], 0)
+            self.assertEqual(len(sess.stored_msg_ids), 2)
+
+            # Exact duplicate replay MUST still reject and close.
+            p_dup = _pack_incoming_mtproto(
+                raw.types.Pong(msg_id=t_older - 1, ping_id=2),
+                auth_key=auth_key,
+                auth_key_id=auth_key_id,
+                session_id=session_id,
+                msg_id=t_older,
+                seq_no=2,
+            )
+            await sess.handle_packet(p_dup)
+            self.assertEqual(closed["count"], 1)
+
+            # Evicted watermark MUST reject older msg_ids strictly.
+            sess._min_evicted_msg_id = t_newer  # pylint: disable=protected-access
+            p_below = _pack_incoming_mtproto(
+                raw.types.Pong(msg_id=t_older - 1, ping_id=3),
+                auth_key=auth_key,
+                auth_key_id=auth_key_id,
+                session_id=session_id,
+                msg_id=t_older - 4,
+                seq_no=4,
+            )
+            await sess.handle_packet(p_below)
+            self.assertEqual(closed["count"], 2)
+
+        asyncio.run(_run())
+
+    def test_resilient_session_inline_pack_and_nonblocking_msgs_ack(self):
+        auth_key = os.urandom(256)
+        auth_key_id = hashlib.sha1(auth_key).digest()[-8:]
+        session_id = os.urandom(8)
+
+        async def _run():
+            fake_client = SimpleNamespace(
+                disconnect_handler=None, handle_updates=mock.AsyncMock()
+            )
+            sess = fd.ResilientSession(
+                fake_client, dc_id=2, auth_key=auth_key, test_mode=False, is_media=True
+            )
+            sess.session_id = session_id
+            sess.salt = 42
+            sess.is_started.set()
+            sent_payloads: list[bytes] = []
+
+            async def _fake_send(payload: bytes):
+                sent_payloads.append(payload)
+
+            sess.connection = SimpleNamespace(send=_fake_send, close=mock.AsyncMock())
+            loop = asyncio.get_running_loop()
+            sess.loop = loop
+
+            with mock.patch.object(
+                loop, "run_in_executor", side_effect=AssertionError("must pack inline")
+            ):
+                await sess.send(raw.functions.Ping(ping_id=7), wait_response=False)
+            self.assertEqual(len(sent_payloads), 1)
+
+            # Cancelled wait_response cleans up self.results without leaking.
+            wait_task = asyncio.create_task(
+                sess.send(
+                    raw.functions.Ping(ping_id=8), wait_response=True, timeout=5.0
+                )
+            )
+            await asyncio.sleep(0.01)
+            self.assertEqual(len(sess.results), 1)
+            wait_task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await wait_task
+            self.assertEqual(len(sess.results), 0)
+
+            # MsgsAck dispatch does not stall _dispatch_packet even when send blocks.
+            ack_started = asyncio.Event()
+            ack_release = asyncio.Event()
+
+            async def _blocking_send(_payload: bytes):
+                ack_started.set()
+                await ack_release.wait()
+
+            sess.connection = SimpleNamespace(
+                send=_blocking_send, close=mock.AsyncMock()
+            )
+            sess.pending_acks.update(range(1, sess.ACKS_THRESHOLD))
+            import time as _time  # pylint: disable=import-outside-toplevel
+
+            mid = (int(_time.time()) << 32) | 1
+            msg_obj = Message(
+                body=raw.types.Pong(msg_id=mid - 1, ping_id=9),
+                msg_id=mid,
+                seq_no=1,
+                length=16,
+            )
+            await asyncio.wait_for(
+                sess._dispatch_packet(msg_obj), timeout=0.5
+            )  # pylint: disable=protected-access
+            await asyncio.wait_for(ack_started.wait(), timeout=0.5)
+            ack_release.set()
+            if sess._ack_task is not None:  # pylint: disable=protected-access
+                await asyncio.wait_for(
+                    sess._ack_task, timeout=0.5
+                )  # pylint: disable=protected-access
+
+        asyncio.run(_run())
+
+    def test_pool_lock_free_parallel_acquire_nonblocking_release_and_salt_reuse(self):
+        import time as _time  # pylint: disable=import-outside-toplevel
+
+        async def _run():
+            client = _WeakFakeClient(max_concurrent_transmissions=4)
+            pool = fd._DCSessionPool(
+                client, dc_id=2, max_size=4
+            )  # pylint: disable=protected-access
+
+            class _SlowExtra:
+                def __init__(self, delay: float, salt: int = 0):
+                    self.auth_key = b"k" * 256
+                    self.test_mode = False
+                    self.salt = salt
+                    self.is_started = asyncio.Event()
+                    self._closing = False
+                    self._delay = delay
+
+                async def start(self):
+                    await asyncio.sleep(self._delay)
+                    self.is_started.set()
+
+                async def stop(self):
+                    self._closing = True
+
+                def mark_closing(self):
+                    self._closing = True
+
+            primary = _SlowExtra(0.0, salt=77777)
+            await primary.start()
+            pool._auth_key = primary.auth_key  # pylint: disable=protected-access
+            primary_slot = fd._SessionSlot(
+                primary, is_primary=True
+            )  # pylint: disable=protected-access
+            pool._slots.append(primary_slot)  # pylint: disable=protected-access
+
+            seen_salts: list[tuple[int, bool]] = []
+
+            def _fake_build(
+                _ak, _tm, *, initial_salt: int = 0, skip_initial_ping: bool = False
+            ):
+                seen_salts.append((initial_salt, skip_initial_ping))
+                return _SlowExtra(0.15, salt=initial_salt)
+
+            pool._build_resilient_session = _fake_build  # type: ignore[method-assign] # pylint: disable=protected-access
+
+            # Acquire primary, then concurrently acquire 3 extra slots AND release primary.
+            s0 = await pool.acquire()
+            self.assertIs(s0, primary_slot)
+            t0 = _time.monotonic()
+            extra_tasks = [asyncio.create_task(pool.acquire()) for _ in range(3)]
+            await asyncio.sleep(0.02)
+            # release() must NOT block behind the 150ms extra-session connects!
+            rel_t0 = _time.monotonic()
+            await pool.release(s0)
+            rel_ms = (_time.monotonic() - rel_t0) * 1000.0
+            self.assertLess(rel_ms, 50.0)
+
+            extras = await asyncio.gather(*extra_tasks)
+            total_ms = (_time.monotonic() - t0) * 1000.0
+            # Parallel spawn of 3 x 150ms sessions completes well under serial 450ms.
+            self.assertLess(total_ms, 320.0)
+            self.assertEqual(len(extras), 3)
+            self.assertEqual(seen_salts, [(77777, True)] * 3)
+            for slot in extras:
+                await pool.release(slot)
+            await pool.close()
+
+        asyncio.run(_run())
+
+    def test_resilient_session_skips_redundant_ping_with_seeded_salt(self):
+        async def _run():
+            sent_queries: list[str] = []
+            fake_conn = SimpleNamespace(
+                connect=mock.AsyncMock(),
+                close=mock.AsyncMock(),
+                recv=mock.AsyncMock(return_value=None),
+            )
+            fake_storage = SimpleNamespace(api_id=mock.AsyncMock(return_value=12345))
+            fake_client = SimpleNamespace(
+                connection_factory=lambda **_kw: fake_conn,
+                storage=fake_storage,
+                ipv6=False,
+                proxy=None,
+                protocol_factory=None,
+                disconnect_handler=None,
+                app_version="1.0",
+                device_model="Test",
+                system_version="1.0",
+                system_lang_code="en",
+                lang_pack="",
+                lang_code="en",
+                init_connection_params=None,
+            )
+            sess = fd.ResilientSession(
+                fake_client,
+                dc_id=2,
+                auth_key=b"k" * 256,
+                test_mode=False,
+                is_media=True,
+                is_cdn=False,
+                initial_salt=55555,
+                skip_initial_ping=True,
+            )
+            sess.loop = asyncio.get_running_loop()
+
+            async def _fake_send(query, **_kw):
+                sent_queries.append(type(query).__name__)
+                return SimpleNamespace(dc_options=[])
+
+            with mock.patch.object(
+                sess, "send", side_effect=_fake_send
+            ), mock.patch.object(
+                sess, "recv_worker", new=mock.AsyncMock()
+            ), mock.patch.object(
+                sess, "ping_worker", new=mock.AsyncMock()
+            ):
+                await sess.start()
+                await sess.stop()
+
+            self.assertEqual(sent_queries, ["InvokeWithLayer"])
+
+        asyncio.run(_run())
+
+    def test_cdn_hash_lock_coalesces_concurrent_get_cdn_file_hashes(self):
+        chunk0 = os.urandom(fd.CHUNK_SIZE)
+        chunk1 = os.urandom(fd.CHUNK_SIZE)
+        enc_key = os.urandom(32)
+        enc_iv = os.urandom(16)
+        ct0 = aes.ctr256_encrypt(
+            chunk0, enc_key, bytearray(enc_iv[:-4] + (0).to_bytes(4, "big"))
+        )
+        ct1 = aes.ctr256_encrypt(
+            chunk1,
+            enc_key,
+            bytearray(enc_iv[:-4] + (fd.CHUNK_SIZE // 16).to_bytes(4, "big")),
+        )
+        h0 = raw.types.FileHash(
+            offset=0, limit=len(chunk0), hash=hashlib.sha256(chunk0).digest()
+        )
+        h1 = raw.types.FileHash(
+            offset=fd.CHUNK_SIZE,
+            limit=len(chunk1),
+            hash=hashlib.sha256(chunk1).digest(),
+        )
+        redirect = raw.types.upload.FileCdnRedirect(
+            dc_id=203,
+            file_token=b"tok-coalesce",
+            encryption_key=enc_key,
+            encryption_iv=enc_iv,
+            file_hashes=[],
+        )
+        hash_rpc_calls = {"count": 0}
+
+        class _OriginSess:
+            auth_key = b"o" * 256
+            test_mode = False
+            connection = None
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                return None
+
+            async def send(self, query, timeout=20.0):
+                del timeout
+                self.assert_query = query
+                hash_rpc_calls["count"] += 1
+                await asyncio.sleep(0.03)
+                return [h0, h1]
+
+        class _CdnSess:
+            auth_key = b"c" * 256
+            test_mode = False
+            connection = None
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                return None
+
+            async def send(self, query, timeout=20.0):
+                del timeout
+                return raw.types.upload.CdnFile(
+                    bytes=ct0 if int(query.offset) == 0 else ct1
+                )
+
+        async def _run():
+            client = _WeakFakeClient(max_concurrent_transmissions=4)
+            cdn_state = {"redirect": redirect, "hashes": {}}
+            origin_pool = fd._DCSessionPool(
+                client, dc_id=2, max_size=2
+            )  # pylint: disable=protected-access
+            cdn_pool = fd._DCSessionPool(
+                client, dc_id=203, max_size=2, is_cdn=True
+            )  # pylint: disable=protected-access
+            origin_pool._slots.append(
+                fd._SessionSlot(_OriginSess(), is_primary=True)
+            )  # pylint: disable=protected-access
+            cdn_pool._slots.append(
+                fd._SessionSlot(_CdnSess(), is_primary=True)
+            )  # pylint: disable=protected-access
+            sem = asyncio.Semaphore(4)
+
+            def _fake_pool_and_sem(_cli, _dc, _mt, *, is_cdn=False):
+                return (cdn_pool if is_cdn else origin_pool), sem
+
+            with mock.patch.object(
+                fd, "_get_pool_and_semaphore", side_effect=_fake_pool_and_sem
+            ):
+                got0, got1 = await asyncio.gather(
+                    fd._fetch_cdn_chunk(
+                        client, 2, cdn_state, 0, 4, 5.0
+                    ),  # pylint: disable=protected-access
+                    fd._fetch_cdn_chunk(
+                        client, 2, cdn_state, fd.CHUNK_SIZE, 4, 5.0
+                    ),  # pylint: disable=protected-access
+                )
+            return got0, got1
+
+        got0, got1 = asyncio.run(_run())
+        self.assertEqual(got0, chunk0)
+        self.assertEqual(got1, chunk1)
+        self.assertEqual(hash_rpc_calls["count"], 1)
+
+    def test_decoupled_disk_writer_preserves_pause_and_background_checkpoint(self):
+        chunks = [bytes([65 + i]) * rd.CHUNK_SIZE for i in range(4)]
+        media = SimpleNamespace(file_id="FID_DECOUPLED")
+        paused = {"flag": False}
+        flushed_bytes: list[int] = []
+
+        async def _chunk_gen(*_a, **_kw):
+            for idx, data in enumerate(chunks):
+                yield idx, data
+                await asyncio.sleep(0.01)
+
+        async def _on_flush(_p: str, written: int):
+            await asyncio.sleep(0.02)
+            flushed_bytes.append(written)
+
+        async def _progress(down: int, _total: int):
+            if down >= rd.CHUNK_SIZE:
+                paused["flag"] = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "video.mp4")
+            with mock.patch.object(
+                rd,
+                "FileId",
+                SimpleNamespace(
+                    decode=lambda _v: FileId(
+                        file_type=FileType.DOCUMENT,
+                        dc_id=2,
+                        media_id=1,
+                        access_hash=2,
+                    )
+                ),
+            ), mock.patch.object(
+                fd, "iter_file_chunks_unordered", side_effect=_chunk_gen
+            ), mock.patch.object(
+                rd, "PROGRESS_FLUSH_INTERVAL_SECONDS", 0.0
+            ):
+                outcome = asyncio.run(
+                    rd.download_media_resumable(
+                        SimpleNamespace(),
+                        media,
+                        target,
+                        expected_size=len(chunks) * rd.CHUNK_SIZE,
+                        should_pause=lambda: paused["flag"],
+                        progress_cb=_progress,
+                        on_chunk_flushed=_on_flush,
+                        use_fast_pool=True,
+                    )
+                )
+            self.assertEqual(outcome.status, rd.ResumableDownloadResult.PAUSED)
+            self.assertGreaterEqual(outcome.bytes_written, rd.CHUNK_SIZE)
+            self.assertTrue(os.path.exists(rd.resume_bitmap_path(outcome.path)))
+            self.assertTrue(flushed_bytes)
+
+    def test_download_stat_o_active_live_snapshot_and_terminal_persistence(self):
+        with ds._lock:  # pylint: disable=protected-access
+            ds._download_result.clear()  # pylint: disable=protected-access
+            ds._completed_order.clear()  # pylint: disable=protected-access
+            ds._active_keys.clear()  # pylint: disable=protected-access
+            ds._live_keys.clear()  # pylint: disable=protected-access
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                task_store.configure_sqlite(os.path.join(tmp, "stat.db"))
+                for mid in range(1, 201):
+                    ds.mark_download_finished(
+                        500, mid, ds.TASK_STATUS_COMPLETED, total_size=100
+                    )
+                    task_store.mark_finished(
+                        500, mid, task_store.TASK_STATUS_COMPLETED, total_bytes=100
+                    )
+
+                node = TaskNode(chat_id=500, task_id=1)
+                cli = SimpleNamespace(stop_transmission=lambda: None)
+                asyncio.run(
+                    ds.update_download_status(
+                        50, 200, 999, "active.mp4", 1.0, node, cli, "/tmp/active.mp4"
+                    )
+                )
+                live_map, _, _ = ds.get_live_download_snapshot()
+                self.assertEqual(list(live_map.keys()), [500])
+                self.assertEqual(list(live_map[500].keys()), [999])
+                self.assertIsNotNone(ds.get_task_stat(500, 999))
+                self.assertEqual(
+                    list(ds.get_chat_download_stats(500, active_only=True).keys()),
+                    [999],
+                )
+                task_store.configure(None)
+        finally:
+            with ds._lock:  # pylint: disable=protected-access
+                ds._download_result.clear()  # pylint: disable=protected-access
+                ds._completed_order.clear()  # pylint: disable=protected-access
+                ds._active_keys.clear()  # pylint: disable=protected-access
+                ds._live_keys.clear()  # pylint: disable=protected-access
+
+    def test_default_transmissions_floor_and_scan_backpressure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app_inst = Application(
+                os.path.join(tmp, "c.yaml"),
+                os.path.join(tmp, "d.yaml"),
+                "floor_test",
+            )
+            try:
+                app_inst.assign_config(
+                    {
+                        "api_id": 1,
+                        "api_hash": "h",
+                        "media_types": ["document"],
+                        "file_formats": {"document": ["all"]},
+                        "max_download_task": 1,
+                    }
+                )
+                self.assertEqual(
+                    app_inst.max_concurrent_transmissions,
+                    fd.MAX_DC_POOL_SIZE * 2,
+                )
+            finally:
+                app_inst.executor.shutdown(wait=False)
+                app_inst.loop.close()
+
+        # Worker-aware soft backpressure pauses scanning when workers are active
+        # and queue exceeds high water, then resumes once drained below low water.
+        async def _run_bp():
+            while not media_downloader.queue.empty():
+                media_downloader.queue.get_nowait()
+            node = TaskNode(chat_id=888, task_id=1)
+            prev_workers = (
+                media_downloader._active_worker_loops
+            )  # pylint: disable=protected-access
+            prev_running = media_downloader.app.is_running
+            media_downloader.app.is_running = True
+            try:
+                with mock.patch.object(
+                    media_downloader, "SCAN_QUEUE_HIGH_WATER", 4
+                ), mock.patch.object(media_downloader, "SCAN_QUEUE_LOW_WATER", 2):
+                    for i in range(5):
+                        media_downloader.queue.put_nowait((i, node, 1))
+                    # With 0 workers, never blocks (safe for standalone scan tests).
+                    media_downloader._active_worker_loops = (
+                        0  # pylint: disable=protected-access
+                    )
+                    await asyncio.wait_for(
+                        media_downloader._wait_for_scan_queue_capacity(
+                            node
+                        ),  # pylint: disable=protected-access
+                        timeout=0.5,
+                    )
+                    # With active worker, waits until queue drains to low water.
+                    media_downloader._active_worker_loops = (
+                        1  # pylint: disable=protected-access
+                    )
+                    bp_task = asyncio.create_task(
+                        media_downloader._wait_for_scan_queue_capacity(
+                            node
+                        )  # pylint: disable=protected-access
+                    )
+                    await asyncio.sleep(0.05)
+                    self.assertFalse(bp_task.done())
+                    for _ in range(3):
+                        media_downloader.queue.get_nowait()
+                    await asyncio.wait_for(bp_task, timeout=1.0)
+            finally:
+                media_downloader._active_worker_loops = (
+                    prev_workers  # pylint: disable=protected-access
+                )
+                media_downloader.app.is_running = prev_running
+                while not media_downloader.queue.empty():
+                    media_downloader.queue.get_nowait()
+
+        asyncio.run(_run_bp())
+
+    def test_download_task_passes_prefetched_record_and_skips_redundant_get_task(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            prev_save = media_downloader.app.save_path
+            prev_temp = media_downloader.app.temp_save_path
+            prev_types = list(media_downloader.app.media_types)
+            prev_formats = dict(media_downloader.app.file_formats)
+            media_downloader.app.save_path = tmp
+            media_downloader.app.temp_save_path = os.path.join(tmp, "temp")
+            media_downloader.app.media_types = ["document"]
+            media_downloader.app.file_formats = {"document": ["all"]}
+            task_store.configure_sqlite(os.path.join(tmp, "tasks.db"))
+            try:
+                doc = SimpleNamespace(
+                    file_id="FID_PREF",
+                    file_unique_id="uid-pref",
+                    file_size=128,
+                    file_name="tiny.bin",
+                    mime_type="application/octet-stream",
+                )
+                msg = SimpleNamespace(
+                    id=777,
+                    chat=SimpleNamespace(id=4321, title="PrefChat"),
+                    date=None,
+                    caption="",
+                    caption_entities=None,
+                    media_group_id=None,
+                    media=True,
+                    text=None,
+                    document=doc,
+                    photo=None,
+                    video=None,
+                    audio=None,
+                    voice=None,
+                    video_note=None,
+                )
+
+                class _DirectClient:
+                    async def download_media(self, _m, file_name=None, **_kw):
+                        os.makedirs(os.path.dirname(file_name), exist_ok=True)
+                        with open(file_name, "wb") as fh:
+                            fh.write(b"Z" * 128)
+                        return file_name
+
+                node = TaskNode(chat_id=4321, task_id=1)
+                with mock.patch.object(
+                    task_store,
+                    "get_task",
+                    side_effect=AssertionError("redundant get_task must be skipped"),
+                ):
+                    asyncio.run(
+                        media_downloader.download_task(_DirectClient(), msg, node)
+                    )
+                self.assertEqual(
+                    node.download_status[777], DownloadStatus.SuccessDownload
+                )
+            finally:
+                task_store.configure(None)
+                media_downloader.app.save_path = prev_save
+                media_downloader.app.temp_save_path = prev_temp
+                media_downloader.app.media_types = prev_types
+                media_downloader.app.file_formats = prev_formats
+
+
+class Wave3RealWorldOptimizationsTestCase(unittest.TestCase):
+    """Verify Phase 5A-5C real-world Linux TCP DRS, speed estimator, hedging, failover, uploads, and batch SQL."""
+
+    def tearDown(self):
+        asyncio.run(fd.close_all_pools())
+        ft.clear_dc_options()
+        ft._reset_linux_buf_policy_cache()  # pylint: disable=protected-access
+
+    def test_tune_socket_preserves_linux_drs_when_rmem_max_below_tcp_rmem(self):
+        import socket as _socket  # pylint: disable=import-outside-toplevel
+
+        opts_set: list[tuple[int, int, int]] = []
+
+        class _FakeSock:
+            def setsockopt(self, level: int, optname: int, value: int) -> None:
+                opts_set.append((level, optname, value))
+
+        proc_default_linux = {
+            "/proc/sys/net/ipv4/tcp_moderate_rcvbuf": [1],
+            "/proc/sys/net/core/rmem_max": [212992],
+            "/proc/sys/net/core/wmem_max": [212992],
+            "/proc/sys/net/ipv4/tcp_rmem": [4096, 131072, 6291456],
+            "/proc/sys/net/ipv4/tcp_wmem": [4096, 16384, 4194304],
+        }
+        ft._reset_linux_buf_policy_cache()  # pylint: disable=protected-access
+        with mock.patch.object(ft.sys, "platform", "linux"), mock.patch.object(
+            ft, "_read_proc_ints", side_effect=lambda p: proc_default_linux.get(p, [])
+        ):
+            ft.tune_socket(_FakeSock())
+        optnames = [o[1] for o in opts_set]
+        self.assertIn(_socket.TCP_NODELAY, optnames)
+        self.assertIn(_socket.SO_KEEPALIVE, optnames)
+        self.assertNotIn(_socket.SO_RCVBUF, optnames)
+        self.assertNotIn(_socket.SO_SNDBUF, optnames)
+
+        # When admin raised rmem_max/wmem_max >= tcp_rmem[2], explicit hints apply.
+        opts_set.clear()
+        proc_tuned_linux = {
+            "/proc/sys/net/ipv4/tcp_moderate_rcvbuf": [1],
+            "/proc/sys/net/core/rmem_max": [8388608],
+            "/proc/sys/net/core/wmem_max": [8388608],
+            "/proc/sys/net/ipv4/tcp_rmem": [4096, 131072, 6291456],
+            "/proc/sys/net/ipv4/tcp_wmem": [4096, 16384, 4194304],
+        }
+        ft._reset_linux_buf_policy_cache()  # pylint: disable=protected-access
+        with mock.patch.object(ft.sys, "platform", "linux"), mock.patch.object(
+            ft, "_read_proc_ints", side_effect=lambda p: proc_tuned_linux.get(p, [])
+        ):
+            ft.tune_socket(_FakeSock())
+        optnames2 = [o[1] for o in opts_set]
+        self.assertIn(_socket.SO_RCVBUF, optnames2)
+        self.assertIn(_socket.SO_SNDBUF, optnames2)
+
+    def test_speed_estimator_ignores_small_files_and_tracks_aggregate_throughput(self):
+        from module.download_speed import (  # pylint: disable=import-outside-toplevel
+            TransferSpeedEstimator,
+        )
+
+        est = TransferSpeedEstimator()
+        # 1) Small 15 KiB photos over 150ms RTT (~0.8 Mbps individually) do NOT
+        # pollute EWMA downward once a 1 MiB chunk established a 16 Mbps link.
+        est.on_chunk_completed(1024 * 1024, 500.0, now=100.0)
+        self.assertTrue(est.is_fast(now=100.0))
+        for i in range(20):
+            est.on_chunk_completed(15 * 1024, 150.0, now=100.0 + i * 0.05)
+        self.assertTrue(est.is_fast(now=101.0))
+
+        # 2) High-RTT pipelined link: each 1 MiB chunk reports 3000ms individual
+        # duration (2.79 Mbps < 3 Mbps), but 8 chunks finish within 1.5s (>40 Mbps
+        # aggregate), so is_fast() remains True!
+        est2 = TransferSpeedEstimator()
+        for i in range(8):
+            est2.on_chunk_completed(1024 * 1024, 3000.0, now=200.0 + i * 0.15)
+        self.assertLess(est2.get_bitrate(now=201.1), 3_000_000.0)
+        self.assertGreater(est2.get_aggregate_bitrate(now=201.1), 30_000_000.0)
+        self.assertTrue(est2.is_fast(now=201.1))
+
+    def test_tail_chunk_hedged_retry_recovers_from_stalled_socket(self):
+        import time as _time  # pylint: disable=import-outside-toplevel
+
+        client = _WeakFakeClient(max_concurrent_transmissions=8)
+        chunk3_attempts = {"n": 0}
+        chunk3_cancelled = {"flag": False}
+
+        async def _fake_fetch(_cli, _loc, _dc, offset, *_a, **_kw):
+            idx = offset // fd.CHUNK_SIZE
+            if idx < 3:
+                await asyncio.sleep(0.01)
+                return bytes([65 + idx]) * fd.CHUNK_SIZE
+            chunk3_attempts["n"] += 1
+            if chunk3_attempts["n"] == 1:
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    chunk3_cancelled["flag"] = True
+                    raise
+            await asyncio.sleep(0.01)
+            return b"D" * fd.CHUNK_SIZE
+
+        async def _run():
+            t0 = _time.monotonic()
+            got: dict[int, bytes] = {}
+            with mock.patch.object(
+                fd, "_fetch_chunk_with_failover", side_effect=_fake_fetch
+            ), mock.patch.object(fd, "TAIL_HEDGE_MIN_SECONDS", 0.08):
+                async for idx, data in fd.iter_file_chunks_unordered(
+                    client,
+                    FileId(
+                        file_type=FileType.DOCUMENT,
+                        dc_id=2,
+                        media_id=1,
+                        access_hash=2,
+                    ),
+                    expected_size=4 * fd.CHUNK_SIZE,
+                    chunk_indices=[0, 1, 2, 3],
+                    pipeline_depth=4,
+                ):
+                    got[idx] = data
+            return got, _time.monotonic() - t0
+
+        got, elapsed = asyncio.run(_run())
+        self.assertEqual(sorted(got.keys()), [0, 1, 2, 3])
+        self.assertEqual(got[3][:1], b"D")
+        self.assertEqual(chunk3_attempts["n"], 2)
+        self.assertTrue(chunk3_cancelled["flag"])
+        self.assertLess(elapsed, 1.0)
+
+    def test_dc_options_prefers_port_443_and_fast_connection_rotates_on_failure(self):
+        cfg = SimpleNamespace(
+            dc_options=[
+                SimpleNamespace(
+                    id=4,
+                    ip_address="149.154.167.90",
+                    port=5222,
+                    ipv6=False,
+                    media_only=True,
+                    tcpo_only=False,
+                    cdn=False,
+                ),
+                SimpleNamespace(
+                    id=4,
+                    ip_address="149.154.167.91",
+                    port=443,
+                    ipv6=False,
+                    media_only=True,
+                    tcpo_only=False,
+                    cdn=False,
+                ),
+                SimpleNamespace(
+                    id=4,
+                    ip_address="149.154.167.92",
+                    port=443,
+                    ipv6=False,
+                    media_only=True,
+                    tcpo_only=False,
+                    cdn=False,
+                ),
+            ]
+        )
+        ft.update_dc_options(cfg, test_mode=False)
+        first_addr = ft.resolve_dc_address(4, False, False, media=True)
+        self.assertEqual(first_addr[1], 443)
+
+        tried_addrs: list[tuple[str, int]] = []
+
+        class _FlakyProto:
+            def __init__(self, **_kw):
+                pass
+
+            async def connect(self, address):
+                tried_addrs.append(address)
+                if len(tried_addrs) == 1:
+                    raise OSError("dead endpoint")
+
+            async def close(self):
+                return None
+
+        async def _run():
+            conn = ft.FastConnection(
+                dc_id=4,
+                test_mode=False,
+                ipv6=False,
+                proxy={},
+                media=True,
+                protocol_factory=_FlakyProto,
+            )
+            with mock.patch.object(ft.asyncio, "sleep", new=mock.AsyncMock()):
+                await conn.connect()
+
+        asyncio.run(_run())
+        self.assertEqual(len(tried_addrs), 2)
+        self.assertNotEqual(tried_addrs[0], tried_addrs[1])
+
+    def test_cross_dc_semaphore_fairness_and_cdn_reupload_coalescing(self):
+        # 1) Cold DC4 stuck in pool.acquire() must NOT hold client semaphore slots
+        # needed by an already-warm DC2!
+        client = _WeakFakeClient(max_concurrent_transmissions=1)
+        dc4_entered = asyncio.Event()
+        dc4_release = asyncio.Event()
+
+        class _WarmSess:
+            auth_key = b"w" * 256
+            test_mode = False
+            connection = None
+
+            async def start(self):
+                return None
+
+            async def stop(self):
+                return None
+
+            async def send(self, _query, timeout=20.0):
+                del timeout
+                return raw.types.upload.File(
+                    type=raw.types.storage.FileUnknown(), mtime=0, bytes=b"WARM"
+                )
+
+        async def _run_fairness():
+            pool2, sem = fd._get_pool_and_semaphore(
+                client, 2, 1
+            )  # pylint: disable=protected-access
+            pool4, _ = fd._get_pool_and_semaphore(
+                client, 4, 1
+            )  # pylint: disable=protected-access
+            del sem
+            pool2._slots.append(
+                fd._SessionSlot(_WarmSess(), is_primary=True)
+            )  # pylint: disable=protected-access
+
+            async def _slow_dc4_acquire():
+                dc4_entered.set()
+                await dc4_release.wait()
+                return fd._SessionSlot(
+                    _WarmSess(), is_primary=True
+                )  # pylint: disable=protected-access
+
+            pool4.acquire = _slow_dc4_acquire  # type: ignore[method-assign]
+            dc4_task = asyncio.create_task(
+                fd._fetch_chunk_with_failover(  # pylint: disable=protected-access
+                    client,
+                    fd.build_input_file_location(
+                        FileId(
+                            file_type=FileType.DOCUMENT,
+                            dc_id=4,
+                            media_id=1,
+                            access_hash=2,
+                        )
+                    ),
+                    {"dc_id": 4},
+                    0,
+                    1,
+                    5.0,
+                    1,
+                )
+            )
+            await asyncio.wait_for(dc4_entered.wait(), timeout=0.5)
+            # Even with sem_limit=1, DC2 must succeed immediately while DC4 is connecting!
+            dc2_data = await asyncio.wait_for(
+                fd._fetch_chunk_with_failover(  # pylint: disable=protected-access
+                    client,
+                    fd.build_input_file_location(
+                        FileId(
+                            file_type=FileType.DOCUMENT,
+                            dc_id=2,
+                            media_id=1,
+                            access_hash=2,
+                        )
+                    ),
+                    {"dc_id": 2},
+                    0,
+                    1,
+                    5.0,
+                    1,
+                ),
+                timeout=0.5,
+            )
+            self.assertEqual(dc2_data, b"WARM")
+            dc4_release.set()
+            await asyncio.wait_for(dc4_task, timeout=0.5)
+
+        asyncio.run(_run_fairness())
+
+        # 2) Concurrent CDN chunks hitting CdnFileReuploadNeeded coalesce into 1 RPC.
+        chunk0 = os.urandom(64 * 1024)
+        chunk1 = os.urandom(64 * 1024)
+        enc_key = os.urandom(32)
+        enc_iv = os.urandom(16)
+        ct0 = aes.ctr256_encrypt(
+            chunk0, enc_key, bytearray(enc_iv[:-4] + (0).to_bytes(4, "big"))
+        )
+        ct1 = aes.ctr256_encrypt(
+            chunk1,
+            enc_key,
+            bytearray(enc_iv[:-4] + (fd.CHUNK_SIZE // 16).to_bytes(4, "big")),
+        )
+        h0 = raw.types.FileHash(
+            offset=0, limit=len(chunk0), hash=hashlib.sha256(chunk0).digest()
+        )
+        h1 = raw.types.FileHash(
+            offset=fd.CHUNK_SIZE,
+            limit=len(chunk1),
+            hash=hashlib.sha256(chunk1).digest(),
+        )
+        redirect = raw.types.upload.FileCdnRedirect(
+            dc_id=203,
+            file_token=b"tok-reup",
+            encryption_key=enc_key,
+            encryption_iv=enc_iv,
+            file_hashes=[],
+        )
+        reup_calls = {"count": 0}
+        seen_reup: dict[int, bool] = {}
+
+        class _OriginReup:
+            auth_key = b"o" * 256
+            test_mode = False
+            connection = None
+
+            async def send(self, _query, timeout=20.0):
+                del timeout
+                reup_calls["count"] += 1
+                await asyncio.sleep(0.03)
+                return [h0, h1]
+
+        class _CdnReup:
+            auth_key = b"c" * 256
+            test_mode = False
+            connection = None
+
+            async def send(self, query, timeout=20.0):
+                del timeout
+                off = int(query.offset)
+                if not seen_reup.get(off):
+                    seen_reup[off] = True
+                    return raw.types.upload.CdnFileReuploadNeeded(
+                        request_token=b"same-req-tok"
+                    )
+                return raw.types.upload.CdnFile(bytes=ct0 if off == 0 else ct1)
+
+        async def _run_reup():
+            cli = _WeakFakeClient(max_concurrent_transmissions=4)
+            cdn_state = {"redirect": redirect, "hashes": {}}
+            opool = fd._DCSessionPool(
+                cli, dc_id=2, max_size=2
+            )  # pylint: disable=protected-access
+            cpool = fd._DCSessionPool(
+                cli, dc_id=203, max_size=2, is_cdn=True
+            )  # pylint: disable=protected-access
+            opool._slots.append(
+                fd._SessionSlot(_OriginReup(), is_primary=True)
+            )  # pylint: disable=protected-access
+            cpool._slots.append(
+                fd._SessionSlot(_CdnReup(), is_primary=True)
+            )  # pylint: disable=protected-access
+            sem = asyncio.Semaphore(4)
+            with mock.patch.object(
+                fd,
+                "_get_pool_and_semaphore",
+                side_effect=lambda _c, _d, _m, is_cdn=False: (
+                    cpool if is_cdn else opool,
+                    sem,
+                ),
+            ):
+                r0, r1 = await asyncio.gather(
+                    fd._fetch_cdn_chunk(
+                        cli, 2, cdn_state, 0, 4, 5.0
+                    ),  # pylint: disable=protected-access
+                    fd._fetch_cdn_chunk(
+                        cli, 2, cdn_state, fd.CHUNK_SIZE, 4, 5.0
+                    ),  # pylint: disable=protected-access
+                )
+            return r0, r1
+
+        r0, r1 = asyncio.run(_run_reup())
+        self.assertEqual(r0, chunk0)
+        self.assertEqual(r1, chunk1)
+        self.assertEqual(reup_calls["count"], 1)
+
+    def test_decoupled_upload_worker_does_not_block_download_task(self):
+        import time as _time  # pylint: disable=import-outside-toplevel
+
+        async def _run():
+            prev_enable = media_downloader.app.cloud_drive_config.enable_upload_file
+            prev_running = media_downloader.app.is_running
+            prev_uq = media_downloader._upload_queue  # pylint: disable=protected-access
+            prev_pending = (
+                media_downloader._pending_uploads
+            )  # pylint: disable=protected-access
+            media_downloader.app.cloud_drive_config.enable_upload_file = True
+            media_downloader.app.is_running = True
+            media_downloader._upload_queue = asyncio.Queue(
+                maxsize=4
+            )  # pylint: disable=protected-access
+            media_downloader._pending_uploads = 0  # pylint: disable=protected-access
+            upload_started = asyncio.Event()
+            upload_release = asyncio.Event()
+
+            async def _slow_upload(*_a, **_kw):
+                upload_started.set()
+                await upload_release.wait()
+                return True
+
+            worker_task = asyncio.create_task(
+                media_downloader._upload_worker()
+            )  # pylint: disable=protected-access
+            await asyncio.sleep(0.01)
+            try:
+                node = TaskNode(chat_id=901, task_id=1)
+                msg = SimpleNamespace(
+                    id=55,
+                    media=None,
+                    text=None,
+                    document=None,
+                    photo=None,
+                    video=None,
+                    audio=None,
+                    voice=None,
+                    video_note=None,
+                )
+                with mock.patch(
+                    "media_downloader.download_media",
+                    new=mock.AsyncMock(
+                        return_value=(DownloadStatus.SuccessDownload, "/tmp/fake.mp4")
+                    ),
+                ), mock.patch(
+                    "media_downloader.os.path.getsize", return_value=1024
+                ), mock.patch(
+                    "media_downloader.upload_telegram_chat", new=mock.AsyncMock()
+                ), mock.patch.object(
+                    media_downloader.app, "upload_file", side_effect=_slow_upload
+                ), mock.patch(
+                    "media_downloader.report_bot_download_status",
+                    new=mock.AsyncMock(),
+                ):
+                    t0 = _time.monotonic()
+                    await media_downloader.download_task(SimpleNamespace(), msg, node)
+                    elapsed_ms = (_time.monotonic() - t0) * 1000.0
+                    # download_task returns immediately without waiting for slow rclone upload!
+                    self.assertLess(elapsed_ms, 100.0)
+                    await asyncio.wait_for(upload_started.wait(), timeout=0.5)
+                    upload_release.set()
+                    await asyncio.sleep(0.05)
+                self.assertEqual(node.upload_success_count, 1)
+                self.assertEqual(
+                    media_downloader._pending_uploads, 0
+                )  # pylint: disable=protected-access
+            finally:
+                worker_task.cancel()
+                await asyncio.gather(worker_task, return_exceptions=True)
+                media_downloader.app.cloud_drive_config.enable_upload_file = prev_enable
+                media_downloader.app.is_running = prev_running
+                media_downloader._upload_queue = (
+                    prev_uq  # pylint: disable=protected-access
+                )
+                media_downloader._pending_uploads = (
+                    prev_pending  # pylint: disable=protected-access
+                )
+
+        asyncio.run(_run())
+
+    def test_task_store_batch_known_key_cache_skips_per_message_selects(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            task_store.configure_sqlite(os.path.join(tmp, "batch_scan.db"))
+            try:
+                # Seed 1 pre-existing record with resume state.
+                task_store.mark_pending(-1007, 1)
+                task_store.update_resume_progress(
+                    -1007, 1, "/tmp/r.part", 2048, file_unique_id="uid-keep"
+                )
+                with task_store.batch():
+                    for mid in range(1, 101):
+                        task_store.mark_pending(-1007, mid)
+                # Pre-existing resume metadata MUST still be preserved.
+                rec1 = task_store.get_task(-1007, 1)
+                self.assertIsNotNone(rec1)
+                assert rec1 is not None
+                self.assertEqual(rec1["resume_bytes"], 2048)
+                self.assertEqual(rec1["file_unique_id"], "uid-keep")
+                rec100 = task_store.get_task(-1007, 100)
+                self.assertIsNotNone(rec100)
+                assert rec100 is not None
+                self.assertEqual(rec100["status"], task_store.TASK_STATUS_PENDING)
+            finally:
+                task_store.configure(None)

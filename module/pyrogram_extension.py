@@ -37,7 +37,9 @@ from module.app import (
     UploadProgressStat,
     UploadStatus,
 )
-from module.download_stat import get_download_result
+from module.download_stat import get_chat_download_stats, get_download_result
+
+_STOCK_GET_DOWNLOAD_RESULT = get_download_result
 from module.fast_download import ResilientSession
 from module.flood_wait import record_flood_wait, sleep_with_stop, wait_for_cooldown
 from module.language import Language, _t
@@ -1280,19 +1282,22 @@ async def _report_bot_status(
             f"🔢 {_t('Message ID')}: <code>{node.start_offset_id or 1} → {end_label}</code>"
         )
 
-    download_result = get_download_result()
+    chat_downloads = (
+        get_chat_download_stats(node.chat_id, active_only=True)
+        if get_download_result is _STOCK_GET_DOWNLOAD_RESULT
+        else get_download_result().get(node.chat_id, {})
+    )
     active_downloads: List[Tuple[Any, dict]] = []
     total_speed_bps = 0.0
-    if node.chat_id in download_result:
-        for idx, value in download_result[node.chat_id].items():
-            if value.get("task_id") != node.task_id:
-                continue
-            total_size = max(int(value.get("total_size", 0) or 0), 0)
-            down_byte = max(int(value.get("down_byte", 0) or 0), 0)
-            if total_size > 0 and down_byte >= total_size:
-                continue
-            total_speed_bps += max(float(value.get("download_speed", 0) or 0), 0.0)
-            active_downloads.append((idx, value))
+    for idx, value in chat_downloads.items():
+        if value.get("task_id") != node.task_id:
+            continue
+        total_size = max(int(value.get("total_size", 0) or 0), 0)
+        down_byte = max(int(value.get("down_byte", 0) or 0), 0)
+        if total_size > 0 and down_byte >= total_size:
+            continue
+        total_speed_bps += max(float(value.get("download_speed", 0) or 0), 0.0)
+        active_downloads.append((idx, value))
 
     summary_lines = [
         "",

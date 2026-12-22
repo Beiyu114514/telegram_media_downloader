@@ -13,7 +13,7 @@ from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 from module import bot_ui, download_stat, subscriptions, sync_engine, task_hub
 from module.ad_filter import AD_MODES
 from module.dm_intake import DMIntakeManager
-from module.download_stat import DownloadState, get_download_snapshot
+from module.download_stat import DownloadState, get_live_state_and_speed
 from module.language import _t
 from module.media_filter import MEDIA_TYPE_PRESETS
 from module.message_source import normalize_hashtags, parse_date_to_epoch
@@ -608,7 +608,7 @@ def build_unified_status_card(  # pylint: disable=too-many-locals
     bot_inst: Any,
 ) -> Tuple[str, InlineKeyboardMarkup]:
     """Render unified live progress, speed, paused, and failed tasks card."""
-    _, state, total_speed = get_download_snapshot()
+    state, total_speed = get_live_state_and_speed()
     is_paused = state is DownloadState.StopDownload
     hide_name = bool(getattr(getattr(bot_inst, "app", None), "hide_file_name", False))
     unified = task_hub.build_unified_tasks(hide_file_name=hide_name)

@@ -44,6 +44,8 @@ class DownloadState(Enum):
 
 
 _download_result: dict = {}
+_active_keys: set = set()
+_live_keys: set = set()
 _completed_order: OrderedDict = OrderedDict()
 _speed_history: Deque[Dict[str, float]] = deque(maxlen=MAX_SPEED_HISTORY)
 _global_speed_samples: Deque[Tuple[float, int]] = deque()
@@ -130,26 +132,75 @@ def _compute_finished_overlap_speed_locked(now_mono: float) -> int:
     return max(int(overlap_bytes / SPEED_WINDOW_SECONDS), 0)
 
 
+def _sync_key_index_locked(chat_id, message_id, status: str) -> None:
+    """Keep O(active) and O(live) index sets synchronized under ``_lock``."""
+    key = (chat_id, message_id)
+    if status == TASK_STATUS_DOWNLOADING:
+        _active_keys.add(key)
+        _live_keys.add(key)
+    else:
+        _active_keys.discard(key)
+        _live_keys.add(key)
+
+
+def _remove_key_index_locked(chat_id, message_id) -> None:
+    """Drop a removed or evicted stat key from index sets under ``_lock``."""
+    key = (chat_id, message_id)
+    _active_keys.discard(key)
+    _live_keys.discard(key)
+
+
+def mark_terminal_persisted(chat_id, message_id) -> None:
+    """Drop a terminal key from the live SSE overlay once committed to task_store."""
+    with _lock:
+        if not _live_keys:
+            return
+        direct_key = (chat_id, message_id)
+        if direct_key in _live_keys:
+            messages = _download_result.get(chat_id)
+            stat = messages.get(message_id) if messages is not None else None
+            if stat is None or stat.get("status") in TERMINAL_STATUSES:
+                _live_keys.discard(direct_key)
+                _active_keys.discard(direct_key)
+            return
+        target_chat = str(chat_id)
+        target_msg = str(message_id)
+        for raw_chat, raw_msg in list(_live_keys):
+            if str(raw_chat) == target_chat and str(raw_msg) == target_msg:
+                messages = _download_result.get(raw_chat)
+                stat = messages.get(raw_msg) if messages is not None else None
+                if stat is None or stat.get("status") in TERMINAL_STATUSES:
+                    _live_keys.discard((raw_chat, raw_msg))
+                    _active_keys.discard((raw_chat, raw_msg))
+
+
 def _effective_global_speed_locked(now_mono: Optional[float] = None) -> int:
     """Sum smoothed active per-task rates plus overlap from recently finished tasks."""
     global _total_download_speed  # pylint: disable=global-statement
     if _download_state is DownloadState.StopDownload:
         return 0
     now = time.monotonic() if now_mono is None else now_mono
+    if not _download_result:
+        _active_keys.clear()
+        _live_keys.clear()
     active_total = 0
-    for messages in _download_result.values():
-        for stat in messages.values():
-            if stat.get("status") != TASK_STATUS_DOWNLOADING:
-                continue
-            samples = stat.get("_speed_samples")
-            if isinstance(samples, deque):
-                active_total += _prune_and_compute_speed(
-                    samples,
-                    now,
-                    float(stat.get("_last_delta_mono") or 0.0),
-                    float(stat.get("_window_start_mono") or 0.0),
-                    float(stat.get("_last_chunk_gap") or 0.0),
-                )
+    for raw_chat, raw_msg in list(_active_keys):
+        messages = _download_result.get(raw_chat)
+        stat = messages.get(raw_msg) if messages is not None else None
+        if stat is None or stat.get("status") != TASK_STATUS_DOWNLOADING:
+            _active_keys.discard((raw_chat, raw_msg))
+            if stat is None:
+                _live_keys.discard((raw_chat, raw_msg))
+            continue
+        samples = stat.get("_speed_samples")
+        if isinstance(samples, deque):
+            active_total += _prune_and_compute_speed(
+                samples,
+                now,
+                float(stat.get("_last_delta_mono") or 0.0),
+                float(stat.get("_window_start_mono") or 0.0),
+                float(stat.get("_last_chunk_gap") or 0.0),
+            )
     finished_total = _compute_finished_overlap_speed_locked(now)
     _total_download_speed = max(active_total + finished_total, 0)
     return _total_download_speed
@@ -219,11 +270,27 @@ def _track_cancelled_locked(key: Tuple[str, str]) -> None:
 
 def _find_stat_keys_locked(chat_id, message_id) -> List[Tuple]:
     """Return all matching ``(raw_chat, raw_msg)`` keys comparing as strings."""
+    # O(1) fast path when key types match directly and there are no string aliases.
+    direct_messages = _download_result.get(chat_id)
+    if (
+        direct_messages is not None
+        and message_id in direct_messages
+        and len(_download_result) <= 1
+    ):
+        return [(chat_id, message_id)]
     target_chat = str(chat_id)
     target_msg = str(message_id)
     matches: List[Tuple] = []
     for raw_chat, messages in _download_result.items():
         if str(raw_chat) != target_chat:
+            continue
+        if message_id in messages:
+            matches.append((raw_chat, message_id))
+            if target_msg != message_id and target_msg in messages:
+                matches.append((raw_chat, target_msg))
+            continue
+        if target_msg in messages:
+            matches.append((raw_chat, target_msg))
             continue
         for raw_msg in messages.keys():
             if str(raw_msg) == target_msg:
@@ -248,6 +315,7 @@ def request_task_cancel(chat_id, message_id) -> bool:
             stat["end_time"] = now
             stat["updated_at"] = now
             _paused_tasks.pop(key, None)
+            _sync_key_index_locked(raw_chat, raw_msg, TASK_STATUS_SKIPPED)
             _track_finished_locked(raw_chat, raw_msg)
             _track_cancelled_locked(key)
             return True
@@ -275,6 +343,7 @@ def reset_task_stat(chat_id, message_id) -> None:
                 if not messages:
                     _download_result.pop(raw_chat, None)
             _completed_order.pop((raw_chat, raw_msg), None)
+            _remove_key_index_locked(raw_chat, raw_msg)
 
 
 def clear_task_cancel(chat_id, message_id) -> None:
@@ -305,6 +374,7 @@ def request_task_pause(chat_id, message_id, paused_by: str = "task") -> bool:
             stat["paused_by"] = reason
             stat["download_speed"] = 0
             stat["updated_at"] = now
+            _sync_key_index_locked(raw_chat, raw_msg, TASK_STATUS_PAUSED)
             _paused_tasks[key] = reason
             return True
         _paused_tasks[key] = reason
@@ -322,6 +392,7 @@ def clear_task_pause(chat_id, message_id) -> None:
                 stat["status"] = TASK_STATUS_DOWNLOADING
                 stat.pop("paused_by", None)
                 stat["updated_at"] = now
+                _sync_key_index_locked(raw_chat, raw_msg, TASK_STATUS_DOWNLOADING)
 
 
 def is_task_paused(chat_id, message_id) -> bool:
@@ -354,6 +425,7 @@ def mark_download_paused(
             raw_chat, raw_msg = matches[0]
             stat = _download_result[raw_chat][raw_msg]
         else:
+            raw_chat, raw_msg = chat_id, message_id
             stat = _create_minimal_stat_locked(
                 chat_id,
                 message_id,
@@ -365,6 +437,7 @@ def mark_download_paused(
         stat["paused_by"] = paused_by or "task"
         stat["download_speed"] = 0
         stat["updated_at"] = now
+        _sync_key_index_locked(raw_chat, raw_msg, TASK_STATUS_PAUSED)
         if down_byte is not None:
             stat["down_byte"] = max(int(down_byte), 0)
         if total_size is not None and total_size > 0:
@@ -385,6 +458,7 @@ def clear_finished_downloads() -> int:
                 if messages[message_id].get("status") in TERMINAL_STATUSES:
                     del messages[message_id]
                     _completed_order.pop((chat_id, message_id), None)
+                    _remove_key_index_locked(chat_id, message_id)
                     removed += 1
                 elif messages[message_id].get("status") == TASK_STATUS_DOWNLOADING:
                     has_active = True
@@ -429,6 +503,71 @@ def get_download_snapshot() -> Tuple[dict, DownloadState, int]:
         return copied, _download_state, _effective_global_speed_locked(now_mono)
 
 
+def get_live_download_snapshot() -> Tuple[dict, DownloadState, int]:
+    """Return only active/paused/unpersisted stats + state + speed in O(live)."""
+    with _lock:
+        now_mono = time.monotonic()
+        if not _download_result:
+            _active_keys.clear()
+            _live_keys.clear()
+        copied: dict = {}
+        for raw_chat, raw_msg in list(_live_keys):
+            messages = _download_result.get(raw_chat)
+            stat = messages.get(raw_msg) if messages is not None else None
+            if stat is None:
+                _live_keys.discard((raw_chat, raw_msg))
+                _active_keys.discard((raw_chat, raw_msg))
+                continue
+            copied.setdefault(raw_chat, {})[raw_msg] = _copy_stat_locked(stat, now_mono)
+        return copied, _download_state, _effective_global_speed_locked(now_mono)
+
+
+def get_live_state_and_speed() -> Tuple[DownloadState, int]:
+    """Return ``(download_state, total_speed)`` in O(active) without copying stats."""
+    with _lock:
+        return _download_state, _effective_global_speed_locked()
+
+
+def get_task_stat(chat_id, message_id) -> Optional[dict]:
+    """Return a single copied stat row in O(1) without cloning the full table."""
+    with _lock:
+        matches = _find_stat_keys_locked(chat_id, message_id)
+        if not matches:
+            return None
+        raw_chat, raw_msg = matches[0]
+        stat = _download_result[raw_chat][raw_msg]
+        return _copy_stat_locked(stat, time.monotonic())
+
+
+def get_chat_download_stats(chat_id, *, active_only: bool = False) -> dict:
+    """Return copied stat rows for one chat (O(active) when ``active_only`` is True)."""
+    with _lock:
+        now_mono = time.monotonic()
+        if active_only:
+            if not _download_result:
+                _active_keys.clear()
+                _live_keys.clear()
+                return {}
+            out: dict = {}
+            for raw_chat, raw_msg in list(_active_keys):
+                if raw_chat != chat_id:
+                    continue
+                messages = _download_result.get(raw_chat)
+                stat = messages.get(raw_msg) if messages is not None else None
+                if stat is None or stat.get("status") != TASK_STATUS_DOWNLOADING:
+                    _active_keys.discard((raw_chat, raw_msg))
+                    continue
+                out[raw_msg] = _copy_stat_locked(stat, now_mono)
+            return out
+        messages = _download_result.get(chat_id)
+        if not messages:
+            return {}
+        return {
+            msg_id: _copy_stat_locked(stat, now_mono)
+            for msg_id, stat in messages.items()
+        }
+
+
 def get_total_download_speed() -> int:
     """get total download speed"""
     with _lock:
@@ -461,6 +600,7 @@ def _track_finished_locked(chat_id, message_id):
 
     while len(_completed_order) > MAX_COMPLETED_TASKS:
         old_chat_id, old_message_id = _completed_order.popitem(last=False)[0]
+        _remove_key_index_locked(old_chat_id, old_message_id)
         old_messages = _download_result.get(old_chat_id)
         if old_messages and old_message_id in old_messages:
             del old_messages[old_message_id]
@@ -498,6 +638,7 @@ def _create_minimal_stat_locked(
         "status": status,
     }
     _download_result.setdefault(chat_id, {})[message_id] = stat
+    _sync_key_index_locked(chat_id, message_id, status)
     return stat
 
 
@@ -523,6 +664,7 @@ def _mark_task_completed_locked(chat_id, message_id):
         samples.clear()
     if stat.get("total_size", 0) and stat.get("down_byte", 0) < stat["total_size"]:
         stat["down_byte"] = stat["total_size"]
+    _sync_key_index_locked(chat_id, message_id, TASK_STATUS_COMPLETED)
     _track_finished_locked(chat_id, message_id)
 
 
@@ -580,6 +722,7 @@ def mark_download_finished(  # pylint: disable=too-many-arguments
         stat["download_speed"] = 0
         stat["end_time"] = now
         stat["updated_at"] = now
+        _sync_key_index_locked(chat_id, message_id, status)
         _track_finished_locked(chat_id, message_id)
 
 
@@ -639,6 +782,7 @@ async def update_download_status(
                 existing["_window_start_mono"] = cur_mono
                 existing["_last_delta_mono"] = cur_mono
                 existing["_speed_samples"] = deque()
+                _sync_key_index_locked(chat_id, message_id, TASK_STATUS_DOWNLOADING)
 
             last_download_byte = int(existing["down_byte"] or 0)
             samples = existing.get("_speed_samples")
@@ -735,7 +879,10 @@ async def update_download_status(
                 "_last_chunk_gap": initial_gap,
             }
             if is_completed:
+                _sync_key_index_locked(chat_id, message_id, TASK_STATUS_COMPLETED)
                 _track_finished_locked(chat_id, message_id)
+            else:
+                _sync_key_index_locked(chat_id, message_id, TASK_STATUS_DOWNLOADING)
 
         _total_download_speed = _effective_global_speed_locked(cur_mono)
         if cur_mono - _last_download_time >= 1.0:

@@ -12,7 +12,8 @@ import shutil
 import signal
 import threading
 import time
-from typing import Any, List, Optional, Tuple, Union, cast
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, List, Optional, Tuple, TypeVar, Union, cast
 
 import pyrogram
 from loguru import logger
@@ -103,6 +104,10 @@ _queue_lock = threading.RLock()
 _task_generations: dict[Tuple[str, str], int] = {}
 _queued_entries: dict[Tuple[str, str], Tuple[int, int]] = {}
 _active_worker_tasks: set[Tuple[str, str]] = set()
+_active_worker_loops: int = 0
+_upload_queue: Optional[asyncio.Queue] = None
+_active_upload_workers: int = 0
+_pending_uploads: int = 0
 _recovery_retry_task: Optional[asyncio.Task] = None
 _recovery_retry_attempts: int = 0
 RETRY_TIME_OUT = 3
@@ -110,6 +115,55 @@ RECOVERY_GET_MESSAGES_BATCH_SIZE = 200
 RECOVERY_RETRY_BASE_DELAY = 15.0
 RECOVERY_RETRY_MAX_DELAY = 300.0
 RECOVERY_MAX_ATTEMPTS = 5
+SCAN_QUEUE_HIGH_WATER = 512
+SCAN_QUEUE_LOW_WATER = 256
+_db_exec_lock = threading.Lock()
+_db_write_executor: Optional[ThreadPoolExecutor] = None
+_T = TypeVar("_T")
+
+
+def _get_db_write_executor() -> ThreadPoolExecutor:
+    """Return a single-worker FIFO executor for off-loop SQLite task/dedup I/O."""
+    global _db_write_executor  # pylint: disable=global-statement
+    with _db_exec_lock:
+        if _db_write_executor is None:
+            _db_write_executor = ThreadPoolExecutor(
+                max_workers=1, thread_name_prefix="TaskStoreDB"
+            )
+        return _db_write_executor
+
+
+def _shutdown_db_write_executor() -> None:
+    """Shut down and reset the lazy DB write executor cleanly."""
+    global _db_write_executor  # pylint: disable=global-statement
+    with _db_exec_lock:
+        executor = _db_write_executor
+        _db_write_executor = None
+    if executor is not None:
+        try:
+            executor.shutdown(wait=False)
+        except Exception:  # pylint: disable=broad-except
+            pass
+
+
+async def _run_db_io(func: Callable[[], _T]) -> _T:
+    """Execute one synchronous SQLite call off the asyncio event loop in FIFO order."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_get_db_write_executor(), func)
+
+
+async def _wait_for_scan_queue_capacity(node: TaskNode) -> None:
+    """Apply worker-aware soft backpressure so chat scans cannot exhaust RAM/file_refs."""
+    if _active_worker_loops <= 0 or queue.qsize() < SCAN_QUEUE_HIGH_WATER:
+        return
+    task_store.flush_batch()
+    while (
+        app.is_running
+        and not getattr(node, "is_stop_transmission", False)
+        and _active_worker_loops > 0
+        and queue.qsize() > SCAN_QUEUE_LOW_WATER
+    ):
+        await asyncio.sleep(0.1)
 
 
 def _queue_key(chat_id: Any, message_id: Any) -> Tuple[str, str]:
@@ -702,19 +756,90 @@ def _extract_message_media_meta(
     return None, None
 
 
+async def _run_post_download_upload(  # pylint: disable=too-many-arguments
+    client: pyrogram.Client,
+    node: TaskNode,
+    message: pyrogram.types.Message,
+    download_status: DownloadStatus,
+    file_name: Optional[str],
+    file_size: int,
+) -> None:
+    """Run Telegram forwarding, cloud drive upload, and bot status reporting."""
+    await upload_telegram_chat(
+        client,
+        node.upload_user if node.upload_user else client,
+        app,
+        node,
+        message,
+        download_status,
+        file_name,
+    )
+
+    # rclone / cloud drive upload
+    if (
+        not node.upload_telegram_chat_id
+        and download_status is DownloadStatus.SuccessDownload
+        and file_name
+    ):
+        ui_file_name = file_name
+        if app.hide_file_name:
+            ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
+        if await app.upload_file(
+            file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
+        ):
+            node.upload_success_count += 1
+
+    await report_bot_download_status(
+        node.bot,
+        node,
+        download_status,
+        file_size,
+    )
+
+
+async def _upload_worker() -> None:
+    """Drain decoupled post-download upload jobs without blocking download workers."""
+    global _active_upload_workers, _pending_uploads  # pylint: disable=global-statement
+    _active_upload_workers += 1
+    try:
+        while app.is_running:
+            uq = _upload_queue
+            if uq is None:
+                return
+            job = await uq.get()
+            try:
+                await _run_post_download_upload(*job)
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.exception(f"Background post-download upload error: {exc}")
+            finally:
+                _pending_uploads = max(0, _pending_uploads - 1)
+    finally:
+        _active_upload_workers = max(0, _active_upload_workers - 1)
+
+
 async def download_task(  # pylint: disable=too-many-statements,too-many-locals
     client: pyrogram.Client, message: pyrogram.types.Message, node: TaskNode
 ):
     """Download and Forward media"""
 
     pref_name, pref_size = _extract_message_media_meta(message, app.media_types)
-    task_store.mark_downloading(
-        node.chat_id,
-        message.id,
-        node=node,
-        file_name=None if app.hide_file_name else pref_name,
-        total_bytes=pref_size,
+    downloading_rec = await _run_db_io(
+        lambda: task_store.mark_downloading(
+            node.chat_id,
+            message.id,
+            node=node,
+            file_name=None if app.hide_file_name else pref_name,
+            total_bytes=pref_size,
+        )
     )
+    prefetched_map: Optional[dict[Any, dict]] = None
+    if isinstance(downloading_rec, dict):
+        raw_prefetched = getattr(node, "_prefetched_task_records", None)
+        if not isinstance(raw_prefetched, dict):
+            raw_prefetched = {}
+            setattr(node, "_prefetched_task_records", raw_prefetched)
+        raw_prefetched[message.id] = downloading_rec
+        prefetched_map = raw_prefetched
 
     lease: Optional[account_pool.AccountLease] = None
     active_client = client
@@ -736,6 +861,8 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
                 )
                 account_pool.global_account_pool.mark_healthy(lease.account_id)
     finally:
+        if prefetched_map is not None:
+            prefetched_map.pop(message.id, None)
         if lease is not None:
             lease.release()
 
@@ -803,33 +930,37 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
             total_size=file_size,
             task_id=node.task_id,
         )
-        task_store.mark_finished(
-            node.chat_id,
-            message.id,
-            task_store.TASK_STATUS_COMPLETED,
-            node=node,
-            file_name=stored_file_name,
-            file_path=file_name or "",
-            total_bytes=file_size,
-            downloaded_bytes=file_size,
+        await _run_db_io(
+            lambda: task_store.mark_finished(
+                node.chat_id,
+                message.id,
+                task_store.TASK_STATUS_COMPLETED,
+                node=node,
+                file_name=stored_file_name,
+                file_path=file_name or "",
+                total_bytes=file_size,
+                downloaded_bytes=file_size,
+            )
         )
         if getattr(node, "task_source", None) == "dm_forward":
             uid = dedup.extract_file_unique_id(message)
             if uid:
                 try:
-                    dedup.record_media(
-                        dedup.LOCAL_SCOPE,
-                        uid,
-                        chat_id=node.chat_id,
-                        message_id=message.id,
-                        file_name=stored_file_name,
-                        file_path=file_name or "",
-                        size_bytes=file_size,
-                        media_type=(
-                            str(message.media.value)
-                            if getattr(message, "media", None)
-                            else ""
-                        ),
+                    await _run_db_io(
+                        lambda: dedup.record_media(
+                            dedup.LOCAL_SCOPE,
+                            uid,
+                            chat_id=node.chat_id,
+                            message_id=message.id,
+                            file_name=stored_file_name,
+                            file_path=file_name or "",
+                            size_bytes=file_size,
+                            media_type=(
+                                str(message.media.value)
+                                if getattr(message, "media", None)
+                                else ""
+                            ),
+                        )
                     )
                 except Exception as exc:
                     logger.debug(f"dedup.record_media failed for DM task: {exc}")
@@ -845,15 +976,17 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
             task_id=node.task_id,
             error=error_message,
         )
-        task_store.mark_finished(
-            node.chat_id,
-            message.id,
-            task_store.TASK_STATUS_FAILED,
-            node=node,
-            file_name=stored_file_name,
-            file_path=file_name or "",
-            total_bytes=file_size,
-            error=error_message,
+        await _run_db_io(
+            lambda: task_store.mark_finished(
+                node.chat_id,
+                message.id,
+                task_store.TASK_STATUS_FAILED,
+                node=node,
+                file_name=stored_file_name,
+                file_path=file_name or "",
+                total_bytes=file_size,
+                error=error_message,
+            )
         )
     elif download_status is DownloadStatus.SkipDownload:
         skip_reason = _pop_node_skip_reason(node, message.id) or "skipped"
@@ -867,12 +1000,14 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
             task_id=node.task_id,
             skip_reason=skip_reason,
         )
-        task_store.mark_finished(
-            node.chat_id,
-            message.id,
-            task_store.TASK_STATUS_SKIPPED,
-            node=node,
-            skip_reason=skip_reason,
+        await _run_db_io(
+            lambda: task_store.mark_finished(
+                node.chat_id,
+                message.id,
+                task_store.TASK_STATUS_SKIPPED,
+                node=node,
+                skip_reason=skip_reason,
+            )
         )
 
     album_cb = getattr(node, "album_card_callback", None)
@@ -897,34 +1032,24 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
         except Exception as exc:
             logger.debug(f"job_completion_callback failed: {exc}")
 
-    await upload_telegram_chat(
-        client,
-        node.upload_user if node.upload_user else client,
-        app,
-        node,
-        message,
-        download_status,
-        file_name,
-    )
-
-    # rclone upload
-    if (
-        not node.upload_telegram_chat_id
+    has_upload_work = bool(node.upload_telegram_chat_id) or (
+        bool(getattr(app.cloud_drive_config, "enable_upload_file", False))
         and download_status is DownloadStatus.SuccessDownload
-    ):
-        ui_file_name = file_name
-        if app.hide_file_name:
-            ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-        if await app.upload_file(
-            file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
-        ):
-            node.upload_success_count += 1
+    )
+    if has_upload_work and _active_upload_workers > 0 and _upload_queue is not None:
+        global _pending_uploads  # pylint: disable=global-statement
+        _pending_uploads += 1
+        try:
+            await _upload_queue.put(
+                (client, node, message, download_status, file_name, file_size)
+            )
+        except BaseException:
+            _pending_uploads = max(0, _pending_uploads - 1)
+            raise
+        return
 
-    await report_bot_download_status(
-        node.bot,
-        node,
-        download_status,
-        file_size,
+    await _run_post_download_upload(
+        client, node, message, download_status, file_name, file_size
     )
 
 
@@ -1068,7 +1193,16 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
 
     message_id = message.id
     retry = 0
-    stored_rec = task_store.get_task(node.chat_id, message_id)
+    prefetched_records = getattr(node, "_prefetched_task_records", None)
+    stored_rec = (
+        prefetched_records.pop(message_id, None)
+        if isinstance(prefetched_records, dict)
+        else None
+    )
+    if stored_rec is None:
+        stored_rec = await _run_db_io(
+            lambda: task_store.get_task(node.chat_id, message_id)
+        )
     stored_unique_id = str(stored_rec.get("file_unique_id") or "") if stored_rec else ""
     current_unique_id = str(getattr(_media, "file_unique_id", None) or "")
 
@@ -1307,15 +1441,17 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                 )
 
             if temp_download_path and isinstance(temp_download_path, str):
-                _check_download_finish(media_size, temp_download_path, ui_file_name)
-                await asyncio.get_running_loop().run_in_executor(
-                    None, _move_to_download_path, temp_download_path, file_name
-                )
-                if backup_path and os.path.exists(backup_path):
-                    try:
-                        os.remove(backup_path)
-                    except OSError:
-                        pass
+
+                def _verify_and_move() -> None:
+                    _check_download_finish(media_size, temp_download_path, ui_file_name)
+                    _move_to_download_path(temp_download_path, file_name)
+                    if backup_path and os.path.exists(backup_path):
+                        try:
+                            os.remove(backup_path)
+                        except OSError:
+                            pass
+
+                await asyncio.get_running_loop().run_in_executor(None, _verify_and_move)
                 return DownloadStatus.SuccessDownload, file_name
             if _should_pause_now() and not _should_cancel_now():
                 reason = (
@@ -2022,159 +2158,171 @@ async def worker(
     small_tasks: Optional[set[asyncio.Task[Any]]] = None,
 ):
     """Work for download task"""
-    while app.is_running:
-        item = None
-        active_key: Optional[Tuple[str, str]] = None
-        try:
-            item = await queue.get()
-            message = item[0]
-            node: TaskNode = item[1]
-            gen = item[2] if len(item) >= 3 else None
+    global _active_worker_loops  # pylint: disable=global-statement
+    _active_worker_loops += 1
+    try:
+        while app.is_running:
+            item = None
+            active_key: Optional[Tuple[str, str]] = None
+            try:
+                item = await queue.get()
+                message = item[0]
+                node: TaskNode = item[1]
+                gen = item[2] if len(item) >= 3 else None
 
-            qkey = _queue_key(node.chat_id, message.id)
-            drop_stale = False
-            orphan_candidate = False
-            drop_active = False
-            with _queue_lock:
-                current_gen = _task_generations.get(qkey)
-                if gen is not None and current_gen is not None and gen != current_gen:
-                    drop_stale = True
-                    orphan_candidate = (
-                        qkey not in _queued_entries and qkey not in _active_worker_tasks
-                    )
-                else:
-                    queued = _queued_entries.get(qkey)
-                    if queued is not None and (gen is None or queued[0] == gen):
-                        _queued_entries.pop(qkey, None)
-                    if qkey in _active_worker_tasks:
-                        drop_active = True
-                    else:
-                        _active_worker_tasks.add(qkey)
-                        active_key = qkey
-            if drop_stale:
-                logger.debug(
-                    f"Dropping stale queued task {qkey} "
-                    f"(gen={gen}, current={current_gen})"
-                )
-                if (
-                    orphan_candidate
-                    and not download_stat.is_task_cancelled(node.chat_id, message.id)
-                    and not download_stat.is_task_paused(node.chat_id, message.id)
-                ):
-                    stored = task_store.get_task(node.chat_id, message.id)
-                    if (
-                        stored is not None
-                        and stored.get("status") == task_store.TASK_STATUS_PENDING
-                    ):
-                        logger.warning(
-                            f"Stale queued task {qkey} dropped while DB remains "
-                            "pending with no replacement queued"
-                        )
-                        _schedule_recovery_retry(client)
-                continue
-            if drop_active:
-                logger.debug(
-                    f"Skipping duplicate queued task {qkey} already active in worker"
-                )
-                continue
-
-            if getattr(node, "_config_deleted", False):
-                download_stat.reset_task_stat(node.chat_id, message.id)
-                continue
-
-            if download_stat.is_task_cancelled(node.chat_id, message.id):
-                await _finalize_skipped_worker_item(node, message, "cancelled")
-                continue
-
-            if node.is_stop_transmission:
-                await _finalize_skipped_worker_item(node, message, "stopped")
-                continue
-
-            per_task_paused = download_stat.is_task_paused(node.chat_id, message.id)
-            global_paused = (
-                download_stat.get_download_state() is DownloadState.StopDownload
-            )
-            if per_task_paused or global_paused:
-                reason = (
-                    download_stat.get_task_pause_reason(node.chat_id, message.id)
-                    if per_task_paused
-                    else "global"
-                ) or "global"
-                task_store.mark_paused(
-                    node.chat_id, message.id, paused_by=reason, node=node
-                )
-                download_stat.mark_download_paused(
-                    node.chat_id, message.id, paused_by=reason
-                )
-                node.download_status[message.id] = DownloadStatus.Paused
-                album_cb = getattr(node, "album_card_callback", None)
-                if callable(album_cb):
-                    try:
-                        await album_cb(force=True)
-                    except Exception:
-                        pass
-                job_cb = getattr(node, "job_completion_callback", None)
-                if callable(job_cb):
-                    try:
-                        job_cb(
-                            node,
-                            message,
-                            DownloadStatus.Paused,
-                            file_name="",
-                            file_size=0,
-                            skip_reason="paused",
-                            error="",
-                        )
-                    except Exception:
-                        pass
-                continue
-
-            target_client = node.client if node.client else client
-            if (
-                small_file_sem is not None
-                and small_tasks is not None
-                and _is_small_fast_lane_message(message)
-            ):
-                # Dispatch <=1 MiB media onto a wider bounded fast lane so
-                # photo/clip batches saturate the pooled DC sockets without
-                # starving or being blocked behind large video downloads.
-                await small_file_sem.acquire()
-                handed_key = active_key
-                active_key = None
-
-                async def _run_small_item(
-                    cli: Any,
-                    msg: pyrogram.types.Message,
-                    nd: TaskNode,
-                    key_to_release: Optional[Tuple[str, str]],
-                ) -> None:
-                    try:
-                        await download_task(cli, msg, nd)
-                    except Exception as small_exc:  # pylint: disable=broad-except
-                        logger.exception(f"{small_exc}")
-                        _record_worker_item_exception(msg, nd, small_exc)
-                    finally:
-                        small_file_sem.release()
-                        if key_to_release is not None:
-                            with _queue_lock:
-                                _active_worker_tasks.discard(key_to_release)
-
-                bg = asyncio.create_task(
-                    _run_small_item(target_client, message, node, handed_key)
-                )
-                small_tasks.add(bg)
-                bg.add_done_callback(small_tasks.discard)
-                continue
-
-            await download_task(target_client, message, node)
-        except Exception as e:
-            logger.exception(f"{e}")
-            if item is not None:
-                _record_worker_item_exception(item[0], item[1], e)
-        finally:
-            if active_key is not None:
+                qkey = _queue_key(node.chat_id, message.id)
+                drop_stale = False
+                orphan_candidate = False
+                drop_active = False
                 with _queue_lock:
-                    _active_worker_tasks.discard(active_key)
+                    current_gen = _task_generations.get(qkey)
+                    if (
+                        gen is not None
+                        and current_gen is not None
+                        and gen != current_gen
+                    ):
+                        drop_stale = True
+                        orphan_candidate = (
+                            qkey not in _queued_entries
+                            and qkey not in _active_worker_tasks
+                        )
+                    else:
+                        queued = _queued_entries.get(qkey)
+                        if queued is not None and (gen is None or queued[0] == gen):
+                            _queued_entries.pop(qkey, None)
+                        if qkey in _active_worker_tasks:
+                            drop_active = True
+                        else:
+                            _active_worker_tasks.add(qkey)
+                            active_key = qkey
+                if drop_stale:
+                    logger.debug(
+                        f"Dropping stale queued task {qkey} "
+                        f"(gen={gen}, current={current_gen})"
+                    )
+                    if (
+                        orphan_candidate
+                        and not download_stat.is_task_cancelled(
+                            node.chat_id, message.id
+                        )
+                        and not download_stat.is_task_paused(node.chat_id, message.id)
+                    ):
+                        stored = task_store.get_task(node.chat_id, message.id)
+                        if (
+                            stored is not None
+                            and stored.get("status") == task_store.TASK_STATUS_PENDING
+                        ):
+                            logger.warning(
+                                f"Stale queued task {qkey} dropped while DB remains "
+                                "pending with no replacement queued"
+                            )
+                            _schedule_recovery_retry(client)
+                    continue
+                if drop_active:
+                    logger.debug(
+                        f"Skipping duplicate queued task {qkey} already active in worker"
+                    )
+                    continue
+
+                if getattr(node, "_config_deleted", False):
+                    download_stat.reset_task_stat(node.chat_id, message.id)
+                    continue
+
+                if download_stat.is_task_cancelled(node.chat_id, message.id):
+                    await _finalize_skipped_worker_item(node, message, "cancelled")
+                    continue
+
+                if node.is_stop_transmission:
+                    await _finalize_skipped_worker_item(node, message, "stopped")
+                    continue
+
+                per_task_paused = download_stat.is_task_paused(node.chat_id, message.id)
+                global_paused = (
+                    download_stat.get_download_state() is DownloadState.StopDownload
+                )
+                if per_task_paused or global_paused:
+                    reason = (
+                        download_stat.get_task_pause_reason(node.chat_id, message.id)
+                        if per_task_paused
+                        else "global"
+                    ) or "global"
+                    task_store.mark_paused(
+                        node.chat_id, message.id, paused_by=reason, node=node
+                    )
+                    download_stat.mark_download_paused(
+                        node.chat_id, message.id, paused_by=reason
+                    )
+                    node.download_status[message.id] = DownloadStatus.Paused
+                    album_cb = getattr(node, "album_card_callback", None)
+                    if callable(album_cb):
+                        try:
+                            await album_cb(force=True)
+                        except Exception:
+                            pass
+                    job_cb = getattr(node, "job_completion_callback", None)
+                    if callable(job_cb):
+                        try:
+                            job_cb(
+                                node,
+                                message,
+                                DownloadStatus.Paused,
+                                file_name="",
+                                file_size=0,
+                                skip_reason="paused",
+                                error="",
+                            )
+                        except Exception:
+                            pass
+                    continue
+
+                target_client = node.client if node.client else client
+                if (
+                    small_file_sem is not None
+                    and small_tasks is not None
+                    and _is_small_fast_lane_message(message)
+                ):
+                    # Dispatch <=1 MiB media onto a wider bounded fast lane so
+                    # photo/clip batches saturate the pooled DC sockets without
+                    # starving or being blocked behind large video downloads.
+                    await small_file_sem.acquire()
+                    handed_key = active_key
+                    active_key = None
+
+                    async def _run_small_item(
+                        cli: Any,
+                        msg: pyrogram.types.Message,
+                        nd: TaskNode,
+                        key_to_release: Optional[Tuple[str, str]],
+                    ) -> None:
+                        try:
+                            await download_task(cli, msg, nd)
+                        except Exception as small_exc:  # pylint: disable=broad-except
+                            logger.exception(f"{small_exc}")
+                            _record_worker_item_exception(msg, nd, small_exc)
+                        finally:
+                            small_file_sem.release()
+                            if key_to_release is not None:
+                                with _queue_lock:
+                                    _active_worker_tasks.discard(key_to_release)
+
+                    bg = asyncio.create_task(
+                        _run_small_item(target_client, message, node, handed_key)
+                    )
+                    small_tasks.add(bg)
+                    bg.add_done_callback(small_tasks.discard)
+                    continue
+
+                await download_task(target_client, message, node)
+            except Exception as e:
+                logger.exception(f"{e}")
+                if item is not None:
+                    _record_worker_item_exception(item[0], item[1], e)
+            finally:
+                if active_key is not None:
+                    with _queue_lock:
+                        _active_worker_tasks.discard(active_key)
+    finally:
+        _active_worker_loops = max(0, _active_worker_loops - 1)
 
 
 async def _resolve_topic_title(
@@ -2314,6 +2462,7 @@ async def download_chat_task(
                 continue
 
             if app.exec_filter(chat_download_config, meta_data):
+                await _wait_for_scan_queue_capacity(node)
                 await add_download_task(message, node)
             else:
                 node.download_status[message.id] = DownloadStatus.SkipDownload
@@ -2452,6 +2601,9 @@ async def run_until_all_task_finish():
         for _, value in list(app.chat_download_config.items()):
             if not value.need_check or value.total_task != value.finish_task:
                 finish = False
+
+        if _pending_uploads > 0:
+            finish = False
 
         sub_checker = getattr(app, "has_enabled_subscriptions", None)
         has_subs = bool(sub_checker()) if callable(sub_checker) else False
@@ -2641,6 +2793,12 @@ def main():
             if small_file_concurrency > 1
             else None
         )
+        global _upload_queue, _pending_uploads  # pylint: disable=global-statement
+        _pending_uploads = 0
+        _upload_queue = asyncio.Queue(maxsize=max(app.max_download_task * 2, 8))
+        upload_worker_count = max(2, min(app.max_download_task, 4))
+        for _ in range(upload_worker_count):
+            tasks.append(app.loop.create_task(_upload_worker()))
         for _ in range(app.max_download_task):
             task = app.loop.create_task(
                 worker(
@@ -2725,6 +2883,9 @@ def main():
             app.executor.shutdown(wait=False)
         except Exception:
             pass
+        _upload_queue = None
+        _pending_uploads = 0
+        _shutdown_db_write_executor()
         logger.success(
             f"{_t('Updated last read message_id to config file')},"
             f"{_t('total download')} {app.total_download_task}, "

@@ -156,14 +156,19 @@ class ChunkBitmap:
         """Return True when every chunk in the file is marked complete."""
         return self._done_chunks >= self.total_chunks
 
-    def save(self, path: str) -> None:
+    def snapshot_bytes(self) -> bytes:
+        """Return an immutable snapshot of the bitmask for off-loop saves."""
+        return bytes(self._bits)
+
+    def save(self, path: str, *, bits_snapshot: Optional[bytes] = None) -> None:
         """Atomically persist the bitmap sidecar to disk."""
+        raw_bits = self._bits if bits_snapshot is None else bits_snapshot
         payload = json.dumps(
             {
                 "expected_size": self.expected_size,
                 "chunk_size": CHUNK_SIZE,
                 "total_chunks": self.total_chunks,
-                "bits": self._bits.hex(),
+                "bits": raw_bits.hex(),
             },
             separators=(",", ":"),
         )
@@ -313,6 +318,61 @@ def _finalize_part_file(part_path: str, target_path: str, bmap_path: str) -> int
 PROGRESS_FLUSH_INTERVAL_SECONDS = 2.0
 
 
+def _prepare_resumable_state_sync(
+    part_path: str,
+    bmap_path: str,
+    temp_target_path: str,
+    expected_size: int,
+    *,
+    allow_resume: bool,
+    remove_stale: bool,
+) -> tuple[ChunkBitmap, int, int, bool]:
+    """Run startup mkdir/stat/bitmap/align off the event loop (NAS/FUSE friendly)."""
+    directory = os.path.dirname(part_path)
+    if directory:
+        os.makedirs(directory, exist_ok=True)
+    if remove_stale:
+        remove_resume_part(part_path)
+
+    bitmap: Optional[ChunkBitmap] = (
+        ChunkBitmap.load(bmap_path, expected_size)
+        if allow_resume and os.path.exists(part_path)
+        else None
+    )
+    if bitmap is not None:
+        try:
+            part_size = os.path.getsize(part_path)
+        except OSError:
+            bitmap = None
+        else:
+            if part_size > expected_size:
+                remove_resume_part(part_path)
+                bitmap = None
+            else:
+                for idx in range(bitmap.total_chunks):
+                    if (
+                        bitmap.has(idx)
+                        and (idx * CHUNK_SIZE + bitmap.chunk_size_at(idx)) > part_size
+                    ):
+                        bitmap = None
+                        break
+    if bitmap is not None:
+        start_chunk = bitmap.contiguous_prefix()
+        bytes_written = bitmap.total_done_bytes()
+    else:
+        start_chunk, bytes_written = align_resume_file(
+            part_path, expected_size, allow_resume=allow_resume
+        )
+        bitmap = ChunkBitmap(expected_size)
+        bitmap.mark_prefix(start_chunk)
+
+    already_complete = bool(0 < expected_size == bytes_written and bitmap.is_complete())
+    if already_complete:
+        os.replace(part_path, temp_target_path)
+        remove_resume_part(bmap_path)
+    return bitmap, start_chunk, bytes_written, already_complete
+
+
 # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
 # pylint: disable=too-many-statements,too-many-return-statements,too-many-nested-blocks
 async def download_media_resumable(
@@ -335,55 +395,29 @@ async def download_media_resumable(
     if not _can_use_resumable(media_obj, expected_size):
         return ResumeOutcome(status=ResumableDownloadResult.NO_MEDIA)
 
+    loop = asyncio.get_running_loop()
     part_path = resume_part_path(temp_target_path)
     directory = os.path.dirname(part_path)
-    if directory:
-        os.makedirs(directory, exist_ok=True)
-
-    # Reject stale partial file if it belonged to a different file_unique_id.
-    allow_resume = True
-    if stored_unique_id and file_unique_id and stored_unique_id != file_unique_id:
-        remove_resume_part(part_path)
-        allow_resume = False
-
     bmap_path = resume_bitmap_path(part_path)
-    bitmap: Optional[ChunkBitmap] = (
-        ChunkBitmap.load(bmap_path, expected_size)
-        if allow_resume and os.path.exists(part_path)
-        else None
+    remove_stale = bool(
+        stored_unique_id and file_unique_id and stored_unique_id != file_unique_id
     )
-    if bitmap is not None:
-        try:
-            part_size = os.path.getsize(part_path)
-        except OSError:
-            bitmap = None
-        else:
-            if part_size > expected_size:
-                remove_resume_part(part_path)
-                bitmap = None
-            else:
-                # Drop any marked chunk whose bytes fall beyond current file size.
-                for idx in range(bitmap.total_chunks):
-                    if (
-                        bitmap.has(idx)
-                        and (idx * CHUNK_SIZE + bitmap.chunk_size_at(idx)) > part_size
-                    ):
-                        bitmap = None
-                        break
-    if bitmap is not None:
-        start_chunk = bitmap.contiguous_prefix()
-        bytes_written = bitmap.total_done_bytes()
-    else:
-        start_chunk, bytes_written = align_resume_file(
-            part_path, expected_size, allow_resume=allow_resume
-        )
-        bitmap = ChunkBitmap(expected_size)
-        bitmap.mark_prefix(start_chunk)
+    allow_resume = not remove_stale
+
+    bitmap, start_chunk, bytes_written, already_complete = await loop.run_in_executor(
+        None,
+        lambda: _prepare_resumable_state_sync(
+            part_path,
+            bmap_path,
+            temp_target_path,
+            expected_size,
+            allow_resume=allow_resume,
+            remove_stale=remove_stale,
+        ),
+    )
 
     # Already fully buffered on disk from a previous run.
-    if 0 < expected_size == bytes_written and bitmap.is_complete():
-        os.replace(part_path, temp_target_path)
-        remove_resume_part(bmap_path)
+    if already_complete:
         return ResumeOutcome(
             status=ResumableDownloadResult.COMPLETED,
             path=temp_target_path,
@@ -391,7 +425,7 @@ async def download_media_resumable(
         )
 
     if callable(should_cancel) and should_cancel():
-        remove_resume_part(part_path)
+        await loop.run_in_executor(None, remove_resume_part, part_path)
         return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
     if callable(should_pause) and should_pause():
         return ResumeOutcome(
@@ -402,8 +436,11 @@ async def download_media_resumable(
 
     res_id = part_path
     remaining_needed = max(0, expected_size - bytes_written)
-    reservation = disk_reservations.global_disk_reservations.reserve(
-        res_id, directory or ".", remaining_needed
+    reservation = await loop.run_in_executor(
+        None,
+        lambda: disk_reservations.global_disk_reservations.reserve(
+            res_id, directory or ".", remaining_needed
+        ),
     )
     if not reservation.ok:
         return ResumeOutcome(
@@ -417,7 +454,6 @@ async def download_media_resumable(
         )
 
     file_id_obj = FileId.decode(str(media_obj.file_id))
-    mode = "r+b" if os.path.exists(part_path) and bytes_written > 0 else "wb"
     last_flush_notify = time.monotonic()
     is_small_fast_path = (
         expected_size <= SMALL_FILE_FAST_PATH_BYTES and bytes_written == 0
@@ -433,7 +469,6 @@ async def download_media_resumable(
             *progress_args,
         )
 
-    loop = asyncio.get_running_loop()
     enable_fast_pool = (
         isinstance(client, pyrogram.Client)
         if use_fast_pool is None
@@ -443,9 +478,11 @@ async def download_media_resumable(
     file_ref_expired = False
     fd_lock = threading.Lock()
 
-    async def _persist_bitmap() -> None:
+    async def _persist_bitmap(self_bits: Optional[bytes] = None) -> None:
         assert bitmap is not None
-        await loop.run_in_executor(None, bitmap.save, bmap_path)
+        bm = bitmap
+        snap = bm.snapshot_bytes() if self_bits is None else self_bits
+        await loop.run_in_executor(None, lambda: bm.save(bmap_path, bits_snapshot=snap))
 
     async def _consume_chunks(
         chunk_iter: AsyncIterator[bytes], out_file: Any
@@ -532,50 +569,66 @@ async def download_media_resumable(
     ) -> Optional[ResumeOutcome]:
         nonlocal bytes_written, last_flush_notify
         assert bitmap is not None
-        async for idx, chunk in chunk_iter:
-            if callable(should_cancel) and should_cancel():
-                remove_resume_part(part_path)
-                return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
-            if callable(should_pause) and should_pause():
-                await _persist_bitmap()
-                if callable(on_chunk_flushed):
-                    await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
-                return ResumeOutcome(
-                    status=ResumableDownloadResult.PAUSED,
-                    path=part_path,
-                    bytes_written=bytes_written,
-                )
-            if not chunk:
-                continue
-            await loop.run_in_executor(
-                None, _pwrite_all, raw_fd, chunk, idx * CHUNK_SIZE, fd_lock
+        write_queue: asyncio.Queue[Optional[tuple[int, bytes]]] = asyncio.Queue(
+            maxsize=4
+        )
+        producer_error: list[Optional[BaseException]] = [None]
+        checkpoint_task: Optional[asyncio.Task[Any]] = None
+
+        async def _wait_checkpoint() -> None:
+            nonlocal checkpoint_task
+            task = checkpoint_task
+            checkpoint_task = None
+            if task is not None:
+                await asyncio.gather(task, return_exceptions=True)
+
+        async def _run_checkpoint(bits_snap: bytes, flushed_bytes: int) -> None:
+            await _persist_bitmap(bits_snap)
+            if callable(on_chunk_flushed):
+                await _invoke_callback(on_chunk_flushed, part_path, flushed_bytes)
+
+        def _schedule_checkpoint() -> None:
+            nonlocal checkpoint_task
+            assert bitmap is not None
+            if checkpoint_task is not None and not checkpoint_task.done():
+                return
+            bits_snap = bitmap.snapshot_bytes()
+            flushed_bytes = bytes_written
+            checkpoint_task = loop.create_task(
+                _run_checkpoint(bits_snap, flushed_bytes)
             )
-            bitmap.mark(idx)
-            bytes_written = bitmap.total_done_bytes()
-            disk_reservations.global_disk_reservations.commit(
-                res_id, max(0, expected_size - bytes_written)
-            )
-            now = time.monotonic()
-            if (
-                not bitmap.is_complete()
-                and now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
-            ):
-                last_flush_notify = now
-                await _persist_bitmap()
-                if callable(on_chunk_flushed):
-                    await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
-            if speed_limiter is not None:
-                acquired = await speed_limiter.acquire(
-                    len(chunk),
-                    should_abort=lambda: bool(
-                        (callable(should_cancel) and should_cancel())
-                        or (callable(should_pause) and should_pause())
-                    ),
-                )
-                if not acquired:
-                    if callable(should_cancel) and should_cancel():
-                        remove_resume_part(part_path)
-                        return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+
+        async def _produce_chunks() -> None:
+            try:
+                async for item in chunk_iter:
+                    if (callable(should_cancel) and should_cancel()) or (
+                        callable(should_pause) and should_pause()
+                    ):
+                        break
+                    await write_queue.put(item)
+            except asyncio.CancelledError:
+                raise
+            except BaseException as exc:  # pylint: disable=broad-except
+                producer_error[0] = exc
+            finally:
+                try:
+                    await write_queue.put(None)
+                except asyncio.CancelledError:
+                    pass
+
+        producer_task = loop.create_task(_produce_chunks())
+        try:
+            while True:
+                queued = await write_queue.get()
+                if queued is None:
+                    break
+                idx, chunk = queued
+                if callable(should_cancel) and should_cancel():
+                    await _wait_checkpoint()
+                    remove_resume_part(part_path)
+                    return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+                if callable(should_pause) and should_pause():
+                    await _wait_checkpoint()
                     await _persist_bitmap()
                     if callable(on_chunk_flushed):
                         await _invoke_callback(
@@ -586,16 +639,76 @@ async def download_media_resumable(
                         path=part_path,
                         bytes_written=bytes_written,
                     )
-            await _invoke_callback(
-                progress_cb,
-                min(bytes_written, expected_size),
-                expected_size,
-                *progress_args,
-            )
+                if not chunk:
+                    continue
+                await loop.run_in_executor(
+                    None, _pwrite_all, raw_fd, chunk, idx * CHUNK_SIZE, fd_lock
+                )
+                bitmap.mark(idx)
+                bytes_written = bitmap.total_done_bytes()
+                disk_reservations.global_disk_reservations.commit(
+                    res_id, max(0, expected_size - bytes_written)
+                )
+                now = time.monotonic()
+                if (
+                    not bitmap.is_complete()
+                    and now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
+                ):
+                    last_flush_notify = now
+                    _schedule_checkpoint()
+                if speed_limiter is not None:
+                    acquired = await speed_limiter.acquire(
+                        len(chunk),
+                        should_abort=lambda: bool(
+                            (callable(should_cancel) and should_cancel())
+                            or (callable(should_pause) and should_pause())
+                        ),
+                    )
+                    if not acquired:
+                        await _wait_checkpoint()
+                        if callable(should_cancel) and should_cancel():
+                            remove_resume_part(part_path)
+                            return ResumeOutcome(
+                                status=ResumableDownloadResult.CANCELLED
+                            )
+                        await _persist_bitmap()
+                        if callable(on_chunk_flushed):
+                            await _invoke_callback(
+                                on_chunk_flushed, part_path, bytes_written
+                            )
+                        return ResumeOutcome(
+                            status=ResumableDownloadResult.PAUSED,
+                            path=part_path,
+                            bytes_written=bytes_written,
+                        )
+                await _invoke_callback(
+                    progress_cb,
+                    min(bytes_written, expected_size),
+                    expected_size,
+                    *progress_args,
+                )
+                if callable(should_cancel) and should_cancel():
+                    await _wait_checkpoint()
+                    remove_resume_part(part_path)
+                    return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+                if callable(should_pause) and should_pause():
+                    await _wait_checkpoint()
+                    await _persist_bitmap()
+                    if callable(on_chunk_flushed):
+                        await _invoke_callback(
+                            on_chunk_flushed, part_path, bytes_written
+                        )
+                    return ResumeOutcome(
+                        status=ResumableDownloadResult.PAUSED,
+                        path=part_path,
+                        bytes_written=bytes_written,
+                    )
             if callable(should_cancel) and should_cancel():
+                await _wait_checkpoint()
                 remove_resume_part(part_path)
                 return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
             if callable(should_pause) and should_pause():
+                await _wait_checkpoint()
                 await _persist_bitmap()
                 if callable(on_chunk_flushed):
                     await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
@@ -604,7 +717,15 @@ async def download_media_resumable(
                     path=part_path,
                     bytes_written=bytes_written,
                 )
-        return None
+            err = producer_error[0]
+            if err is not None:
+                raise err
+            return None
+        finally:
+            if not producer_task.done():
+                producer_task.cancel()
+            await asyncio.gather(producer_task, return_exceptions=True)
+            await _wait_checkpoint()
 
     async def _close_gen(gen_obj: Any) -> None:
         aclose = getattr(gen_obj, "aclose", None)
