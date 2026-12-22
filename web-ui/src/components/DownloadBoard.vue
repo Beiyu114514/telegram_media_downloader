@@ -44,11 +44,13 @@ const {
   activeTotalPages,
   paginatedActive,
   summary,
+  clearingQueued,
   clearingDone,
   retryingAll,
   setTab,
   loadDone,
   refresh,
+  clearQueued,
   clearDone,
   retryAllFailed,
   goToPage,
@@ -179,6 +181,13 @@ async function doRefresh(): Promise<void> {
   }
 }
 
+async function confirmClearQueued(): Promise<void> {
+  const ok = await clearQueued()
+  if (ok) {
+    confirmClear.value = false
+  }
+}
+
 async function confirmClearDone(): Promise<void> {
   const ok = await clearDone()
   if (ok) {
@@ -290,6 +299,43 @@ async function confirmClearDone(): Promise<void> {
             <RotateCw v-else class="size-3.5" />
             {{ t('action.retry_all_failed') }}
           </Button>
+          <div
+            v-if="query.tab === 'queued' && queuedTotal > 0"
+            class="flex items-center gap-1.5"
+          >
+            <template v-if="confirmClear">
+              <Button
+                variant="destructive"
+                size="sm"
+                type="button"
+                :disabled="clearingQueued"
+                @click="confirmClearQueued"
+              >
+                <LoaderCircle v-if="clearingQueued" class="size-3.5 animate-spin" />
+                {{ t('action.confirm_clear') }}
+              </Button>
+              <Button
+                variant="outline"
+                size="sm"
+                type="button"
+                :disabled="clearingQueued"
+                @click="confirmClear = false"
+              >
+                {{ t('chats.cancel') }}
+              </Button>
+            </template>
+            <Button
+              v-else
+              variant="outline"
+              size="sm"
+              class="gap-1.5"
+              type="button"
+              @click="confirmClear = true"
+            >
+              <Trash2 class="size-3.5" />
+              {{ t('action.clear_queued') }}
+            </Button>
+          </div>
           <div
             v-if="query.tab === 'done' && doneTotal > 0"
             class="flex items-center gap-1.5"

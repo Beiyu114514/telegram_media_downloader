@@ -119,12 +119,29 @@ def is_task_active_in_worker(chat_id: Any, message_id: Any) -> bool:
         return _queue_key(chat_id, message_id) in _active_worker_tasks
 
 
+def get_active_worker_keys() -> set[Tuple[str, str]]:
+    """Return a snapshot of ``(chat_id, message_id)`` pairs active in workers."""
+    with _queue_lock:
+        return set(_active_worker_tasks)
+
+
 def invalidate_queued_task(chat_id: Any, message_id: Any) -> None:
     """Bump generation so any queued copy of ``(chat_id, message_id)`` is dropped."""
     key = _queue_key(chat_id, message_id)
     with _queue_lock:
         _task_generations[key] = _task_generations.get(key, 0) + 1
         _queued_entries.pop(key, None)
+
+
+def invalidate_queued_tasks(pairs: list[Tuple[Any, Any]]) -> None:
+    """Bump generations for multiple queued pairs under a single lock acquisition."""
+    if not pairs:
+        return
+    with _queue_lock:
+        for chat_id, message_id in pairs:
+            key = _queue_key(chat_id, message_id)
+            _task_generations[key] = _task_generations.get(key, 0) + 1
+            _queued_entries.pop(key, None)
 
 
 def _set_node_error(node: Any, message_id: Any, error: str) -> None:

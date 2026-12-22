@@ -1288,6 +1288,71 @@ def reindex_config_keys(mapping: Dict[str, str]) -> int:
         return updated
 
 
+def delete_pending_tasks(
+    exclude_keys: Optional[Iterable[str]] = None,
+) -> List[dict]:
+    """Delete queued (``pending``) tasks while preserving active/paused/history rows."""
+    excluded = {str(k) for k in exclude_keys} if exclude_keys else set()
+    with _lock:
+        if _use_sqlite():
+            flush_batch()
+            with _sqlite_db().transaction() as conn:
+                if excluded:
+                    excl_list = sorted(excluded)
+                    placeholders = ", ".join("?" for _ in excl_list)
+                    where_sql = f"status = ? AND key NOT IN ({placeholders})"
+                    params: List[Any] = [TASK_STATUS_PENDING, *excl_list]
+                else:
+                    where_sql = "status = ?"
+                    params = [TASK_STATUS_PENDING]
+                rows = conn.execute(
+                    f"""
+                    SELECT key, chat_id, message_id, resume_path
+                    FROM tasks
+                    WHERE {where_sql}
+                    """,
+                    params,
+                ).fetchall()
+                deleted = [
+                    {
+                        "key": str(row["key"]),
+                        "chat_id": _coerce_id(row["chat_id"]),
+                        "message_id": _coerce_id(row["message_id"]),
+                        "resume_path": str(row["resume_path"] or ""),
+                    }
+                    for row in rows
+                ]
+                if deleted:
+                    for item in deleted:
+                        _next_key_seq_locked(item["key"])
+                    conn.execute(f"DELETE FROM tasks WHERE {where_sql}", params)
+            return deleted
+
+        tasks = _load_locked()
+        deleted = []
+        keys_to_pop: List[str] = []
+        for key, record in tasks.items():
+            if record.get("status") != TASK_STATUS_PENDING:
+                continue
+            str_key = str(key)
+            if str_key in excluded:
+                continue
+            keys_to_pop.append(str_key)
+            deleted.append(
+                {
+                    "key": str_key,
+                    "chat_id": record.get("chat_id"),
+                    "message_id": record.get("message_id"),
+                    "resume_path": str(record.get("resume_path") or ""),
+                }
+            )
+        for key in keys_to_pop:
+            tasks.pop(key, None)
+        if keys_to_pop:
+            _persist_locked()
+        return deleted
+
+
 def clear_history() -> int:
     """Remove finished tasks, keeping unfinished ones."""
     with _lock:

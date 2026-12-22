@@ -464,6 +464,19 @@ def cancel_download(task_key: str):
     )
 
 
+@api_bp.route("/downloads/clear-queued", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def clear_queued():
+    """Clear pending queued tasks without touching downloading/paused/history rows."""
+    result = service.clear_queued_downloads()
+    result["summary"] = service.build_summary(
+        hide_file_name=_hide_file_name_flag(),
+        application=_application(),
+    )
+    return jsonify(result)
+
+
 @api_bp.route("/downloads/clear-done", methods=["POST"])
 @login_required
 @_require_mutation("configure web_login_secret to control downloads remotely")

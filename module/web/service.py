@@ -714,6 +714,12 @@ def cancel_download_task(task_key: str) -> Tuple[bool, str]:
     return task_hub.cancel_task(task_key)
 
 
+def clear_queued_downloads() -> dict:
+    """Clear pending queued download tasks from DB, memory, and queue generations."""
+    cleared = task_hub.clear_queued_tasks()
+    return {"cleared": cleared}
+
+
 def clear_completed_downloads() -> dict:
     """Clear terminal download tasks from memory and SQLite history."""
     mem_removed = clear_finished_downloads()

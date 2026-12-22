@@ -11,6 +11,7 @@ from unittest import mock
 import module.bot as bot_module
 import module.db as state_db
 import module.download_stat as download_stat
+from module import task_store
 from module.app import TaskNode, TaskType
 from module.download_stat import DownloadState, update_download_status
 from module.web import get_flask_app
@@ -115,6 +116,24 @@ class WebRedesignApiTestCase(unittest.TestCase):
         self.assertEqual(clear_data["cleared"], 2)
         self.assertEqual(clear_data["summary"]["completed_count"], 0)
         self.assertEqual(clear_data["summary"]["skipped_count"], 0)
+
+    def test_clear_queued_endpoint_only_removes_pending_tasks(self):
+        task_store.mark_pending(200, 1)
+        task_store.mark_pending(200, 2)
+        task_store.mark_paused(200, 3, paused_by="task")
+        task_store.mark_finished(200, 4, task_store.TASK_STATUS_COMPLETED)
+
+        resp = self.client.post("/api/v1/downloads/clear-queued")
+        self.assertEqual(resp.status_code, 200)
+        data = resp.get_json()
+        self.assertEqual(data["cleared"], 2)
+        self.assertEqual(data["summary"]["queued_count"], 0)
+        self.assertEqual(data["summary"]["paused_count"], 1)
+        self.assertEqual(data["summary"]["completed_count"], 1)
+        self.assertIsNone(task_store.get_task(200, 1))
+        self.assertIsNone(task_store.get_task(200, 2))
+        self.assertIsNotNone(task_store.get_task(200, 3))
+        self.assertIsNotNone(task_store.get_task(200, 4))
 
     def test_bot_console_endpoints(self):
         node = TaskNode(
@@ -272,6 +291,7 @@ class WebRedesignApiTestCase(unittest.TestCase):
 
         for method, path in [
             ("post", "/api/v1/downloads/100:1/cancel"),
+            ("post", "/api/v1/downloads/clear-queued"),
             ("post", "/api/v1/downloads/clear-done"),
             ("get", "/api/v1/bot"),
             ("patch", "/api/v1/bot/filter"),
@@ -285,6 +305,7 @@ class WebRedesignApiTestCase(unittest.TestCase):
         for method, path in [
             ("post", "/api/v1/control"),
             ("post", "/api/v1/downloads/100:1/cancel"),
+            ("post", "/api/v1/downloads/clear-queued"),
             ("post", "/api/v1/downloads/clear-done"),
             ("patch", "/api/v1/bot/filter"),
             ("post", "/api/v1/bot/tasks/1/stop"),

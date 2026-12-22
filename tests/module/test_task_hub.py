@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest import mock
@@ -919,3 +921,46 @@ class TaskHubTestCase(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(reason, "ok")
         self.assertEqual(order, ["mark_finished", "invalidate"])
+
+    def test_clear_queued_tasks_skips_active_and_cleans_resume_and_queue(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            part_path = os.path.join(tmpdir, "queued.mp4.resume.part")
+            with open(part_path, "wb") as handle:
+                handle.write(b"1234")
+
+            task_store.mark_pending(860, 1)
+            task_store.update_resume_progress(860, 1, part_path, 4, total_bytes=16)
+            task_store.mark_pending(860, 2)
+            task_store.mark_paused(860, 3, paused_by="task")
+            task_store.mark_finished(860, 4, task_store.TASK_STATUS_COMPLETED)
+            node = TaskNode(chat_id=860, task_id=1)
+            asyncio.run(
+                download_stat.update_download_status(
+                    0,
+                    16,
+                    1,
+                    "queued.mp4",
+                    1.0,
+                    node,
+                    SimpleNamespace(stop_transmission=mock.Mock()),
+                )
+            )
+
+            invalidated = []
+            with mock.patch.object(
+                task_hub, "_active_worker_keys", return_value={"860:2"}
+            ), mock.patch.object(
+                task_hub,
+                "_invalidate_queued_many",
+                side_effect=lambda pairs: invalidated.extend(pairs),
+            ):
+                cleared = task_hub.clear_queued_tasks()
+
+            self.assertEqual(cleared, 1)
+            self.assertEqual(invalidated, [(860, 1)])
+            self.assertFalse(os.path.exists(part_path))
+            self.assertIsNone(task_store.get_task(860, 1))
+            self.assertIsNotNone(task_store.get_task(860, 2))
+            self.assertIsNotNone(task_store.get_task(860, 3))
+            self.assertIsNotNone(task_store.get_task(860, 4))
+            self.assertIsNone(task_hub._find_mem_stat(860, 1))

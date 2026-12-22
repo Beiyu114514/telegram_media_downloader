@@ -116,12 +116,34 @@ def _is_active_in_worker(chat_id: Any, message_id: Any) -> bool:
     return bool(fn(chat_id, message_id)) if callable(fn) else False
 
 
+def _active_worker_keys() -> set[str]:
+    """Return ``<chat_id>:<message_id>`` keys currently executing in workers."""
+    md = _media_downloader_module()
+    fn = getattr(md, "get_active_worker_keys", None) if md is not None else None
+    if not callable(fn):
+        return set()
+    return {f"{cid}:{mid}" for cid, mid in fn()}
+
+
 def _invalidate_queued(chat_id: Any, message_id: Any) -> None:
     """Invalidate any stale queued entry for ``(chat_id, message_id)``."""
     md = _media_downloader_module()
     fn = getattr(md, "invalidate_queued_task", None) if md is not None else None
     if callable(fn):
         fn(chat_id, message_id)
+
+
+def _invalidate_queued_many(pairs: Sequence[Tuple[Any, Any]]) -> None:
+    """Invalidate many stale queued entries, batching under one lock when supported."""
+    if not pairs:
+        return
+    md = _media_downloader_module()
+    batch_fn = getattr(md, "invalidate_queued_tasks", None) if md is not None else None
+    if callable(batch_fn):
+        batch_fn(pairs)
+        return
+    for cid, mid in pairs:
+        _invalidate_queued(cid, mid)
 
 
 def build_node_from_record(
@@ -1046,6 +1068,25 @@ def cleanup_config_tasks(
                 _invalidate_queued(node_chat_id, mid)
                 download_stat.reset_task_stat(node_chat_id, mid)
                 download_stat.mark_task_cancelled(node_chat_id, mid)
+    return len(removed_rows)
+
+
+def clear_queued_tasks() -> int:
+    """Clear all ``pending`` tasks without touching active workers, paused, or history."""
+    active_keys = _active_worker_keys()
+    removed_rows = task_store.delete_pending_tasks(exclude_keys=active_keys)
+    pairs: list[Tuple[Any, Any]] = []
+    for row in removed_rows:
+        cid = row.get("chat_id")
+        mid = row.get("message_id")
+        if cid is None or mid is None:
+            continue
+        pairs.append((cid, mid))
+        download_stat.reset_task_stat(cid, mid)
+        resume_path = str(row.get("resume_path") or "")
+        if resume_path:
+            resumable_download.remove_resume_part(resume_path)
+    _invalidate_queued_many(pairs)
     return len(removed_rows)
 
 

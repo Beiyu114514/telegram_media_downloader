@@ -308,6 +308,16 @@ export function retryAllFailedDownloads(payload?: {
   })
 }
 
+export function clearQueuedDownloads(): Promise<{ cleared: number; summary: Summary }> {
+  return request<{ cleared: number; summary: Summary }>(
+    '/api/v1/downloads/clear-queued',
+    {
+      method: 'POST',
+      body: JSON.stringify({}),
+    },
+  )
+}
+
 export function clearDoneDownloads(): Promise<{ cleared: number; summary: Summary }> {
   return request<{ cleared: number; summary: Summary }>(
     '/api/v1/downloads/clear-done',

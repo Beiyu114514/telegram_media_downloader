@@ -10,6 +10,7 @@ vi.mock('../api/client', async (importOriginal) => {
   return {
     ...actual,
     getDownloads: vi.fn(),
+    clearQueuedDownloads: vi.fn(),
     retryAllFailedDownloads: vi.fn(),
   }
 })
@@ -112,6 +113,10 @@ describe('DownloadBoard', () => {
       }
       return { items: [], page: 1, page_size: 25, total: 0, total_pages: 1 }
     })
+    mockedApi.clearQueuedDownloads.mockResolvedValue({
+      cleared: 5000,
+      summary: { ...mockSummary, queued_count: 0 },
+    })
     mockedApi.retryAllFailedDownloads.mockResolvedValue({
       job_id: 'j1',
       status: 'queued',
@@ -212,5 +217,29 @@ describe('DownloadBoard', () => {
     expect(mockedApi.retryAllFailedDownloads).toHaveBeenCalledWith({
       source: 'dm_forward',
     })
+  })
+
+  it('shows clear queue button only on queued tab and clears after confirmation', async () => {
+    const wrapper = mount(DownloadBoard)
+    expect(wrapper.findAll('button').some((b) => b.text().includes('Clear queue'))).toBe(false)
+
+    const queuedTab = wrapper.findAll('[role="group"] button')[1]
+    await queuedTab.trigger('click')
+    await flushPromises()
+
+    const clearBtn = wrapper.findAll('button').find((b) => b.text().includes('Clear queue'))
+    expect(clearBtn).toBeTruthy()
+    await clearBtn!.trigger('click')
+    await flushPromises()
+
+    const confirmBtn = wrapper.findAll('button').find((b) => b.text().includes('Confirm clear'))
+    expect(confirmBtn).toBeTruthy()
+    await confirmBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mockedApi.clearQueuedDownloads).toHaveBeenCalledTimes(1)
+    expect(summary.value?.queued_count).toBe(0)
+    expect(done.items).toHaveLength(0)
+    expect(done.total).toBe(0)
   })
 })

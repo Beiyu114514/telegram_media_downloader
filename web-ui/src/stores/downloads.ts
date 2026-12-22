@@ -52,6 +52,7 @@ export const activeTasks = shallowRef<Task[]>([])
 export const speedSamples = ref<SpeedSample[]>([])
 export const selectedTask = ref<Task | null>(null)
 export const busyTaskIds = reactive<Record<string, boolean>>({})
+export const clearingQueued = ref(false)
 export const clearingDone = ref(false)
 export const retryingAll = ref(false)
 export const connection = ref<ConnectionState>('idle')
@@ -269,6 +270,7 @@ function resetData(): void {
   activeTasks.value = []
   speedSamples.value = []
   selectedTask.value = null
+  clearingQueued.value = false
   clearingDone.value = false
   for (const key of Object.keys(busyTaskIds)) {
     delete busyTaskIds[key]
@@ -654,6 +656,39 @@ export async function cancelTask(taskId: string): Promise<boolean> {
   }
 }
 
+export async function clearQueued(): Promise<boolean> {
+  if (clearingQueued.value) return false
+  const currentSession = sessionVersion
+  clearingQueued.value = true
+  error.value = ''
+  try {
+    abortDoneRequest()
+    doneRequestId++
+    const result = await api.clearQueuedDownloads()
+    if (currentSession !== sessionVersion) return false
+    summary.value = result.summary
+    syncSpeedHistory(result.summary)
+    if (query.tab === 'queued') {
+      done.items = []
+      done.total = 0
+      done.totalPages = 1
+      query.page = 1
+    }
+    if (selectedTask.value && selectedTask.value.status === 'pending') {
+      selectedTask.value = null
+    }
+    return true
+  } catch (err) {
+    if (currentSession !== sessionVersion) return false
+    if (!(err instanceof ApiError && err.status === 401)) {
+      error.value = errorKeyFor(err, 'error.control')
+    }
+    return false
+  } finally {
+    clearingQueued.value = false
+  }
+}
+
 export async function clearDone(): Promise<boolean> {
   if (clearingDone.value) return false
   const currentSession = sessionVersion
@@ -763,6 +798,7 @@ export function useDownloadStore() {
     speedSamples,
     selectedTask,
     busyTaskIds,
+    clearingQueued,
     clearingDone,
     retryingAll,
     connection,
@@ -785,6 +821,7 @@ export function useDownloadStore() {
     retryTask,
     retryAllFailed,
     cancelTask,
+    clearQueued,
     clearDone,
     selectTask,
     loadDone,
