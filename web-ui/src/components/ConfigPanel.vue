@@ -11,7 +11,9 @@ import {
   RefreshCw,
   RotateCcw,
   Save,
+  ScrollText,
   Shield,
+  ShieldAlert,
   TriangleExclamationPoint,
 } from '@lucide/vue'
 import { Alert, AlertDescription } from '@/components/ui/alert'
@@ -35,11 +37,20 @@ import type {
   MediaFilterPolicy,
 } from '../types/sync'
 import ConfigSection from './ConfigSection.vue'
+import LiveLogsSection from './LiveLogsSection.vue'
 import NamingPreview from './NamingPreview.vue'
 import OrderedOptions from './OrderedOptions.vue'
 import ToggleField from './ToggleField.vue'
+import Transport429Section from './Transport429Section.vue'
 
-type ConfigTab = 'storage' | 'download' | 'filter' | 'performance' | 'readonly'
+type ConfigTab =
+  | 'storage'
+  | 'download'
+  | 'filter'
+  | 'performance'
+  | 'transport'
+  | 'logs'
+  | 'readonly'
 
 const activeTab = ref<ConfigTab>('storage')
 
@@ -104,6 +115,10 @@ const form = reactive<ConfigValues>({
   max_concurrent_chats: 0,
   max_concurrent_transmissions: 25,
   download_speed_limit: 0,
+  dc_pool_size_cap: 8,
+  pipeline_depth: 4,
+  transport_flood_base_delay: 2,
+  transport_flood_max_delay: 60,
   filter_advertisement_list: [],
   replace_advertisement_list: [],
   ad_filter: { ...defaultAdFilter },
@@ -208,6 +223,10 @@ function applyFromConfig(): void {
   form.max_concurrent_transmissions =
     values.max_concurrent_transmissions ?? values.max_download_task * 5
   form.download_speed_limit = values.download_speed_limit ?? 0
+  form.dc_pool_size_cap = values.dc_pool_size_cap ?? 8
+  form.pipeline_depth = values.pipeline_depth ?? 4
+  form.transport_flood_base_delay = values.transport_flood_base_delay ?? 2
+  form.transport_flood_max_delay = values.transport_flood_max_delay ?? 60
   form.filter_advertisement_list = [...values.filter_advertisement_list]
   form.replace_advertisement_list = [...values.replace_advertisement_list]
   filterText.value = values.filter_advertisement_list.join('\n')
@@ -307,6 +326,8 @@ const sectionTabs = computed(() => [
   { id: 'download' as ConfigTab, label: t('config.section_download'), icon: Download },
   { id: 'filter' as ConfigTab, label: t('config.section_filter'), icon: Filter },
   { id: 'performance' as ConfigTab, label: t('config.section_performance'), icon: Gauge },
+  { id: 'transport' as ConfigTab, label: t('config.section_transport'), icon: ShieldAlert },
+  { id: 'logs' as ConfigTab, label: t('config.section_logs'), icon: ScrollText },
   { id: 'readonly' as ConfigTab, label: t('config.section_readonly'), icon: Shield },
 ])
 
@@ -417,8 +438,33 @@ const validationErrors = computed<Record<string, string>>(() => {
   if (!Number.isInteger(speedLimit) || speedLimit < 0 || speedLimit > 1048576) {
     errors.download_speed_limit = t('config.err_download_speed_limit')
   }
+  const poolCap = form.dc_pool_size_cap ?? 8
+  if (!Number.isInteger(poolCap) || poolCap < 1 || poolCap > 8) {
+    errors.dc_pool_size_cap = t('config.err_dc_pool_size_cap')
+  }
+  const pipeDepth = form.pipeline_depth ?? 4
+  if (!Number.isInteger(pipeDepth) || pipeDepth < 1 || pipeDepth > 16) {
+    errors.pipeline_depth = t('config.err_pipeline_depth')
+  }
+  const floodBase = form.transport_flood_base_delay ?? 2
+  if (!Number.isInteger(floodBase) || floodBase < 1 || floodBase > 60) {
+    errors.transport_flood_base_delay = t('config.err_transport_flood_base_delay')
+  }
+  const floodMax = form.transport_flood_max_delay ?? 60
+  if (!Number.isInteger(floodMax) || floodMax < 5 || floodMax > 600) {
+    errors.transport_flood_max_delay = t('config.err_transport_flood_max_delay')
+  } else if (Number.isInteger(floodBase) && floodMax < floodBase) {
+    errors.transport_flood_max_delay = t('config.err_transport_flood_max_min')
+  }
   return errors
 })
+
+const transportErrors = computed<Record<string, string>>(() => ({
+  dc_pool_size_cap: fieldError('dc_pool_size_cap'),
+  pipeline_depth: fieldError('pipeline_depth'),
+  transport_flood_base_delay: fieldError('transport_flood_base_delay'),
+  transport_flood_max_delay: fieldError('transport_flood_max_delay'),
+}))
 
 function fieldError(field: string): string {
   if (validationErrors.value[field]) return validationErrors.value[field]
@@ -431,7 +477,15 @@ function fieldError(field: string): string {
 const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
   const base = config.value?.values
   if (!base) {
-    return { storage: false, download: false, filter: false, performance: false, readonly: false }
+    return {
+      storage: false,
+      download: false,
+      filter: false,
+      performance: false,
+      transport: false,
+      logs: false,
+      readonly: false,
+    }
   }
   const current = buildPayload()
   return {
@@ -463,6 +517,12 @@ const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
       (form.max_concurrent_transmissions ?? form.max_download_task * 5) !==
         (base.max_concurrent_transmissions ?? base.max_download_task * 5) ||
       (form.download_speed_limit ?? 0) !== (base.download_speed_limit ?? 0),
+    transport:
+      (form.dc_pool_size_cap ?? 8) !== (base.dc_pool_size_cap ?? 8) ||
+      (form.pipeline_depth ?? 4) !== (base.pipeline_depth ?? 4) ||
+      (form.transport_flood_base_delay ?? 2) !== (base.transport_flood_base_delay ?? 2) ||
+      (form.transport_flood_max_delay ?? 60) !== (base.transport_flood_max_delay ?? 60),
+    logs: false,
     readonly: false,
   }
 })
@@ -507,7 +567,11 @@ function updateNumber(
     | 'max_download_task'
     | 'max_concurrent_chats'
     | 'max_concurrent_transmissions'
-    | 'download_speed_limit',
+    | 'download_speed_limit'
+    | 'dc_pool_size_cap'
+    | 'pipeline_depth'
+    | 'transport_flood_base_delay'
+    | 'transport_flood_max_delay',
   value: string | number,
 ): void {
   form[field] = value === '' ? Number.NaN : Number(value)
@@ -1189,6 +1253,22 @@ async function submit(): Promise<void> {
           </div>
         </div>
       </ConfigSection>
+
+      <Transport429Section
+        v-show="activeTab === 'transport'"
+        :active="activeTab === 'transport'"
+        :dc-pool-size-cap="form.dc_pool_size_cap ?? 8"
+        :pipeline-depth="form.pipeline_depth ?? 4"
+        :transport-flood-base-delay="form.transport_flood_base_delay ?? 2"
+        :transport-flood-max-delay="form.transport_flood_max_delay ?? 60"
+        :errors="transportErrors"
+        @update-field="updateNumber"
+      />
+
+      <LiveLogsSection
+        v-show="activeTab === 'logs'"
+        :active="activeTab === 'logs'"
+      />
 
       <ConfigSection
         v-show="activeTab === 'readonly'"

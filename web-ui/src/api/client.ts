@@ -11,6 +11,10 @@ import type {
   ConfigUpdateResponse,
   ConfigValues,
 } from '../types/config'
+import type {
+  LogsResponse,
+  TransportStatusResponse,
+} from '../types/diagnostics'
 import type { Meta, Summary, TaskListResponse } from '../types/download'
 import type {
   AdFilterPolicy,
@@ -516,5 +520,52 @@ export function validateCron(
   return request<CronValidationResponse>('/api/v1/subscriptions/validate-cron', {
     method: 'POST',
     body: JSON.stringify({ schedule }),
+  })
+}
+
+export function getTransportStatus(
+  signal?: AbortSignal,
+): Promise<TransportStatusResponse> {
+  return request<TransportStatusResponse>('/api/v1/transport/status', { signal })
+}
+
+export function clearTransportCooldown(
+  resetEvents = false,
+): Promise<TransportStatusResponse> {
+  return request<TransportStatusResponse>('/api/v1/transport/clear-cooldown', {
+    method: 'POST',
+    body: JSON.stringify({ reset_events: resetEvents }),
+  })
+}
+
+export function getLogs(
+  params?: {
+    after_id?: number
+    limit?: number
+    level?: string
+    q?: string
+  },
+  signal?: AbortSignal,
+): Promise<LogsResponse> {
+  const search = new URLSearchParams()
+  if (params?.after_id && params.after_id > 0) {
+    search.set('after_id', String(params.after_id))
+  }
+  if (params?.limit) search.set('limit', String(params.limit))
+  if (params?.level) search.set('level', params.level)
+  if (params?.q) search.set('q', params.q)
+  const qs = search.toString()
+  return request<LogsResponse>(`/api/v1/logs${qs ? `?${qs}` : ''}`, { signal })
+}
+
+export function clearLogs(): Promise<{
+  cleared: number
+  buffered: number
+  max_size: number
+  latest_id: number
+}> {
+  return request('/api/v1/logs/clear', {
+    method: 'POST',
+    body: JSON.stringify({}),
   })
 }

@@ -11,7 +11,7 @@ from flask_login import current_user, login_required, login_user, logout_user
 from loguru import logger
 
 import utils
-from module import task_hub
+from module import fast_download, log_stream, task_hub
 from module.download_stat import DownloadState, get_download_state, set_download_state
 from module.web import chats as chats_service
 from module.web import config as config_service
@@ -765,3 +765,74 @@ def chat_action(chat_key: str, action: str):
         RuntimeError,
     ) as exc:
         return _handle_chat_error(exc)
+
+
+@api_bp.route("/transport/status", methods=["GET"])
+@login_required
+def transport_status():
+    """Return live transport-429, RPC FloodWait, DC pool, and AIMD telemetry."""
+    if not read_authorized():
+        return _error(
+            "auth_required",
+            "configure web_login_secret to access remotely",
+            403,
+        )
+    application = _application()
+    client = getattr(application, "telegram_client", None) if application else None
+    return jsonify(fast_download.get_transport_status(client))
+
+
+@api_bp.route("/transport/clear-cooldown", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def transport_clear_cooldown():
+    """Clear active transport-429 and RPC FloodWait cooldown timers."""
+    body = _json_object() or {}
+    fast_download.clear_transport_cooldowns(
+        reset_events=bool(body.get("reset_events"))
+    )
+    application = _application()
+    client = getattr(application, "telegram_client", None) if application else None
+    return jsonify(fast_download.get_transport_status(client))
+
+
+@api_bp.route("/logs", methods=["GET"])
+@login_required
+def get_logs():
+    """Return buffered log entries matching optional level and keyword filters."""
+    if not read_authorized():
+        return _error(
+            "auth_required",
+            "configure web_login_secret to access remotely",
+            403,
+        )
+    raw_after = request.args.get("after_id", "0")
+    raw_limit = request.args.get("limit", "200")
+    level = request.args.get("level", "").strip().upper()
+    query = request.args.get("q", "")[:MAX_QUERY_LENGTH]
+    try:
+        after_id = int(raw_after)
+        limit = int(raw_limit)
+    except ValueError:
+        return _error("invalid_request", "after_id and limit must be integers", 400)
+    if level and level not in log_stream.VALID_LOG_LEVELS:
+        return _error("invalid_request", "unsupported log level filter", 400)
+    return jsonify(
+        log_stream.snapshot(
+            after_id=after_id,
+            limit=limit,
+            level=level,
+            query=query,
+        )
+    )
+
+
+@api_bp.route("/logs/clear", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to clear logs remotely")
+def clear_logs():
+    """Clear the in-memory live log buffer without deleting disk log files."""
+    cleared = log_stream.clear_buffer()
+    payload = {"cleared": cleared}
+    payload.update(log_stream.stats())
+    return jsonify(payload)

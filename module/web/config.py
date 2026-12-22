@@ -13,6 +13,7 @@ from datetime import datetime
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 
 import utils
+from module import fast_download
 from module.ad_filter import AdFilterPolicy, validate_ad_filter_policy
 from module.media_filter import MediaFilterPolicy, validate_media_filter_policy
 from module.speed_limiter import set_global_speed_limit_kbps
@@ -44,6 +45,10 @@ WRITABLE_FIELDS = (
     "max_concurrent_chats",
     "max_concurrent_transmissions",
     "download_speed_limit",
+    "dc_pool_size_cap",
+    "pipeline_depth",
+    "transport_flood_base_delay",
+    "transport_flood_max_delay",
     "filter_advertisement_list",
     "replace_advertisement_list",
     "ad_filter",
@@ -71,6 +76,10 @@ _FIELD_ATTRS = {
     "max_concurrent_chats": "max_concurrent_chats",
     "max_concurrent_transmissions": "max_concurrent_transmissions",
     "download_speed_limit": "download_speed_limit",
+    "dc_pool_size_cap": "dc_pool_size_cap",
+    "pipeline_depth": "pipeline_depth",
+    "transport_flood_base_delay": "transport_flood_base_delay",
+    "transport_flood_max_delay": "transport_flood_max_delay",
     "filter_advertisement_list": "filter_advertisement_list",
     "replace_advertisement_list": "replace_advertisement_list",
     "ad_filter": "ad_filter",
@@ -149,6 +158,30 @@ def _build_config_unlocked(application) -> dict:
         ),
         "download_speed_limit": int(
             getattr(application, "download_speed_limit", 0) or 0
+        ),
+        "dc_pool_size_cap": int(
+            getattr(application, "dc_pool_size_cap", fast_download.MAX_DC_POOL_SIZE)
+            or fast_download.MAX_DC_POOL_SIZE
+        ),
+        "pipeline_depth": int(
+            getattr(application, "pipeline_depth", fast_download.DEFAULT_PIPELINE_DEPTH)
+            or fast_download.DEFAULT_PIPELINE_DEPTH
+        ),
+        "transport_flood_base_delay": int(
+            getattr(
+                application,
+                "transport_flood_base_delay",
+                int(fast_download.TRANSPORT_FLOOD_BASE_DELAY),
+            )
+            or int(fast_download.TRANSPORT_FLOOD_BASE_DELAY)
+        ),
+        "transport_flood_max_delay": int(
+            getattr(
+                application,
+                "transport_flood_max_delay",
+                int(fast_download.TRANSPORT_FLOOD_MAX_DELAY),
+            )
+            or int(fast_download.TRANSPORT_FLOOD_MAX_DELAY)
         ),
         "filter_advertisement_list": _as_list(
             getattr(application, "filter_advertisement_list", None)
@@ -518,6 +551,27 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
         if speed_limit_value is not None:
             normalized["download_speed_limit"] = speed_limit_value
 
+    for field, minimum, maximum in (
+        ("dc_pool_size_cap", 1, fast_download.MAX_DC_POOL_SIZE),
+        ("pipeline_depth", 1, fast_download.MAX_PIPELINE_DEPTH),
+        ("transport_flood_base_delay", 1, 60),
+        ("transport_flood_max_delay", 5, 600),
+    ):
+        if field in values:
+            val = _validate_int(field, values[field], errors, minimum=minimum, maximum=maximum)
+            if val is not None:
+                normalized[field] = val
+
+    if (
+        "transport_flood_base_delay" in normalized
+        and "transport_flood_max_delay" in normalized
+        and normalized["transport_flood_max_delay"]
+        < normalized["transport_flood_base_delay"]
+    ):
+        errors["transport_flood_max_delay"] = (
+            "must be greater than or equal to transport_flood_base_delay"
+        )
+
     for list_field in (
         "filter_advertisement_list",
         "replace_advertisement_list",
@@ -589,6 +643,31 @@ def _apply_normalized(application, normalized: dict) -> dict:
             )
             if effective_trans < effective_tasks:
                 normalized["max_concurrent_transmissions"] = effective_tasks
+        if (
+            "transport_flood_base_delay" in normalized
+            or "transport_flood_max_delay" in normalized
+        ):
+            eff_base = int(
+                normalized.get(
+                    "transport_flood_base_delay",
+                    getattr(application, "transport_flood_base_delay", 2) or 2,
+                )
+            )
+            eff_max = int(
+                normalized.get(
+                    "transport_flood_max_delay",
+                    getattr(application, "transport_flood_max_delay", 60) or 60,
+                )
+            )
+            if eff_max < eff_base:
+                normalized["transport_flood_max_delay"] = eff_base
+        transport_fields = (
+            "dc_pool_size_cap",
+            "pipeline_depth",
+            "transport_flood_base_delay",
+            "transport_flood_max_delay",
+        )
+        transport_changed = any(field in normalized for field in transport_fields)
         old_temp_save_path = getattr(application, "temp_save_path", None)
         for key in normalized:
             if key not in old_attributes:
@@ -613,6 +692,17 @@ def _apply_normalized(application, normalized: dict) -> dict:
                 )
             if "download_speed_limit" in normalized:
                 set_global_speed_limit_kbps(normalized["download_speed_limit"])
+            if transport_changed:
+                fast_download.set_transport_config(
+                    dc_pool_size_cap=normalized.get("dc_pool_size_cap"),
+                    pipeline_depth=normalized.get("pipeline_depth"),
+                    transport_flood_base_delay=normalized.get(
+                        "transport_flood_base_delay"
+                    ),
+                    transport_flood_max_delay=normalized.get(
+                        "transport_flood_max_delay"
+                    ),
+                )
             application.update_config(immediate=True)
         except Exception:
             for key in normalized:
@@ -627,6 +717,25 @@ def _apply_normalized(application, normalized: dict) -> dict:
             if "download_speed_limit" in normalized:
                 set_global_speed_limit_kbps(
                     int(old_values.get("download_speed_limit") or 0)
+                )
+            if transport_changed:
+                fast_download.set_transport_config(
+                    dc_pool_size_cap=int(
+                        old_values.get("dc_pool_size_cap")
+                        or fast_download.MAX_DC_POOL_SIZE
+                    ),
+                    pipeline_depth=int(
+                        old_values.get("pipeline_depth")
+                        or fast_download.DEFAULT_PIPELINE_DEPTH
+                    ),
+                    transport_flood_base_delay=int(
+                        old_values.get("transport_flood_base_delay")
+                        or int(fast_download.TRANSPORT_FLOOD_BASE_DELAY)
+                    ),
+                    transport_flood_max_delay=int(
+                        old_values.get("transport_flood_max_delay")
+                        or int(fast_download.TRANSPORT_FLOOD_MAX_DELAY)
+                    ),
                 )
             if old_temp_save_path is not None:
                 application.temp_save_path = old_temp_save_path

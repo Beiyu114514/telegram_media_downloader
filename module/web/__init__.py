@@ -9,6 +9,7 @@ from flask import Flask, jsonify, make_response, request
 from loguru import logger
 from werkzeug.exceptions import NotFound
 
+from module import log_stream
 from module.app import Application
 from module.web import api, events, sync_api
 from module.web.auth import (
@@ -166,6 +167,12 @@ def init_web(app: Application):
                 f"web_login_secret is empty while web_host={web_host}; "
                 "remote access will be blocked until web_login_secret is configured."
             )
+
+        log_stream.install_log_capture()
+        if not _flask_app.config.get("TESTING"):
+            log_dir = str(getattr(app, "log_file_path", "") or "")
+            if log_dir:
+                log_stream.seed_from_file(os.path.join(log_dir, "tdl.log"))
 
         if _server_started:
             return

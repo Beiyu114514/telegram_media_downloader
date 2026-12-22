@@ -2340,14 +2340,36 @@ async def stop_server(client: pyrogram.Client):
     await client.stop()
 
 
+_shutting_down = False
+
+
 def _handle_exit_signal(signum, _frame):
-    """Turn SIGTERM into KeyboardInterrupt for graceful shutdown."""
-    logger.info(f"Received signal {signum}, shutting down gracefully...")
+    """Turn the first SIGTERM into KeyboardInterrupt and ignore repeats."""
+    global _shutting_down  # pylint: disable=global-statement
+    if _shutting_down:
+        return
+    _shutting_down = True
+    try:
+        logger.info(f"Received signal {signum}, shutting down gracefully...")
+    except Exception:
+        pass
     raise KeyboardInterrupt
+
+
+def _suppress_exit_signals():
+    """Ignore repeat SIGTERM while finally-block cleanup is running."""
+    global _shutting_down  # pylint: disable=global-statement
+    _shutting_down = True
+    try:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    except (ValueError, OSError):
+        pass
 
 
 def _install_signal_handlers():
     """Install process signal handlers for graceful Docker shutdown."""
+    global _shutting_down  # pylint: disable=global-statement
+    _shutting_down = False
     try:
         signal.signal(signal.SIGTERM, _handle_exit_signal)
     except (ValueError, OSError):
@@ -2470,6 +2492,8 @@ def main():
     except Exception as e:
         logger.exception("{}", e)
     finally:
+        _suppress_exit_signals()
+        fast_download.mark_all_pools_closing()
         app.is_running = False
         app.chat_starter = None
         app.chat_stopper = None
@@ -2532,6 +2556,27 @@ def main():
             check_for_updates(app.proxy)
         except Exception as exc:
             logger.warning(f"Failed to check for updates: {exc}")
+        try:
+            if (
+                app.loop is not None
+                and app.loop.is_closed() is False
+                and app.loop.is_running() is False
+            ):
+                leftover = [
+                    task
+                    for task in asyncio.all_tasks(app.loop)
+                    if not task.done()
+                ]
+                for task in leftover:
+                    task.cancel()
+                if leftover:
+                    app.loop.run_until_complete(
+                        asyncio.gather(*leftover, return_exceptions=True)
+                    )
+                app.loop.run_until_complete(app.loop.shutdown_asyncgens())
+                app.loop.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":

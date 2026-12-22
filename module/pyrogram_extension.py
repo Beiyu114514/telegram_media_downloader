@@ -38,6 +38,7 @@ from module.app import (
     UploadStatus,
 )
 from module.download_stat import get_download_result
+from module.fast_download import ResilientSession
 from module.flood_wait import record_flood_wait, sleep_with_stop, wait_for_cooldown
 from module.language import Language, _t
 from module.media_filter import resolve_media_info
@@ -1805,8 +1806,8 @@ async def update_upload_stat(
 
 
 # pylint: enable=W0201
-class HookSession(pyrogram.session.Session):
-    """Hook Session"""
+class HookSession(ResilientSession):
+    """Hook Session with transport-429 backoff and orphan-restart guards."""
 
     def start_timeout(self: pyrogram.session.Session, start_timeout: int):
         """

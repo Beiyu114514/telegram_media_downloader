@@ -25,6 +25,7 @@ from module.filter import Filter
 from module.language import Language, set_language
 from module.media_filter import MediaFilterPolicy
 from module.speed_limiter import set_global_speed_limit_kbps
+from module import fast_download
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -484,6 +485,14 @@ class Application:  # pylint: disable=too-many-public-methods
         self.caption_entities_dict: dict = {}
         self.max_concurrent_transmissions: int = 1
         self.download_speed_limit: int = 0
+        self.dc_pool_size_cap: int = fast_download.MAX_DC_POOL_SIZE
+        self.pipeline_depth: int = fast_download.DEFAULT_PIPELINE_DEPTH
+        self.transport_flood_base_delay: int = int(
+            fast_download.TRANSPORT_FLOOD_BASE_DELAY
+        )
+        self.transport_flood_max_delay: int = int(
+            fast_download.TRANSPORT_FLOOD_MAX_DELAY
+        )
         self.web_host: str = "127.0.0.1"
         self.web_port: int = 5000
         self.max_download_task: int = 5
@@ -654,6 +663,31 @@ class Application:  # pylint: disable=too-many-public-methods
             else:
                 logger.warning("download_speed_limit is not a non-negative int")
         set_global_speed_limit_kbps(self.download_speed_limit)
+
+        for key, lo, hi in (
+            ("dc_pool_size_cap", 1, fast_download.MAX_DC_POOL_SIZE),
+            ("pipeline_depth", 1, fast_download.MAX_PIPELINE_DEPTH),
+            ("transport_flood_base_delay", 1, 60),
+            ("transport_flood_max_delay", 5, 600),
+        ):
+            if key in _config:
+                raw_val = _config.get(key)
+                if (
+                    isinstance(raw_val, int)
+                    and not isinstance(raw_val, bool)
+                    and lo <= raw_val <= hi
+                ):
+                    setattr(self, key, raw_val)
+                else:
+                    logger.warning(f"{key} must be an int between {lo} and {hi}")
+        if self.transport_flood_max_delay < self.transport_flood_base_delay:
+            self.transport_flood_max_delay = self.transport_flood_base_delay
+        fast_download.set_transport_config(
+            dc_pool_size_cap=self.dc_pool_size_cap,
+            pipeline_depth=self.pipeline_depth,
+            transport_flood_base_delay=self.transport_flood_base_delay,
+            transport_flood_max_delay=self.transport_flood_max_delay,
+        )
 
         language = _config.get("language", "EN")
         if isinstance(language, str):

@@ -13,6 +13,10 @@ export interface ConfigValues {
   max_concurrent_chats: number
   max_concurrent_transmissions?: number
   download_speed_limit?: number
+  dc_pool_size_cap?: number
+  pipeline_depth?: number
+  transport_flood_base_delay?: number
+  transport_flood_max_delay?: number
   filter_advertisement_list: string[]
   replace_advertisement_list: string[]
   ad_filter?: AdFilterPolicy

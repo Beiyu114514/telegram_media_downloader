@@ -635,6 +635,18 @@ class P0FeatureTestCase(unittest.TestCase):
         signal_mock.assert_called_once_with(signal.SIGTERM, _handle_exit_signal)
         with self.assertRaises(KeyboardInterrupt):
             _handle_exit_signal(signal.SIGTERM, None)
+        # Re-entrant SIGTERM during shutdown must not raise again.
+        _handle_exit_signal(signal.SIGTERM, None)
+        # Re-installing handlers resets the shutdown latch.
+        with mock.patch("media_downloader.signal.signal") as signal_mock:
+            _install_signal_handlers()
+        signal_mock.assert_called_once_with(signal.SIGTERM, _handle_exit_signal)
+        with mock.patch("media_downloader.signal.signal") as ignore_mock:
+            media_downloader._suppress_exit_signals()  # pylint: disable=protected-access
+        ignore_mock.assert_called_once_with(signal.SIGTERM, signal.SIG_IGN)
+        _handle_exit_signal(signal.SIGTERM, None)
+        with mock.patch("media_downloader.signal.signal"):
+            _install_signal_handlers()
 
     def test_resolve_topic_title_fetches_and_falls_back(self):
         class FakeTopic:

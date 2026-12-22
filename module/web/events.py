@@ -5,10 +5,11 @@ import threading
 import time
 from typing import Optional
 
-from flask import Blueprint, Response, current_app, jsonify
+from flask import Blueprint, Response, current_app, jsonify, request
 from flask_login import login_required
 from loguru import logger
 
+from module import log_stream
 from module.download_stat import record_speed_sample
 from module.web import service
 from module.web.auth import read_authorized
@@ -18,9 +19,11 @@ events_bp = Blueprint("events", __name__, url_prefix="/api/v1")
 POLL_INTERVAL_SECONDS = 1.0
 HEARTBEAT_INTERVAL_SECONDS = 15.0
 MAX_SSE_CONNECTIONS = 16
+MAX_LOG_SSE_CONNECTIONS = 8
 
 _stream_lock = threading.Lock()
 _active_streams = 0
+_active_log_streams = 0
 _cache_payload: Optional[str] = None
 _cache_time: float = 0.0
 _cache_hide_flag: Optional[bool] = None
@@ -131,6 +134,108 @@ def events():
         finally:
             with _stream_lock:
                 _active_streams = max(0, _active_streams - 1)
+
+    response = Response(generate(), mimetype="text/event-stream")
+    response.headers["Cache-Control"] = "no-cache"
+    response.headers["X-Accel-Buffering"] = "no"
+    return response
+
+
+@events_bp.route("/logs/stream")
+@login_required
+def log_stream_events():
+    """Stream live log buffer entries over SSE with bounded concurrency."""
+    global _active_log_streams  # pylint: disable=global-statement
+    if not read_authorized():
+        return (
+            jsonify(
+                {
+                    "error": "auth_required",
+                    "message": "configure web_login_secret to access remotely",
+                }
+            ),
+            403,
+        )
+
+    raw_after = request.args.get("after_id") or request.headers.get("Last-Event-ID")
+    level = request.args.get("level", "").strip().upper()
+    query = request.args.get("q", "")[:256]
+    try:
+        cursor = int(raw_after) if raw_after not in (None, "") else 0
+    except ValueError:
+        return (
+            jsonify(
+                {"error": "invalid_request", "message": "after_id must be an integer"}
+            ),
+            400,
+        )
+    if level and level not in log_stream.VALID_LOG_LEVELS:
+        return (
+            jsonify(
+                {"error": "invalid_request", "message": "unsupported log level filter"}
+            ),
+            400,
+        )
+
+    application = current_app.config.get("TMD_APPLICATION")
+    with _stream_lock:
+        if _active_log_streams >= MAX_LOG_SSE_CONNECTIONS:
+            return (
+                jsonify(
+                    {
+                        "error": "too_many_connections",
+                        "message": "too many active log streams",
+                    }
+                ),
+                429,
+            )
+        _active_log_streams += 1
+
+    def generate():
+        global _active_log_streams  # pylint: disable=global-statement
+        local_cursor = max(0, cursor)
+        last_heartbeat = time.monotonic()
+        try:
+            initial = log_stream.snapshot(
+                after_id=local_cursor,
+                limit=200,
+                level=level,
+                query=query,
+            )
+            local_cursor = initial["latest_id"]
+            payload = json.dumps(initial, ensure_ascii=False, separators=(",", ":"))
+            yield f"id: {local_cursor}\nevent: logs\ndata: {payload}\n\n"
+
+            while True:
+                if application is not None and not getattr(
+                    application, "is_running", True
+                ):
+                    break
+                latest = log_stream.wait_since(
+                    local_cursor, timeout=POLL_INTERVAL_SECONDS
+                )
+                now = time.monotonic()
+                if latest > local_cursor:
+                    batch = log_stream.snapshot(
+                        after_id=local_cursor,
+                        limit=200,
+                        level=level,
+                        query=query,
+                    )
+                    local_cursor = batch["latest_id"]
+                    if batch["items"] or batch["dropped"]:
+                        last_heartbeat = now
+                        data = json.dumps(
+                            batch, ensure_ascii=False, separators=(",", ":")
+                        )
+                        yield f"id: {local_cursor}\nevent: logs\ndata: {data}\n\n"
+                        continue
+                if now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
+                    last_heartbeat = now
+                    yield ": heartbeat\n\n"
+        finally:
+            with _stream_lock:
+                _active_log_streams = max(0, _active_log_streams - 1)
 
     response = Response(generate(), mimetype="text/event-stream")
     response.headers["Cache-Control"] = "no-cache"

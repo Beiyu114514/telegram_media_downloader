@@ -19,30 +19,42 @@ auth/flood semantics and the 1 MiB ``resumable_download`` chunk contract:
 from __future__ import annotations
 
 import asyncio
+import logging
 import os
+import random
 import socket
 import threading
+import time
 import weakref
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, AsyncGenerator, Optional
+from io import BytesIO
+from typing import Any, AsyncGenerator, Callable, Optional, cast
 
 import pyrogram
 from loguru import logger
 from pyrogram import raw, utils
 from pyrogram.crypto import aes as pyrogram_aes
 from pyrogram.errors import (
+    AuthKeyDuplicated,
     BadRequest,
     FileMigrate,
     FileReferenceExpired,
     FloodPremiumWait,
     FloodWait,
     InternalServerError,
+    RPCError,
     ServiceUnavailable,
+    Unauthorized,
     VolumeLocNotFound,
 )
 from pyrogram.file_id import FileId, FileType, ThumbnailSource
 from pyrogram.methods.messages.inline_session import get_session
+from pyrogram.raw.all import layer as MTPROTO_LAYER
+from pyrogram.raw.core import Int
 from pyrogram.session import Session
+
+from module import flood_wait
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB — matches Telegram max upload.GetFile limit
 DEFAULT_DC_POOL_SIZE = 4
@@ -54,6 +66,15 @@ MAX_CHUNK_RETRIES = 4
 RETRY_BACKOFF_SECONDS = (0.3, 0.8, 1.5, 3.0)
 AIMD_TIMEOUT_THRESHOLD = 2
 AIMD_RECOVERY_CHUNKS = 16
+POOL_SESSION_START_TIMEOUT = 10
+POOL_SESSION_MAX_START_RETRIES = 3
+TRANSPORT_FLOOD_BASE_DELAY = 2.0
+TRANSPORT_FLOOD_MAX_DELAY = 60.0
+TRANSPORT_FLOOD_RESET_SECONDS = 60.0
+START_RETRY_BASE_DELAY = 1.0
+START_RETRY_MAX_DELAY = 30.0
+
+_session_log = logging.getLogger(__name__)
 
 _RETRIABLE_ERRORS = (
     OSError,
@@ -81,6 +102,12 @@ _client_loops: "weakref.WeakKeyDictionary[Any, asyncio.AbstractEventLoop]" = (
 _client_aimd: "weakref.WeakKeyDictionary[Any, AdaptivePipelineController]" = (
     weakref.WeakKeyDictionary()
 )
+_runtime_dc_pool_cap: int = MAX_DC_POOL_SIZE
+_runtime_pipeline_depth: int = DEFAULT_PIPELINE_DEPTH
+_runtime_transport_base_delay: float = TRANSPORT_FLOOD_BASE_DELAY
+_runtime_transport_max_delay: float = TRANSPORT_FLOOD_MAX_DELAY
+_transport_flood_events: deque[dict[str, Any]] = deque(maxlen=50)
+_total_transport_flood_events: int = 0
 
 
 class AdaptivePipelineController:  # pylint: disable=too-many-instance-attributes
@@ -189,14 +216,153 @@ def get_aimd_controller(
         return ctrl
 
 
+def get_transport_config() -> dict[str, Any]:
+    """Return current live transport-429 and pooling settings."""
+    with _pool_registry_lock:
+        return {
+            "dc_pool_size_cap": _runtime_dc_pool_cap,
+            "pipeline_depth": _runtime_pipeline_depth,
+            "transport_flood_base_delay": int(round(_runtime_transport_base_delay)),
+            "transport_flood_max_delay": int(round(_runtime_transport_max_delay)),
+        }
+
+
+def set_transport_config(
+    *,
+    dc_pool_size_cap: Optional[int] = None,
+    pipeline_depth: Optional[int] = None,
+    transport_flood_base_delay: Optional[float] = None,
+    transport_flood_max_delay: Optional[float] = None,
+) -> dict[str, Any]:
+    """Update transport-429 backoff and pooling limits live across active pools."""
+    global _runtime_dc_pool_cap, _runtime_pipeline_depth  # pylint: disable=global-statement
+    global _runtime_transport_base_delay, _runtime_transport_max_delay  # pylint: disable=global-statement
+    with _pool_registry_lock:
+        if dc_pool_size_cap is not None:
+            _runtime_dc_pool_cap = max(1, min(int(dc_pool_size_cap), MAX_DC_POOL_SIZE))
+        if pipeline_depth is not None:
+            _runtime_pipeline_depth = max(1, min(int(pipeline_depth), MAX_PIPELINE_DEPTH))
+            for ctrl in list(_client_aimd.values()):
+                ctrl.base_depth = _runtime_pipeline_depth
+        if transport_flood_base_delay is not None:
+            _runtime_transport_base_delay = max(
+                1.0, min(float(transport_flood_base_delay), 60.0)
+            )
+        if transport_flood_max_delay is not None:
+            _runtime_transport_max_delay = max(
+                5.0, min(float(transport_flood_max_delay), 600.0)
+            )
+        if _runtime_transport_max_delay < _runtime_transport_base_delay:
+            _runtime_transport_max_delay = _runtime_transport_base_delay
+        cap = _runtime_dc_pool_cap
+        for client_map in list(_client_pools.values()):
+            for pool in list(client_map.values()):
+                pool._max_size = cap  # pylint: disable=protected-access
+        return {
+            "dc_pool_size_cap": _runtime_dc_pool_cap,
+            "pipeline_depth": _runtime_pipeline_depth,
+            "transport_flood_base_delay": int(round(_runtime_transport_base_delay)),
+            "transport_flood_max_delay": int(round(_runtime_transport_max_delay)),
+        }
+
+
+def _record_transport_flood_event(
+    *, dc_id: Any, attempt: int, delay_s: float, source: str
+) -> None:
+    global _total_transport_flood_events  # pylint: disable=global-statement
+    event = {
+        "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+        "dc_id": int(dc_id) if isinstance(dc_id, int) else str(dc_id),
+        "attempt": int(attempt),
+        "delay_s": round(float(delay_s), 1),
+        "source": source,
+    }
+    with _pool_registry_lock:
+        _total_transport_flood_events += 1
+        _transport_flood_events.append(event)
+
+
+def get_transport_status(client: Any = None) -> dict[str, Any]:
+    """Return a JSON-serializable snapshot of 429 cooldowns, pools, and AIMD."""
+    now = time.monotonic()
+    pools_info: list[dict[str, Any]] = []
+    max_cooldown = 0.0
+    with _pool_registry_lock:
+        for client_map in list(_client_pools.values()):
+            for dc_id, pool in list(client_map.items()):
+                rem = max(0.0, pool._flood_until - now)  # pylint: disable=protected-access
+                max_cooldown = max(max_cooldown, rem)
+                pools_info.append(
+                    {
+                        "dc_id": int(dc_id),
+                        "slots": len(pool._slots),  # pylint: disable=protected-access
+                        "max_size": int(pool._max_size),  # pylint: disable=protected-access
+                        "flood_episodes": int(pool._flood_episodes),  # pylint: disable=protected-access
+                        "cooldown_remaining": round(rem, 1),
+                    }
+                )
+        events = list(reversed(_transport_flood_events))[:20]
+        total_events = _total_transport_flood_events
+        ctrl = _client_aimd.get(client) if client is not None else None
+        if ctrl is None and _client_aimd:
+            ctrl = next(iter(_client_aimd.values()), None)
+        base_depth = _runtime_pipeline_depth
+        cfg = {
+            "dc_pool_size_cap": _runtime_dc_pool_cap,
+            "pipeline_depth": _runtime_pipeline_depth,
+            "transport_flood_base_delay": int(round(_runtime_transport_base_delay)),
+            "transport_flood_max_delay": int(round(_runtime_transport_max_delay)),
+        }
+    aimd_state = (
+        ctrl.snapshot()
+        if ctrl is not None
+        else {
+            "current_depth": base_depth,
+            "base_depth": base_depth,
+            "flood_episodes": 0,
+            "consecutive_timeouts": 0,
+            "recovery_reads": 0,
+        }
+    )
+    rpc_rem = flood_wait.get_cooldown_remaining(now)
+    return {
+        "transport_flood": {
+            "total_events": total_events,
+            "active_cooldown_seconds": round(max_cooldown, 1),
+            "recent_events": events,
+            "pools": sorted(pools_info, key=lambda item: item["dc_id"]),
+        },
+        "rpc_flood_wait": {
+            "active": rpc_rem > 0,
+            "remaining_seconds": round(rpc_rem, 1),
+        },
+        "aimd": aimd_state,
+        "config": cfg,
+    }
+
+
+def clear_transport_cooldowns(*, reset_events: bool = False) -> None:
+    """Clear active per-DC transport-429 cooldowns and global RPC FloodWait."""
+    global _total_transport_flood_events  # pylint: disable=global-statement
+    with _pool_registry_lock:
+        for client_map in list(_client_pools.values()):
+            for pool in list(client_map.values()):
+                pool._flood_until = 0.0  # pylint: disable=protected-access
+        if reset_events:
+            _transport_flood_events.clear()
+            _total_transport_flood_events = 0
+    flood_wait.clear_cooldown()
+
+
 def get_adaptive_state(client: Any) -> dict[str, int]:
     """Return AIMD snapshot for ``client`` without creating new resources."""
     with _pool_registry_lock:
         ctrl = _client_aimd.get(client)
+        base_depth = _runtime_pipeline_depth
     if ctrl is None:
         return {
-            "current_depth": DEFAULT_PIPELINE_DEPTH,
-            "base_depth": DEFAULT_PIPELINE_DEPTH,
+            "current_depth": base_depth,
+            "base_depth": base_depth,
             "flood_episodes": 0,
             "consecutive_timeouts": 0,
             "recovery_reads": 0,
@@ -215,8 +381,11 @@ def is_tgcrypto_enabled() -> bool:
 
 def effective_dc_pool_size(max_concurrent_transmissions: int) -> int:
     """Compute bounded per-DC TCP session count from client transmission limit."""
+    with _pool_registry_lock:
+        cap = _runtime_dc_pool_cap
     raw = max(int(max_concurrent_transmissions or DEFAULT_DC_POOL_SIZE), 1)
-    return min(max(raw, 2), MAX_DC_POOL_SIZE)
+    floor = 1 if cap == 1 else 2
+    return min(max(raw, floor), cap)
 
 
 def configure_pyrogram_crypto_executor(max_workers: Optional[int] = None) -> int:
@@ -312,6 +481,420 @@ def _tune_session_socket(session: Any) -> None:
             pass
 
 
+def _mark_session_closing(session: Any) -> None:
+    """Synchronously suppress auto-restart on a real or resilient Session."""
+    mark_fn = getattr(session, "mark_closing", None)
+    if callable(mark_fn):
+        mark_fn()
+        return
+    is_started = getattr(session, "is_started", None)
+    if is_started is not None and hasattr(is_started, "clear"):
+        is_started.clear()
+
+
+class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
+    """Pyrogram ``Session`` with transport-429 backoff and orphan-restart guards.
+
+    Vanilla Pyrogram logs transport error ``-429`` (``transport flood``) and
+    immediately schedules ``self.restart()`` whose ``start()`` loop retries
+    ``while True`` with zero backoff.  Invalidating a session also leaves
+    untracked ``restart()`` tasks running in the background.  This subclass
+    adds exponential backoff with jitter on ``-429`` and startup failures,
+    tracks/cancels ``_restart_task``, and stops reconnects synchronously via
+    ``mark_closing()``.
+    """
+
+    ping_task: Any
+    recv_task: Any
+
+    def __init__(  # pylint: disable=too-many-arguments
+        self,
+        client: Any,
+        dc_id: int,
+        auth_key: bytes,
+        test_mode: bool,
+        is_media: bool = False,
+        is_cdn: bool = False,
+        *,
+        start_timeout: Optional[int] = None,
+        max_start_retries: int = 0,
+        on_transport_flood: Optional[Callable[[float], None]] = None,
+    ) -> None:
+        super().__init__(client, dc_id, auth_key, test_mode, is_media, is_cdn)
+        if start_timeout is not None and start_timeout > 0:
+            self.START_TIMEOUT = start_timeout
+        self._max_start_retries = max(0, int(max_start_retries))
+        self._on_transport_flood = on_transport_flood
+        self._closing = False
+        self._close_event: Optional[asyncio.Event] = None
+        self._restart_task: Optional[asyncio.Task[Any]] = None
+        self._transport_flood_count = 0
+        self._pending_restart_delay = 0.0
+        self._last_connected_at = 0.0
+        self._transport_flood_callback_lock = threading.Lock()
+
+    def _get_close_event(self) -> asyncio.Event:
+        event = getattr(self, "_close_event", None)
+        if event is None:
+            event = asyncio.Event()
+            self._close_event = event
+            if getattr(self, "_closing", False):
+                event.set()
+        return event
+
+    def set_transport_flood_callback(
+        self, callback: Optional[Callable[[float], None]]
+    ) -> None:
+        """Register or replace the callback invoked on transport ``-429``."""
+        lock = getattr(self, "_transport_flood_callback_lock", None)
+        if lock is None:
+            self._on_transport_flood = callback
+            return
+        with lock:
+            self._on_transport_flood = callback
+
+    def mark_closing(self) -> None:
+        """Synchronously prevent any further auto-restart or recv reconnect."""
+        self._closing = True
+        is_started = getattr(self, "is_started", None)
+        if is_started is not None and hasattr(is_started, "clear"):
+            is_started.clear()
+        event = getattr(self, "_close_event", None)
+        if event is not None:
+            try:
+                event.set()
+            except RuntimeError:
+                pass
+        task = getattr(self, "_restart_task", None)
+        if task is not None and not task.done():
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if task is not current:
+                task.cancel()
+
+    def _consume_restart_delay(self) -> float:
+        delay = float(getattr(self, "_pending_restart_delay", 0.0) or 0.0)
+        self._pending_restart_delay = 0.0
+        return delay
+
+    def _record_transport_flood(self) -> float:
+        now = time.monotonic()
+        last_ok = float(getattr(self, "_last_connected_at", 0.0) or 0.0)
+        if last_ok > 0.0 and (now - last_ok) > TRANSPORT_FLOOD_RESET_SECONDS:
+            self._transport_flood_count = 0
+        count = int(getattr(self, "_transport_flood_count", 0)) + 1
+        self._transport_flood_count = count
+        # Keep timestamp fresh so rapid reconnect-429 loops escalate backoff.
+        self._last_connected_at = now
+        with _pool_registry_lock:
+            base_delay = _runtime_transport_base_delay
+            max_delay = _runtime_transport_max_delay
+        base = min(
+            base_delay * (2 ** min(count - 1, 6)),
+            max_delay,
+        )
+        delay = min(base * random.uniform(0.8, 1.2), max_delay)
+        self._pending_restart_delay = max(
+            float(getattr(self, "_pending_restart_delay", 0.0) or 0.0), delay
+        )
+        dc_id = getattr(self, "dc_id", "?")
+        source = "media" if getattr(self, "is_media", False) else "main"
+        _record_transport_flood_event(
+            dc_id=dc_id, attempt=count, delay_s=delay, source=source
+        )
+        logger.warning(
+            f"Transport flood (429) on DC{dc_id} (attempt #{count}); "
+            f"backing off {delay:.1f}s before reconnect"
+        )
+        lock = getattr(self, "_transport_flood_callback_lock", None)
+        if lock is not None:
+            with lock:
+                callback = getattr(self, "_on_transport_flood", None)
+        else:
+            callback = getattr(self, "_on_transport_flood", None)
+        if callable(callback):
+            try:
+                callback(delay)
+            except Exception:
+                pass
+        return delay
+
+    async def _wait_backoff(self, delay: float) -> bool:
+        """Sleep ``delay`` seconds unless closing; returns True when closing."""
+        if getattr(self, "_closing", False):
+            return True
+        if delay <= 0:
+            return False
+        event = self._get_close_event()
+        if event.is_set():
+            return True
+        try:
+            await asyncio.wait_for(event.wait(), timeout=delay)
+            return True
+        except asyncio.TimeoutError:
+            return bool(getattr(self, "_closing", False))
+
+    def _wake_pending_results(self) -> None:
+        results = getattr(self, "results", None)
+        if not isinstance(results, dict):
+            return
+        for result in list(results.values()):
+            event = getattr(result, "event", None)
+            if event is not None and hasattr(event, "set"):
+                event.set()
+
+    def _schedule_restart(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        existing = getattr(self, "_restart_task", None)
+        if existing is not None and not existing.done():
+            return
+        loop = getattr(self, "loop", None) or asyncio.get_running_loop()
+        self._restart_task = loop.create_task(self.restart())
+
+    async def _stop_transport(self) -> None:
+        is_started = getattr(self, "is_started", None)
+        if is_started is not None:
+            is_started.clear()
+        stored = getattr(self, "stored_msg_ids", None)
+        if stored is not None:
+            stored.clear()
+        ping_event = getattr(self, "ping_task_event", None)
+        if ping_event is not None:
+            ping_event.set()
+
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+
+        ping_task = getattr(self, "ping_task", None)
+        self.ping_task = None
+        if ping_task is not None and ping_task is not current:
+            await asyncio.gather(ping_task, return_exceptions=True)
+
+        if ping_event is not None:
+            ping_event.clear()
+
+        connection = getattr(self, "connection", None)
+        if connection is not None:
+            try:
+                await connection.close()
+            except Exception:
+                pass
+
+        self._wake_pending_results()
+
+        recv_task = getattr(self, "recv_task", None)
+        self.recv_task = None
+        if recv_task is not None and recv_task is not current:
+            await asyncio.gather(recv_task, return_exceptions=True)
+
+        if not self.is_media and callable(
+            getattr(self.client, "disconnect_handler", None)
+        ):
+            try:
+                await self.client.disconnect_handler(self.client)
+            except Exception as exc:
+                _session_log.exception(exc)
+
+    async def start(self) -> None:
+        start_failures = 0
+        while not getattr(self, "_closing", False):
+            self.connection = self.client.connection_factory(
+                dc_id=self.dc_id,
+                test_mode=self.test_mode,
+                ipv6=bool(self.client.ipv6),
+                proxy=cast(Any, self.client.proxy),
+                media=self.is_media,
+                protocol_factory=self.client.protocol_factory,
+            )
+
+            try:
+                await self.connection.connect()
+                if getattr(self, "_closing", False):
+                    await self._stop_transport()
+                    return
+
+                self.recv_task = self.loop.create_task(self.recv_worker())
+
+                await self.send(
+                    raw.functions.Ping(ping_id=0), timeout=self.START_TIMEOUT
+                )
+
+                if not self.is_cdn:
+                    await self.send(
+                        raw.functions.InvokeWithLayer(
+                            layer=MTPROTO_LAYER,
+                            query=raw.functions.InitConnection(
+                                api_id=await self.client.storage.api_id(),
+                                app_version=self.client.app_version,
+                                device_model=self.client.device_model,
+                                system_version=self.client.system_version,
+                                system_lang_code=self.client.system_lang_code,
+                                lang_pack=self.client.lang_pack,
+                                lang_code=self.client.lang_code,
+                                query=raw.functions.help.GetConfig(),
+                                params=cast(Any, self.client.init_connection_params),
+                            ),
+                        ),
+                        timeout=self.START_TIMEOUT,
+                    )
+
+                if getattr(self, "_closing", False):
+                    await self._stop_transport()
+                    return
+
+                self.ping_task = self.loop.create_task(self.ping_worker())
+                self._last_connected_at = time.monotonic()
+
+                _session_log.info("Session initialized: Layer %s", MTPROTO_LAYER)
+                _session_log.info(
+                    "Device: %s - %s",
+                    self.client.device_model,
+                    self.client.app_version,
+                )
+                _session_log.info(
+                    "System: %s (%s)",
+                    self.client.system_version,
+                    self.client.lang_code,
+                )
+            except AuthKeyDuplicated as exc:
+                await self.stop()
+                raise exc
+            except (OSError, RPCError) as exc:
+                await self._stop_transport()
+                if getattr(self, "_closing", False):
+                    return
+                start_failures += 1
+                flood_delay = self._consume_restart_delay()
+                max_retries = int(getattr(self, "_max_start_retries", 0) or 0)
+                if max_retries > 0 and start_failures >= max_retries:
+                    raise exc
+                retry_delay = min(
+                    START_RETRY_BASE_DELAY * (2 ** min(start_failures - 1, 5)),
+                    START_RETRY_MAX_DELAY,
+                )
+                if await self._wait_backoff(max(flood_delay, retry_delay)):
+                    return
+            except Exception as exc:
+                await self.stop()
+                raise exc
+            else:
+                break
+
+        if getattr(self, "_closing", False):
+            await self._stop_transport()
+            return
+
+        self.is_started.set()
+        _session_log.info("Session started")
+
+    async def stop(self) -> None:
+        self.mark_closing()
+        try:
+            current = asyncio.current_task()
+        except RuntimeError:
+            current = None
+        restart_task = getattr(self, "_restart_task", None)
+        self._restart_task = None
+        if restart_task is not None and restart_task is not current:
+            if not restart_task.done():
+                restart_task.cancel()
+            await asyncio.gather(restart_task, return_exceptions=True)
+        await self._stop_transport()
+        _session_log.info("Session stopped")
+
+    async def restart(self) -> None:
+        if getattr(self, "_closing", False):
+            return
+        delay = self._consume_restart_delay()
+        await self._stop_transport()
+        if await self._wait_backoff(delay):
+            return
+        try:
+            await self.start()
+        except (OSError, RPCError) as exc:
+            self.mark_closing()
+            logger.debug(
+                f"Session DC{getattr(self, 'dc_id', '?')} restart aborted: {exc}"
+            )
+
+    async def ping_worker(self) -> None:
+        _session_log.info("PingTask started")
+
+        while not getattr(self, "_closing", False):
+            try:
+                await asyncio.wait_for(self.ping_task_event.wait(), self.PING_INTERVAL)
+            except asyncio.TimeoutError:
+                pass
+            else:
+                break
+
+            if getattr(self, "_closing", False):
+                break
+
+            try:
+                await self.send(
+                    raw.functions.PingDelayDisconnect(
+                        ping_id=0, disconnect_delay=self.WAIT_TIMEOUT + 10
+                    ),
+                    False,
+                )
+            except OSError:
+                if not getattr(self, "_closing", False):
+                    self._schedule_restart()
+                break
+            except RPCError:
+                pass
+
+        _session_log.info("PingTask stopped")
+
+    async def recv_worker(self) -> None:
+        _session_log.info("NetworkTask started")
+
+        while not getattr(self, "_closing", False):
+            connection = getattr(self, "connection", None)
+            if connection is None:
+                break
+            packet = await connection.recv()
+
+            if packet is None or len(packet) == 4:
+                if packet:
+                    error_code = -Int.read(BytesIO(packet))
+
+                    if error_code == 404:
+                        raise Unauthorized(
+                            "Auth key not found in the system. You must delete your session file "
+                            "and log in again with your phone number or bot token."
+                        )
+
+                    _session_log.warning(
+                        "Server sent transport error: %s (%s)",
+                        error_code,
+                        Session.TRANSPORT_ERRORS.get(error_code, "unknown error"),
+                    )
+
+                    if error_code == 429 and not getattr(self, "_closing", False):
+                        self._record_transport_flood()
+
+                self._wake_pending_results()
+
+                if not getattr(self, "_closing", False) and self.is_started.is_set():
+                    self._schedule_restart()
+
+                break
+
+            if getattr(self, "_closing", False):
+                break
+
+            self.loop.create_task(self.handle_packet(packet))
+
+        _session_log.info("NetworkTask stopped")
+
+
 class _SessionSlot:
     """Tracks health and active RPC count for one pooled media ``Session``."""
 
@@ -334,26 +917,85 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
         self._cursor = 0
         self._auth_key: Optional[bytes] = None
         self._test_mode: bool = False
+        self._closing = False
+        self._flood_until = 0.0
+        self._flood_episodes = 0
         self._closing_tasks: set[asyncio.Task[Any]] = set()
+
+    def record_transport_flood(self, delay: float) -> None:
+        """Pause extra-session spawning and notify AIMD after transport ``-429``."""
+        wait_s = max(0.0, float(delay or 0.0))
+        self._flood_until = max(self._flood_until, time.monotonic() + wait_s)
+        self._flood_episodes += 1
+        with _pool_registry_lock:
+            ctrl = _client_aimd.get(self._client)
+        if ctrl is not None:
+            ctrl.on_flood_wait(wait_s)
+
+    def mark_closing(self) -> None:
+        """Synchronously stop reconnects across all currently tracked slots."""
+        self._closing = True
+        for slot in list(self._slots):
+            _mark_session_closing(slot.session)
+
+    def _build_resilient_session(
+        self, auth_key: bytes, test_mode: bool
+    ) -> ResilientSession:
+        return ResilientSession(
+            self._client,
+            self._dc_id,
+            auth_key,
+            test_mode,
+            is_media=True,
+            start_timeout=POOL_SESSION_START_TIMEOUT,
+            max_start_retries=POOL_SESSION_MAX_START_RETRIES,
+            on_transport_flood=self.record_transport_flood,
+        )
 
     async def _ensure_base_auth(self) -> Any:
         """Obtain the authorized primary DC session and cache its ``auth_key``."""
         base_session = await get_session(self._client, self._dc_id)
-        _tune_session_socket(base_session)
         self._auth_key = getattr(base_session, "auth_key", None)
         self._test_mode = bool(getattr(base_session, "test_mode", False))
+        if isinstance(base_session, ResilientSession):
+            base_session.set_transport_flood_callback(self.record_transport_flood)
+        elif (
+            isinstance(base_session, _STOCK_SESSION)
+            and self._auth_key
+            and not self._closing
+            and time.monotonic() >= self._flood_until
+        ):
+            replacement = self._build_resilient_session(self._auth_key, self._test_mode)
+            try:
+                await replacement.start()
+            except Exception as exc:
+                await self._safe_stop(replacement)
+                logger.debug(
+                    f"Keeping stock DC{self._dc_id} media session: {exc}"
+                )
+            else:
+                media_sessions = getattr(self._client, "media_sessions", None)
+                if isinstance(media_sessions, dict):
+                    media_sessions[self._dc_id] = replacement
+                await self._safe_stop(base_session)
+                base_session = replacement
+        _tune_session_socket(base_session)
         return base_session
 
     async def _spawn_extra_session(self) -> Optional[_SessionSlot]:
         """Start an additional media ``Session`` reusing the cached ``auth_key``."""
-        if not self._auth_key:
+        if not self._auth_key or self._closing:
             return None
-        extra = Session(
-            self._client,
-            self._dc_id,
-            self._auth_key,
-            self._test_mode,
-            is_media=True,
+        extra: Any = (
+            self._build_resilient_session(self._auth_key, self._test_mode)
+            if Session is _STOCK_SESSION
+            else Session(
+                self._client,
+                self._dc_id,
+                self._auth_key,
+                self._test_mode,
+                is_media=True,
+            )
         )
         await extra.start()
         _tune_session_socket(extra)
@@ -377,7 +1019,11 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
     async def acquire(self) -> _SessionSlot:
         """Select a healthy session, growing the pool lazily up to ``max_size``."""
         async with self._lock:
-            self._slots = [slot for slot in self._slots if not slot.dead]
+            self._slots = [
+                slot
+                for slot in self._slots
+                if not slot.dead and not getattr(slot.session, "_closing", False)
+            ]
             if not self._slots:
                 base_session = await self._ensure_base_auth()
                 slot = _SessionSlot(base_session, is_primary=True)
@@ -386,11 +1032,13 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                 return slot
 
             best = self._pick_slot_locked()
-            # Grow lazily whenever existing sessions are busy and pool has room.
+            # Grow lazily whenever existing sessions are busy, unless cooling down.
             if (
                 best is not None
                 and best.in_flight > 0
                 and len(self._slots) < self._max_size
+                and not self._closing
+                and time.monotonic() >= self._flood_until
             ):
                 try:
                     extra = await self._spawn_extra_session()
@@ -416,7 +1064,8 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
             slot.in_flight = max(0, slot.in_flight - 1)
 
     async def invalidate(self, slot: _SessionSlot) -> None:
-        """Mark a failed session dead, recycle it, and evict from client cache."""
+        """Mark a failed session dead, suppress restarts, and recycle it."""
+        _mark_session_closing(slot.session)
         async with self._lock:
             slot.in_flight = max(0, slot.in_flight - 1)
             if slot.dead:
@@ -444,13 +1093,15 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
     @staticmethod
     async def _safe_stop(session: Any) -> None:
         """Stop a pooled session while swallowing teardown errors."""
+        _mark_session_closing(session)
         try:
             await session.stop()
         except Exception:
             pass
 
     async def close(self) -> None:
-        """Stop all pooled extra sessions gracefully."""
+        """Stop all pooled extra sessions gracefully and halt primary restarts."""
+        self.mark_closing()
         async with self._lock:
             slots = list(self._slots)
             self._slots.clear()
@@ -460,6 +1111,9 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                 await self._safe_stop(slot.session)
         if pending_stops:
             await asyncio.gather(*pending_stops, return_exceptions=True)
+
+
+_STOCK_SESSION = Session
 
 
 def _get_pool_and_semaphore(
@@ -485,6 +1139,16 @@ def _get_pool_and_semaphore(
             sem_entry = (sem_limit, asyncio.Semaphore(sem_limit))
             _client_sems[client] = sem_entry
         return pool, sem_entry[1]
+
+
+def mark_all_pools_closing() -> None:
+    """Synchronously suppress auto-restart on all tracked pooled sessions."""
+    with _pool_registry_lock:
+        pools: list[_DCSessionPool] = []
+        for client_map in list(_client_pools.values()):
+            pools.extend(client_map.values())
+    for pool in pools:
+        pool.mark_closing()
 
 
 async def close_all_pools() -> None:
@@ -579,7 +1243,7 @@ async def iter_file_chunks_pipelined(
     *,
     expected_size: int,
     start_chunk: int = 0,
-    pipeline_depth: int = DEFAULT_PIPELINE_DEPTH,
+    pipeline_depth: Optional[int] = None,
     chunk_timeout: float = CHUNK_TIMEOUT_SECONDS,
     max_retries: int = MAX_CHUNK_RETRIES,
 ) -> AsyncGenerator[bytes, None]:
@@ -595,7 +1259,13 @@ async def iter_file_chunks_pipelined(
         getattr(client, "max_concurrent_transmissions", DEFAULT_DC_POOL_SIZE)
         or DEFAULT_DC_POOL_SIZE
     )
-    aimd = get_aimd_controller(client, base_depth=int(pipeline_depth))
+    with _pool_registry_lock:
+        resolved_depth = (
+            _runtime_pipeline_depth
+            if pipeline_depth is None
+            else int(pipeline_depth)
+        )
+    aimd = get_aimd_controller(client, base_depth=resolved_depth)
     dc_state = {"dc_id": int(file_id.dc_id)}
 
     pending: dict[int, asyncio.Task[bytes]] = {}
@@ -649,7 +1319,7 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
     *,
     expected_size: int,
     chunk_indices: list[int],
-    pipeline_depth: int = DEFAULT_PIPELINE_DEPTH,
+    pipeline_depth: Optional[int] = None,
     chunk_timeout: float = CHUNK_TIMEOUT_SECONDS,
     max_retries: int = MAX_CHUNK_RETRIES,
 ) -> AsyncGenerator[tuple[int, bytes], None]:
@@ -666,7 +1336,13 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
         getattr(client, "max_concurrent_transmissions", DEFAULT_DC_POOL_SIZE)
         or DEFAULT_DC_POOL_SIZE
     )
-    aimd = get_aimd_controller(client, base_depth=int(pipeline_depth))
+    with _pool_registry_lock:
+        resolved_depth = (
+            _runtime_pipeline_depth
+            if pipeline_depth is None
+            else int(pipeline_depth)
+        )
+    aimd = get_aimd_controller(client, base_depth=resolved_depth)
     dc_state = {"dc_id": int(file_id.dc_id)}
     queue_indices = list(chunk_indices)
     cursor = 0

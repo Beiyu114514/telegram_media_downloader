@@ -1,3 +1,4 @@
+import type { LogsResponse } from '../types/diagnostics'
 import type { LiveSnapshot } from '../types/download'
 
 export type StreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'closed'
@@ -86,6 +87,100 @@ export function createEventStream(handlers: StreamHandlers): StreamHandle {
       source?.close()
       source = null
       handlers.onStatus('closed')
+    },
+  }
+}
+
+export interface LogStreamOptions {
+  afterId?: number
+  level?: string
+  query?: string
+  onBatch: (batch: LogsResponse) => void
+  onStatus: (status: StreamStatus) => void
+}
+
+function isValidLogsBatch(value: unknown): value is LogsResponse {
+  if (!value || typeof value !== 'object') return false
+  const record = value as Record<string, unknown>
+  return Array.isArray(record.items) && typeof record.latest_id === 'number'
+}
+
+export function createLogStream(options: LogStreamOptions): StreamHandle {
+  if (typeof EventSource === 'undefined') {
+    options.onStatus('reconnecting')
+    return { close: () => undefined }
+  }
+
+  let closed = false
+  let source: EventSource | null = null
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+  let retryDelayMs = 1000
+  let cursor = Math.max(0, options.afterId ?? 0)
+
+  const clearReconnect = () => {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer)
+      reconnectTimer = null
+    }
+  }
+
+  const buildUrl = () => {
+    const params = new URLSearchParams()
+    if (cursor > 0) params.set('after_id', String(cursor))
+    if (options.level) params.set('level', options.level)
+    if (options.query) params.set('q', options.query)
+    const qs = params.toString()
+    return `/api/v1/logs/stream${qs ? `?${qs}` : ''}`
+  }
+
+  const connect = () => {
+    if (closed) return
+    clearReconnect()
+    options.onStatus(retryDelayMs === 1000 ? 'connecting' : 'reconnecting')
+    const current = new EventSource(buildUrl(), { withCredentials: true })
+    source = current
+
+    current.addEventListener('open', () => {
+      if (closed || source !== current) return
+      retryDelayMs = 1000
+      options.onStatus('connected')
+    })
+
+    current.addEventListener('logs', (event) => {
+      if (closed || source !== current) return
+      try {
+        const payload: unknown = JSON.parse((event as MessageEvent<string>).data)
+        if (isValidLogsBatch(payload)) {
+          cursor = Math.max(cursor, payload.latest_id)
+          options.onBatch(payload)
+        }
+      } catch {
+        // Ignore malformed frames and keep the stream alive.
+      }
+    })
+
+    current.addEventListener('error', () => {
+      if (closed || source !== current) return
+      options.onStatus('reconnecting')
+      if (current.readyState === EventSource.CLOSED) {
+        current.close()
+        source = null
+        const waitMs = retryDelayMs
+        retryDelayMs = Math.min(retryDelayMs * 2, 30_000)
+        reconnectTimer = setTimeout(connect, waitMs)
+      }
+    })
+  }
+
+  connect()
+
+  return {
+    close: () => {
+      closed = true
+      clearReconnect()
+      source?.close()
+      source = null
+      options.onStatus('closed')
     },
   }
 }

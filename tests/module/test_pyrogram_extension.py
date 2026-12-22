@@ -1337,6 +1337,9 @@ class StatusAndUtilityTestCase(unittest.TestCase):
 
 class HookSessionAndClientTestCase(unittest.TestCase):
     def test_hook_session_start_timeout(self):
+        from module.fast_download import ResilientSession
+
+        self.assertTrue(issubclass(pe.HookSession, ResilientSession))
         session = SimpleNamespace()
         pe.HookSession.start_timeout(session, 42)
         self.assertEqual(session.START_TIMEOUT, 42)

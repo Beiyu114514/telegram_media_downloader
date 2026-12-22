@@ -436,3 +436,211 @@ class FastDownloadTestCase(unittest.TestCase):
         out = asyncio.run(_run())
         self.assertEqual([idx for idx, _ in out], [2, 1, 0])
         self.assertEqual(dict(out)[2], 256)
+
+    def test_resilient_session_429_backoff_and_wakes_pending_waiters(self):
+        flood_delays: list[float] = []
+        packet_429 = (-429).to_bytes(4, "little", signed=True)
+        fake_conn = SimpleNamespace(
+            recv=mock.AsyncMock(return_value=packet_429),
+            close=mock.AsyncMock(),
+        )
+        fake_client = SimpleNamespace(disconnect_handler=None)
+
+        async def _run():
+            session = fd.ResilientSession(
+                fake_client,
+                dc_id=2,
+                auth_key=b"k" * 256,
+                test_mode=False,
+                is_media=True,
+                on_transport_flood=flood_delays.append,
+            )
+            session.connection = fake_conn
+            session.is_started.set()
+            waiter = SimpleNamespace(event=asyncio.Event(), value=None)
+            session.results[1] = waiter
+
+            with mock.patch.object(
+                fd.random, "uniform", return_value=1.0
+            ), mock.patch.object(
+                session, "restart", new=mock.AsyncMock()
+            ) as restart_mock:
+                await session.recv_worker()
+                self.assertTrue(waiter.event.is_set())
+                self.assertIsNotNone(session._restart_task)  # pylint: disable=protected-access
+                await session._restart_task  # pylint: disable=protected-access
+                restart_mock.assert_awaited_once()
+
+                # Second -429 immediately escalates exponential backoff (2s -> 4s).
+                session._restart_task = None  # pylint: disable=protected-access
+                await session.recv_worker()
+                await session._restart_task  # pylint: disable=protected-access
+                await session.stop()
+
+        asyncio.run(_run())
+        self.assertEqual(flood_delays, [2.0, 4.0])
+
+    def test_resilient_session_mark_closing_prevents_orphan_restart(self):
+        fake_client = SimpleNamespace(disconnect_handler=None)
+        fake_conn = SimpleNamespace(close=mock.AsyncMock())
+
+        async def _run():
+            session = fd.ResilientSession(
+                fake_client,
+                dc_id=2,
+                auth_key=b"k" * 256,
+                test_mode=False,
+                is_media=True,
+            )
+            session.connection = fake_conn
+            session.is_started.set()
+            session._pending_restart_delay = 60.0  # pylint: disable=protected-access
+
+            with mock.patch.object(
+                session, "start", new=mock.AsyncMock()
+            ) as start_mock:
+                session._schedule_restart()  # pylint: disable=protected-access
+                await asyncio.sleep(0)
+                # Closing during backoff must cancel restart promptly without calling start().
+                await asyncio.wait_for(session.stop(), timeout=1.0)
+                start_mock.assert_not_called()
+                self.assertTrue(session._closing)  # pylint: disable=protected-access
+
+                # Subsequent restart() call after close is a strict no-op.
+                await session.restart()
+                start_mock.assert_not_called()
+
+        asyncio.run(_run())
+        fake_conn.close.assert_awaited()
+
+    def test_resilient_session_start_retries_with_backoff_and_caps(self):
+        recorded_delays: list[float] = []
+        fake_conn = SimpleNamespace(
+            connect=mock.AsyncMock(side_effect=OSError("reset")),
+            close=mock.AsyncMock(),
+        )
+        fake_client = SimpleNamespace(
+            connection_factory=lambda **_kwargs: fake_conn,
+            ipv6=False,
+            proxy=None,
+            protocol_factory=None,
+            disconnect_handler=None,
+        )
+
+        async def _fake_backoff(delay: float) -> bool:
+            recorded_delays.append(delay)
+            return False
+
+        async def _run():
+            session = fd.ResilientSession(
+                fake_client,
+                dc_id=2,
+                auth_key=b"k" * 256,
+                test_mode=False,
+                is_media=True,
+                start_timeout=10,
+                max_start_retries=3,
+            )
+            with mock.patch.object(session, "_wait_backoff", side_effect=_fake_backoff):
+                with self.assertRaises(OSError):
+                    await session.start()
+
+        asyncio.run(_run())
+        self.assertEqual(fake_conn.connect.await_count, 3)
+        self.assertEqual(recorded_delays, [1.0, 2.0])
+
+    def test_resilient_session_ping_worker_skips_restart_when_closing(self):
+        fake_client = SimpleNamespace(disconnect_handler=None)
+
+        async def _run():
+            session = fd.ResilientSession(
+                fake_client,
+                dc_id=2,
+                auth_key=b"k" * 256,
+                test_mode=False,
+                is_media=True,
+            )
+            session.PING_INTERVAL = 0.01
+
+            async def send_and_close(*_args, **_kwargs):
+                session.mark_closing()
+                raise OSError("boom")
+
+            with mock.patch.object(
+                session, "send", side_effect=send_and_close
+            ), mock.patch.object(session, "_schedule_restart") as sched_mock:
+                await session.ping_worker()
+                sched_mock.assert_not_called()
+
+        asyncio.run(_run())
+
+    def test_pool_flood_cooldown_blocks_growth_and_mark_all_closing(self):
+        client = _FakeClient(max_concurrent_transmissions=3)
+        primary = _FakeSession()
+        primary.mark_closing = mock.Mock()
+        extra_sessions: list[_FakeSession] = []
+
+        async def fake_get_session(cli, dc_id):
+            cli.media_sessions[dc_id] = primary
+            return primary
+
+        def fake_session_ctor(*_args, **_kwargs):
+            s = _FakeSession()
+            s.mark_closing = mock.Mock()
+            extra_sessions.append(s)
+            return s
+
+        async def _run():
+            aimd = fd.get_aimd_controller(client, base_depth=4)
+            pool, _ = fd._get_pool_and_semaphore(  # pylint: disable=protected-access
+                client, dc_id=2, max_transmissions=3
+            )
+            with mock.patch.object(
+                fd, "get_session", side_effect=fake_get_session
+            ), mock.patch.object(fd, "Session", side_effect=fake_session_ctor):
+                s1 = await pool.acquire()
+                self.assertIs(s1.session, primary)
+                pool.record_transport_flood(30.0)
+                self.assertLess(aimd.snapshot()["current_depth"], 4)
+                # While cooling down, pool must NOT spawn an extra socket.
+                s2 = await pool.acquire()
+                self.assertIs(s2.session, primary)
+                self.assertEqual(extra_sessions, [])
+                fd.mark_all_pools_closing()
+                primary.mark_closing.assert_called_once()
+                await pool.release(s1)
+                await pool.release(s2)
+
+        asyncio.run(_run())
+
+    def test_pool_upgrades_stock_primary_session_to_resilient(self):
+        client = _FakeClient(max_concurrent_transmissions=2)
+        stock_primary = object.__new__(fd._STOCK_SESSION)  # pylint: disable=protected-access
+        stock_primary.auth_key = b"k" * 256
+        stock_primary.test_mode = False
+        stock_primary.connection = None
+        stock_primary.stop = mock.AsyncMock()
+        stock_primary.is_started = asyncio.Event()
+
+        async def fake_get_session(cli, dc_id):
+            cli.media_sessions[dc_id] = stock_primary
+            return stock_primary
+
+        async def _run():
+            pool = fd._DCSessionPool(  # pylint: disable=protected-access
+                client, dc_id=2, max_size=2
+            )
+            with mock.patch.object(
+                fd, "get_session", side_effect=fake_get_session
+            ), mock.patch.object(
+                fd.ResilientSession, "start", new=mock.AsyncMock()
+            ) as res_start:
+                slot = await pool.acquire()
+                self.assertIsInstance(slot.session, fd.ResilientSession)
+                self.assertIs(client.media_sessions[2], slot.session)
+                res_start.assert_awaited_once()
+                stock_primary.stop.assert_awaited_once()
+                await pool.release(slot)
+                await pool.close()
+
+        asyncio.run(_run())
