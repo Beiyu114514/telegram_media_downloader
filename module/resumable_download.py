@@ -283,8 +283,9 @@ async def _invoke_callback(cb: Optional[Callable[..., Any]], *args: Any) -> None
 
 
 def _write_chunk_sync(out_file: Any, chunk: bytes) -> None:
-    """Write a contiguous chunk on a worker thread without unnecessary flush."""
+    """Write and flush a contiguous chunk to the OS page cache on a worker thread."""
     out_file.write(chunk)
+    out_file.flush()
 
 
 def _write_single_file_atomic(part_path: str, target_path: str, data: bytes) -> int:

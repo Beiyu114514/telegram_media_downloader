@@ -2519,10 +2519,22 @@ def _install_signal_handlers():
         logger.debug("Unable to install SIGTERM handler")
 
 
+def _compute_small_file_concurrency(
+    max_download_task: int, max_concurrent_transmissions: int
+) -> int:
+    """Compute bounded small-file fast-lane concurrency respecting user limits."""
+    tasks_limit = max(int(max_download_task or 1), 1)
+    if tasks_limit <= 1:
+        return 1
+    trans_limit = max(int(max_concurrent_transmissions or tasks_limit), tasks_limit)
+    return min(tasks_limit * 3, trans_limit, 24)
+
+
 def main():
     """Main function of the downloader."""
     _install_signal_handlers()
     tasks = []
+    small_tasks: set[asyncio.Task[Any]] = set()
     scan_task = None
     scheduler: Optional[SubscriptionScheduler] = None
     client = HookClient(
@@ -2621,9 +2633,14 @@ def main():
         app.scheduler = scheduler  # type: ignore[attr-defined]
 
         scan_task = app.loop.create_task(download_all_chat(client))
-        small_file_concurrency = min(max(app.max_download_task * 3, 12), 24)
-        small_file_sem = asyncio.Semaphore(small_file_concurrency)
-        small_tasks: set[asyncio.Task[Any]] = set()
+        small_file_concurrency = _compute_small_file_concurrency(
+            app.max_download_task, app.max_concurrent_transmissions
+        )
+        small_file_sem = (
+            asyncio.Semaphore(small_file_concurrency)
+            if small_file_concurrency > 1
+            else None
+        )
         for _ in range(app.max_download_task):
             task = app.loop.create_task(
                 worker(
@@ -2672,7 +2689,7 @@ def main():
                 [scan_task, _recovery_retry_task]
                 + tasks
                 + chat_tasks
-                + list(locals().get("small_tasks", ()))
+                + list(small_tasks)
             )
             if t is not None
         ]

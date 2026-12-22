@@ -17,11 +17,14 @@ LABEL org.opencontainers.image.source="https://github.com/Beiyu114514/telegram_m
 
 WORKDIR /app
 
-# Install runtime deps: rclone + timezone database for IANA cron scheduling
-RUN apt-get update && apt-get install -y --no-install-recommends rclone tzdata \
+# Install runtime deps: CA certs + timezone database for IANA cron scheduling
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates tzdata \
     && rm -rf /var/lib/apt/lists/* \
-    && mkdir -p /app/rclone \
-    && ln -sf /usr/bin/rclone /app/rclone/rclone
+    && mkdir -p /app/rclone
+
+# Copy up-to-date static rclone binary (Debian apt rclone lags behind upstream)
+COPY --from=rclone/rclone:latest /usr/local/bin/rclone /usr/local/bin/rclone
+RUN ln -sf /usr/local/bin/rclone /app/rclone/rclone
 
 # Copy installed python deps from build stage
 COPY --from=build /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages

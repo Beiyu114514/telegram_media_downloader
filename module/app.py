@@ -530,15 +530,18 @@ class Application:  # pylint: disable=too-many-public-methods
         self.has_enabled_subscriptions: Optional[Callable[[], bool]] = None
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 
-        fast_transport.install_uvloop_if_available()
-        self.loop = asyncio.new_event_loop()
+        self.loop = fast_transport.create_event_loop()
         asyncio.set_event_loop(self.loop)
         self.config_lock = threading.RLock()
+        self._yaml_write_lock = threading.Lock()
+        self._persist_gen_lock = threading.Lock()
+        self._persist_generation = 0
         self.progress_save_interval = 30
         self.progress_save_every = 50
         self._progress_last_save_time = time.time()
         self._progress_last_finish_count = 0
         self._progress_persist_inflight = False
+        self._progress_persist_dirty = False
 
         self.executor = ThreadPoolExecutor(
             min(32, (os.cpu_count() or 0) + 4), thread_name_prefix="multi_task"
@@ -1375,8 +1378,61 @@ class Application:  # pylint: disable=too-many-public-methods
         immediate: bool
             If update config immediate,default True
         """
+        snapshot = None
         with self.config_lock:
-            self._update_config_locked(immediate)
+            self._update_config_locked(immediate=False)
+            if immediate:
+                snapshot = self._prepare_config_snapshot_locked()
+        if snapshot is not None:
+            self._write_yaml_snapshots(*snapshot)
+
+    def _prepare_config_snapshot_locked(self) -> tuple[int, str, Any, str, Any]:
+        """Build deep-copied YAML snapshots and bump generation under ``config_lock``."""
+        gen_lock = getattr(self, "_persist_gen_lock", None)
+        if gen_lock is None:
+            gen_lock = threading.Lock()
+            self._persist_gen_lock = gen_lock
+        with gen_lock:
+            self._persist_generation = int(getattr(self, "_persist_generation", 0)) + 1
+            gen = self._persist_generation
+        config_snap = copy.deepcopy(self.config)
+        app_data_snap = copy.deepcopy(self.app_data)
+        self._progress_last_save_time = time.time()
+        self._progress_last_finish_count = sum(
+            value.finish_task for value in self.chat_download_config.values()
+        )
+        return (
+            gen,
+            self.config_file,
+            config_snap,
+            self.app_data_file,
+            app_data_snap,
+        )
+
+    def _write_yaml_snapshots(
+        self,
+        generation: int,
+        config_file: str,
+        config_snap: Any,
+        app_data_file: str,
+        app_data_snap: Any,
+    ) -> None:
+        """Write YAML snapshots serially and skip any stale background generation."""
+        write_lock = getattr(self, "_yaml_write_lock", None)
+        if write_lock is None:
+            write_lock = threading.Lock()
+            self._yaml_write_lock = write_lock
+        gen_lock = getattr(self, "_persist_gen_lock", None)
+        with write_lock:
+            if gen_lock is not None:
+                with gen_lock:
+                    current_gen = int(getattr(self, "_persist_generation", 0))
+            else:
+                current_gen = int(getattr(self, "_persist_generation", 0))
+            if generation < current_gen:
+                return
+            _atomic_dump_yaml(config_file, config_snap)
+            _atomic_dump_yaml(app_data_file, app_data_snap)
 
     # pylint: disable = R0912,too-many-locals
     def _update_config_locked(self, immediate: bool = True):
@@ -1466,12 +1522,8 @@ class Application:  # pylint: disable=too-many-public-methods
             self.config["state_db_path"] = self.state_db_path
 
         if immediate:
-            _atomic_dump_yaml(self.config_file, self.config)
-            _atomic_dump_yaml(self.app_data_file, self.app_data)
-            self._progress_last_save_time = time.time()
-            self._progress_last_finish_count = sum(
-                value.finish_task for value in self.chat_download_config.values()
-            )
+            snapshot = self._prepare_config_snapshot_locked()
+            self._write_yaml_snapshots(*snapshot)
 
     def set_language(self, language: Language):
         """Set Language"""
@@ -1659,65 +1711,141 @@ class Application:  # pylint: disable=too-many-public-methods
             return
         if getattr(node, "skip_cursor_update", False):
             return
-        raw_config_key = getattr(node, "config_key", None)
-        config_key = node.chat_id if raw_config_key is None else raw_config_key
-        if config_key not in self.chat_download_config:
-            if raw_config_key is None and node.chat_id in self.chat_download_config:
-                config_key = node.chat_id
-            else:
-                return
+        with self.config_lock:
+            raw_config_key = getattr(node, "config_key", None)
+            config_key = node.chat_id if raw_config_key is None else raw_config_key
+            if config_key not in self.chat_download_config:
+                if raw_config_key is None and node.chat_id in self.chat_download_config:
+                    config_key = node.chat_id
+                else:
+                    return
 
-        self.chat_download_config[config_key].finish_task += 1
+            self.chat_download_config[config_key].finish_task += 1
 
-        counted = getattr(node, "_counted_message_ids", None)
-        if counted is None:
-            counted = set()
-            node._counted_message_ids = counted  # pylint: disable=protected-access
-        counted.add(message_id)
+            counted = getattr(node, "_counted_message_ids", None)
+            if counted is None:
+                counted = set()
+                node._counted_message_ids = counted  # pylint: disable=protected-access
+            counted.add(message_id)
 
-        self.chat_download_config[config_key].last_read_message_id = max(
-            self.chat_download_config[config_key].last_read_message_id, message_id
-        )
+            self.chat_download_config[config_key].last_read_message_id = max(
+                self.chat_download_config[config_key].last_read_message_id, message_id
+            )
         self._maybe_persist_progress()
 
-    def _persist_progress_bg(self):
-        """Run ``update_config`` off the event loop with single-flight coalescing."""
+    def _finish_bg_persist(
+        self, running_loop: Optional[asyncio.AbstractEventLoop]
+    ) -> None:
+        """Clear in-flight flag and reschedule one save if newer progress arrived."""
+        with self.config_lock:
+            self._progress_persist_inflight = False
+            dirty = bool(getattr(self, "_progress_persist_dirty", False))
+            self._progress_persist_dirty = False
+        if (
+            dirty
+            and running_loop is not None
+            and not running_loop.is_closed()
+            and running_loop.is_running()
+        ):
+            try:
+                running_loop.call_soon_threadsafe(self._flush_dirty_progress)
+            except RuntimeError:
+                pass
+
+    def _dump_yaml_snapshots_bg(
+        self,
+        snapshot: tuple[int, str, Any, str, Any],
+        running_loop: Optional[asyncio.AbstractEventLoop],
+    ) -> None:
+        """Write pre-snapshotted YAML files off the event loop."""
+        try:
+            self._write_yaml_snapshots(*snapshot)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(f"failed to persist download progress: {exc}")
+        finally:
+            self._finish_bg_persist(running_loop)
+
+    def _persist_progress_bg(
+        self, running_loop: Optional[asyncio.AbstractEventLoop] = None
+    ) -> None:
+        """Run overridden ``update_config`` off-loop with single-flight coalescing."""
         try:
             self.update_config()
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning(f"failed to persist download progress: {exc}")
         finally:
-            self._progress_persist_inflight = False
+            self._finish_bg_persist(running_loop)
 
-    def _maybe_persist_progress(self):
+    def _flush_dirty_progress(self) -> None:
+        """Persist coalesced progress that arrived while an earlier save was in flight."""
+        self._maybe_persist_progress(force=True)
+
+    def _maybe_persist_progress(self, *, force: bool = False):
         """Persist progress periodically without blocking an active event loop."""
         if not self.config_file:
             return
-        finished = sum(
-            value.finish_task for value in self.chat_download_config.values()
-        )
-        now = time.time()
-        if (
-            now - self._progress_last_save_time < self.progress_save_interval
-            and finished - self._progress_last_finish_count < self.progress_save_every
-        ):
-            return
-        # Update markers immediately so rapid completions coalesce into one save.
-        self._progress_last_save_time = now
-        self._progress_last_finish_count = finished
         try:
             running_loop = asyncio.get_running_loop()
         except RuntimeError:
             running_loop = None
-        if running_loop is not None and not getattr(
-            self, "_progress_persist_inflight", False
-        ):
-            self._progress_persist_inflight = True
+
+        use_snapshot_fast_path = (
+            "update_config" not in self.__dict__
+            and type(self).update_config is Application.update_config
+        )
+        snapshot: Optional[tuple[int, str, Any, str, Any]] = None
+        with self.config_lock:
+            finished = sum(
+                value.finish_task for value in self.chat_download_config.values()
+            )
+            now = time.time()
+            if (
+                not force
+                and now - self._progress_last_save_time < self.progress_save_interval
+                and finished - self._progress_last_finish_count
+                < self.progress_save_every
+            ):
+                return
+            if running_loop is not None:
+                if getattr(self, "_progress_persist_inflight", False):
+                    self._progress_persist_dirty = True
+                    return
+                self._progress_persist_inflight = True
+                self._progress_persist_dirty = False
+                self._progress_last_save_time = now
+                self._progress_last_finish_count = finished
+                if use_snapshot_fast_path:
+                    self._update_config_locked(immediate=False)
+                    snapshot = self._prepare_config_snapshot_locked()
+            else:
+                self._progress_last_save_time = now
+                self._progress_last_finish_count = finished
+
+        if running_loop is not None:
             try:
-                running_loop.run_in_executor(self.executor, self._persist_progress_bg)
+                if snapshot is not None:
+                    running_loop.run_in_executor(
+                        self.executor,
+                        self._dump_yaml_snapshots_bg,
+                        snapshot,
+                        running_loop,
+                    )
+                else:
+                    running_loop.run_in_executor(
+                        self.executor, self._persist_progress_bg, running_loop
+                    )
                 return
             except RuntimeError:
-                self._progress_persist_inflight = False
+                with self.config_lock:
+                    self._progress_persist_inflight = False
+                    self._progress_persist_dirty = False
+                if snapshot is not None:
+                    try:
+                        self._write_yaml_snapshots(*snapshot)
+                    except Exception as exc:  # pragma: no cover - defensive
+                        logger.warning(f"failed to persist download progress: {exc}")
+                    return
+
         try:
             self.update_config()
         except Exception as exc:  # pragma: no cover - defensive

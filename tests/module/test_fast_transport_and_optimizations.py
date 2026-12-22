@@ -975,3 +975,551 @@ class Phase3RoutingAndAccountPoolTestCase(unittest.TestCase):
 
         asyncio.run(_run())
         self.assertGreaterEqual(max_in_flight, 4)
+
+
+class ReviewFixesRegressionTestCase(unittest.TestCase):
+    """Regression tests for code-review fixes across transport, CDN, session, and app."""
+
+    def tearDown(self):
+        asyncio.run(fd.close_all_pools())
+        ft.clear_dc_options()
+        ft.clear_dc_auth_key_cache()
+
+    def test_cdn_auth_uses_fast_connection_and_non_retriable_cdn_errors_fallback(self):
+        # 1) _create_dc_auth_key binds FastConnection(is_cdn=True) to Auth.
+        ft.update_dc_options(
+            SimpleNamespace(
+                dc_options=[
+                    SimpleNamespace(
+                        id=201,
+                        ip_address="91.105.192.201",
+                        port=443,
+                        ipv6=False,
+                        media_only=False,
+                        tcpo_only=False,
+                        cdn=True,
+                    )
+                ]
+            ),
+            test_mode=False,
+        )
+        captured_addr: list[tuple[str, int]] = []
+
+        class _FakeAuth:
+            def __init__(self, client, dc_id, test_mode):
+                self.dc_id = dc_id
+                self.test_mode = test_mode
+                self.ipv6 = client.ipv6
+                self.proxy = client.proxy
+                self.connection_factory = client.connection_factory
+                self.protocol_factory = client.protocol_factory
+
+            async def create(self):
+                conn = self.connection_factory(
+                    dc_id=self.dc_id,
+                    test_mode=self.test_mode,
+                    ipv6=self.ipv6,
+                    proxy=self.proxy,
+                    media=False,
+                    protocol_factory=self.protocol_factory,
+                )
+                captured_addr.append(conn.address)
+                return b"C" * 256
+
+        fake_client = SimpleNamespace(
+            ipv6=False,
+            proxy={},
+            connection_factory=fd._STOCK_CONNECTION,  # pylint: disable=protected-access
+            protocol_factory=TCPAbridged,
+        )
+        pool = fd._DCSessionPool(  # pylint: disable=protected-access
+            fake_client, dc_id=201, max_size=2, is_cdn=True
+        )
+        with mock.patch.object(fd, "Auth", _FakeAuth):
+            key = asyncio.run(
+                pool._create_dc_auth_key(False)  # pylint: disable=protected-access
+            )
+        self.assertEqual(key, b"C" * 256)
+        self.assertEqual(captured_addr, [("91.105.192.201", 443)])
+
+        # 2) Unknown CDN DC KeyError in _fetch_cdn_chunk converts to CdnRedirectError.
+        redirect = raw.types.upload.FileCdnRedirect(
+            dc_id=299,
+            file_token=b"tok-bad",
+            encryption_key=os.urandom(32),
+            encryption_iv=os.urandom(16),
+            file_hashes=[],
+        )
+        cli = _WeakFakeClient(
+            max_concurrent_transmissions=2,
+            storage=SimpleNamespace(test_mode=mock.AsyncMock(return_value=False)),
+            connection_factory=fd._STOCK_CONNECTION,  # pylint: disable=protected-access
+        )
+        with mock.patch.object(
+            fd, "_fetch_cdn_chunk", side_effect=KeyError(299)
+        ), self.assertRaises(fd.CdnRedirectError):
+            asyncio.run(
+                fd._fetch_chunk_with_failover(  # pylint: disable=protected-access
+                    cli,
+                    fd.build_input_file_location(
+                        FileId(
+                            file_type=FileType.DOCUMENT,
+                            dc_id=2,
+                            media_id=1,
+                            access_hash=2,
+                        )
+                    ),
+                    {"dc_id": 2},
+                    0,
+                    2,
+                    5.0,
+                    1,
+                    cdn_state={"redirect": redirect},
+                )
+            )
+
+    def test_cdn_verifies_complete_chunk_hash_coverage_and_fetches_missing_tail(self):
+        half = 128 * 1024
+        plaintext = os.urandom(half * 2)
+        enc_key = os.urandom(32)
+        enc_iv = os.urandom(16)
+        ctr_iv = bytearray(enc_iv[:-4] + (0).to_bytes(4, "big"))
+        ciphertext = aes.ctr256_encrypt(plaintext, enc_key, ctr_iv)
+        h0 = raw.types.FileHash(
+            offset=0, limit=half, hash=hashlib.sha256(plaintext[:half]).digest()
+        )
+        h1 = raw.types.FileHash(
+            offset=half, limit=half, hash=hashlib.sha256(plaintext[half:]).digest()
+        )
+
+        # Direct verifier rejects partial hash coverage (only first half covered).
+        with self.assertRaises(pyrogram.errors.CDNFileHashMismatch):
+            fd._decrypt_and_verify_cdn_chunk(  # pylint: disable=protected-access
+                ciphertext,
+                0,
+                enc_key,
+                enc_iv,
+                [(0, half, h0.hash)],
+            )
+
+        # _fetch_cdn_chunk fetches GetCdnFileHashes(offset=half) when only h0 was cached.
+        hash_offsets_requested: list[int] = []
+        redirect = raw.types.upload.FileCdnRedirect(
+            dc_id=203,
+            file_token=b"tok-2",
+            encryption_key=enc_key,
+            encryption_iv=enc_iv,
+            file_hashes=[h0],
+        )
+
+        class _OriginSess:
+            auth_key = b"o" * 256
+            test_mode = False
+            connection = None
+
+            async def send(self, query, timeout=20.0):
+                del timeout
+                if isinstance(query, raw.functions.upload.GetCdnFileHashes):
+                    hash_offsets_requested.append(int(query.offset))
+                    return [h1]
+                raise AssertionError(f"unexpected origin query {query}")
+
+            async def stop(self):
+                return None
+
+        class _CdnSess:
+            auth_key = b"c" * 256
+            test_mode = False
+            connection = None
+
+            async def send(self, query, timeout=20.0):
+                del query, timeout
+                return raw.types.upload.CdnFile(bytes=ciphertext)
+
+            async def stop(self):
+                return None
+
+        cli = _WeakFakeClient(
+            max_concurrent_transmissions=2,
+            storage=SimpleNamespace(test_mode=mock.AsyncMock(return_value=False)),
+            connection_factory=lambda **_kw: None,
+        )
+
+        async def _run():
+            origin_pool, _ = (
+                fd._get_pool_and_semaphore(  # pylint: disable=protected-access
+                    cli, 2, 2, is_cdn=False
+                )
+            )
+            cdn_pool, _ = (
+                fd._get_pool_and_semaphore(  # pylint: disable=protected-access
+                    cli, 203, 2, is_cdn=True
+                )
+            )
+            origin_pool._slots.append(  # pylint: disable=protected-access
+                fd._SessionSlot(
+                    _OriginSess(), is_primary=True
+                )  # pylint: disable=protected-access
+            )
+            cdn_pool._slots.append(  # pylint: disable=protected-access
+                fd._SessionSlot(
+                    _CdnSess(), is_primary=True
+                )  # pylint: disable=protected-access
+            )
+            cdn_state: dict = {"redirect": redirect}
+            fd._index_cdn_hashes(cdn_state, [h0])  # pylint: disable=protected-access
+            return await fd._fetch_cdn_chunk(  # pylint: disable=protected-access
+                cli, 2, cdn_state, 0, 2, 5.0
+            )
+
+        got = asyncio.run(_run())
+        self.assertEqual(got, plaintext)
+        self.assertEqual(hash_offsets_requested, [half])
+
+    def test_resilient_session_dispatches_packets_in_arrival_order_under_parallel_decrypt(
+        self,
+    ):
+        import time as _time  # pylint: disable=import-outside-toplevel
+
+        auth_key = os.urandom(256)
+        auth_key_id = hashlib.sha1(auth_key).digest()[-8:]
+        session_id = os.urandom(8)
+        now_id = int(pyrogram.session.internals.MsgId())
+        msg_id_1 = (now_id - (2 << 32)) | 1
+        msg_id_2 = (now_id - (1 << 32)) | 1
+
+        pkt1 = _pack_incoming_mtproto(
+            raw.types.Pong(msg_id=101, ping_id=1),
+            auth_key=auth_key,
+            auth_key_id=auth_key_id,
+            session_id=session_id,
+            msg_id=msg_id_1,
+            seq_no=1,
+        )
+        pkt2 = _pack_incoming_mtproto(
+            raw.types.Pong(msg_id=102, ping_id=2),
+            auth_key=auth_key,
+            auth_key_id=auth_key_id,
+            session_id=session_id,
+            msg_id=msg_id_2,
+            seq_no=3,
+        )
+        orig_unpack = ft.unpack_fast
+
+        def _slow_first_unpack(packet, sid, akey, akid):
+            if packet == pkt1:
+                # Delay earlier packet so packet 2 finishes decrypting first on another thread.
+                _time.sleep(0.05)
+            return orig_unpack(packet, sid, akey, akid)
+
+        fd.configure_pyrogram_crypto_executor(max_workers=2)
+        packets = iter([pkt1, pkt2, None])
+        closed = {"count": 0}
+
+        class _FakeConn:
+            async def recv(self):
+                return next(packets, None)
+
+            async def close(self):
+                closed["count"] += 1
+
+        async def _run():
+            session = fd.ResilientSession(
+                SimpleNamespace(disconnect_handler=None),
+                dc_id=2,
+                auth_key=auth_key,
+                test_mode=False,
+                is_media=True,
+            )
+            session.session_id = session_id
+            session.connection = _FakeConn()
+            session.is_started.set()
+            w1 = SimpleNamespace(event=asyncio.Event(), value=None)
+            w2 = SimpleNamespace(event=asyncio.Event(), value=None)
+            session.results[101] = w1
+            session.results[102] = w2
+            with mock.patch.object(
+                ft, "unpack_fast", side_effect=_slow_first_unpack
+            ), mock.patch.object(session, "restart", new=mock.AsyncMock()):
+                await session.recv_worker()
+                closed_during_recv = closed["count"]
+                stored_after_recv = list(session.stored_msg_ids)
+                await session.stop()
+            return w1.value, w2.value, stored_after_recv, closed_during_recv
+
+        v1, v2, stored, closed_during_recv = asyncio.run(_run())
+        self.assertEqual(closed_during_recv, 0)
+        self.assertEqual(stored, [msg_id_1, msg_id_2])
+        self.assertIsInstance(v1, raw.types.Pong)
+        self.assertEqual(v1.ping_id, 1)
+        self.assertIsInstance(v2, raw.types.Pong)
+        self.assertEqual(v2.ping_id, 2)
+
+    def test_obfuscated_and_full_transports_serialize_concurrent_sends(self):
+        async def _verify_transport(proto_cls):
+            received: list[bytes] = []
+
+            async def srv_cb(reader, writer):
+                try:
+                    if proto_cls in (ft.FastTCPAbridgedO, ft.FastTCPIntermediateO):
+                        nonce = await reader.readexactly(64)
+                        dec = (
+                            bytearray(nonce[8:40]),
+                            bytearray(nonce[40:56]),
+                            bytearray(1),
+                        )
+                        aes.ctr256_decrypt(nonce, *dec)
+                        for _ in range(20):
+                            if proto_cls is ft.FastTCPAbridgedO:
+                                h = aes.ctr256_decrypt(
+                                    await reader.readexactly(1), *dec
+                                )
+                                if h == b"\x7f":
+                                    h = aes.ctr256_decrypt(
+                                        await reader.readexactly(3), *dec
+                                    )
+                                nbytes = int.from_bytes(h, "little") * 4
+                            else:
+                                h = aes.ctr256_decrypt(
+                                    await reader.readexactly(4), *dec
+                                )
+                                nbytes = int.from_bytes(h, "little", signed=True)
+                            raw_body = await reader.readexactly(nbytes)
+                            received.append(aes.ctr256_decrypt(raw_body, *dec))
+                    else:
+                        for expected_seq in range(20):
+                            hdr = await reader.readexactly(4)
+                            total_len = int.from_bytes(hdr, "little")
+                            rest = await reader.readexactly(total_len - 4)
+                            seq = int.from_bytes(rest[:4], "little")
+                            self.assertEqual(seq, expected_seq)
+                            received.append(rest[4:-4])
+                finally:
+                    writer.close()
+                    await writer.wait_closed()
+
+            srv = await asyncio.start_server(srv_cb, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+            proto = proto_cls(ipv6=False, proxy={})
+            await proto.connect(("127.0.0.1", port))
+            payloads = [f"msg-{i:04d}".encode() * 16 for i in range(20)]
+            await asyncio.gather(*(proto.send(p) for p in payloads))
+            await proto.close()
+            srv.close()
+            await srv.wait_closed()
+            self.assertEqual(sorted(received), sorted(payloads))
+
+        for cls in (ft.FastTCPAbridgedO, ft.FastTCPIntermediateO, ft.FastTCPFull):
+            asyncio.run(_verify_transport(cls))
+
+    def test_auth_key_unregistered_invalidates_whole_pool_and_recovers_on_retry(self):
+        stopped: list[str] = []
+
+        class _RevokedSess:
+            def __init__(self, label: str):
+                self.label = label
+                self.auth_key = b"R" * 256
+                self.test_mode = False
+                self.connection = None
+
+            async def send(self, query, timeout=20.0):
+                del query, timeout
+                raise pyrogram.errors.AuthKeyUnregistered()
+
+            async def stop(self):
+                stopped.append(self.label)
+
+        class _FreshSess:
+            auth_key = b"N" * 256
+            test_mode = False
+            connection = None
+
+            async def send(self, query, timeout=20.0):
+                del query, timeout
+                return raw.types.upload.File(
+                    type=raw.types.storage.FileUnknown(),
+                    mtime=0,
+                    bytes=b"FRESH",
+                )
+
+            async def stop(self):
+                return None
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cli = _WeakFakeClient(
+                max_concurrent_transmissions=4,
+                workdir=tmp,
+                name="auth_test",
+                in_memory=False,
+            )
+            ft.put_cached_dc_auth_key(
+                cli, dc_id=4, test_mode=False, auth_key=b"R" * 256
+            )
+            primary_bad = _RevokedSess("primary")
+            extra_bad = _RevokedSess("extra")
+            cli.media_sessions[4] = primary_bad
+            fresh = _FreshSess()
+
+            async def _fake_get_session(c, dc_id):
+                c.media_sessions[dc_id] = fresh
+                return fresh
+
+            async def _run():
+                pool, _ = (
+                    fd._get_pool_and_semaphore(  # pylint: disable=protected-access
+                        cli, 4, 4, is_cdn=False
+                    )
+                )
+                pool._auth_key = b"R" * 256  # pylint: disable=protected-access
+                pool._slots = [  # pylint: disable=protected-access
+                    fd._SessionSlot(
+                        primary_bad, is_primary=True
+                    ),  # pylint: disable=protected-access
+                    fd._SessionSlot(
+                        extra_bad, is_primary=False
+                    ),  # pylint: disable=protected-access
+                ]
+                # Make extra_bad the least-loaded slot so non-primary slot hits error.
+                pool._slots[0].in_flight = 1  # pylint: disable=protected-access
+                with mock.patch.object(
+                    fd, "get_session", side_effect=_fake_get_session
+                ):
+                    data = await fd._fetch_chunk_with_failover(  # pylint: disable=protected-access
+                        cli,
+                        fd.build_input_file_location(
+                            FileId(
+                                file_type=FileType.DOCUMENT,
+                                dc_id=4,
+                                media_id=9,
+                                access_hash=10,
+                            )
+                        ),
+                        {"dc_id": 4},
+                        0,
+                        4,
+                        5.0,
+                        1,
+                    )
+                await asyncio.sleep(0)
+                return data
+
+            got = asyncio.run(_run())
+            self.assertEqual(got, b"FRESH")
+            self.assertIsNone(ft.get_cached_dc_auth_key(cli, dc_id=4, test_mode=False))
+            self.assertEqual(set(stopped), {"primary", "extra"})
+
+    def test_small_file_concurrency_respects_user_limits(self):
+        fn = (
+            media_downloader._compute_small_file_concurrency
+        )  # pylint: disable=protected-access
+        self.assertEqual(fn(1, 5), 1)
+        self.assertEqual(fn(1, 1), 1)
+        self.assertEqual(fn(2, 10), 6)
+        self.assertEqual(fn(5, 25), 15)
+        self.assertEqual(fn(5, 5), 5)
+        self.assertEqual(fn(10, 50), 24)
+
+    def test_off_loop_yaml_persistence_generation_guard_prevents_stale_overwrite(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = os.path.join(tmp, "config.yaml")
+            data_path = os.path.join(tmp, "data.yaml")
+            app_inst = Application(cfg_path, data_path, "gen_test")
+            written_gens: list[str] = []
+
+            def _capture_dump(path, data):
+                if path == cfg_path:
+                    written_gens.append(str(data.get("save_path")))
+
+            try:
+                with mock.patch(
+                    "module.app._atomic_dump_yaml", side_effect=_capture_dump
+                ):
+                    app_inst.save_path = "/old"
+                    with app_inst.config_lock:
+                        app_inst._update_config_locked(  # pylint: disable=protected-access
+                            immediate=False
+                        )
+                        stale_snap = (
+                            app_inst._prepare_config_snapshot_locked()  # pylint: disable=protected-access
+                        )
+                    # Newer synchronous save supersedes stale_snap.
+                    app_inst.save_path = "/new"
+                    app_inst.update_config(immediate=True)
+                    # Delayed background write with stale snapshot must be skipped.
+                    app_inst._write_yaml_snapshots(  # pylint: disable=protected-access
+                        *stale_snap
+                    )
+                self.assertEqual(written_gens, ["/new"])
+            finally:
+                app_inst.executor.shutdown(wait=False)
+                app_inst.loop.close()
+
+    def test_create_event_loop_emits_no_deprecation_warning_and_proxy_closes_sock(self):
+        import warnings  # pylint: disable=import-outside-toplevel
+
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            loop = ft.create_event_loop()
+            loop.close()
+        dep_warnings = [w for w in caught if issubclass(w.category, DeprecationWarning)]
+        self.assertEqual(dep_warnings, [])
+
+        # Proxy connect failure closes the underlying socket cleanly.
+        closed = {"flag": False}
+
+        class _FakeSock:
+            def __init__(self, _family):
+                pass
+
+            def set_proxy(self, **_kw):
+                pass
+
+            def settimeout(self, _t):
+                pass
+
+            def connect(self, _dest):
+                raise OSError("proxy down")
+
+            def close(self):
+                closed["flag"] = True
+
+        async def _run_proxy_error():
+            proto = ft.FastTCPAbridged(
+                ipv6=False,
+                proxy={"scheme": "socks5", "hostname": "127.0.0.1", "port": 1080},
+            )
+            await proto.connect(("127.0.0.1", 443))
+
+        with mock.patch.object(ft.socks, "socksocket", _FakeSock), self.assertRaises(
+            OSError
+        ):
+            asyncio.run(_run_proxy_error())
+        self.assertTrue(closed["flag"])
+
+        # Proxy connect timeout also closes the socket once the blocked connect returns.
+        import threading as _threading  # pylint: disable=import-outside-toplevel
+
+        unblock = _threading.Event()
+        timeout_closed = _threading.Event()
+
+        class _SlowSock(_FakeSock):
+            def connect(self, _dest):
+                unblock.wait(timeout=2.0)
+
+            def close(self):
+                timeout_closed.set()
+
+        async def _run_proxy_timeout():
+            proto = ft.FastTCPAbridged(
+                ipv6=False,
+                proxy={"scheme": "socks5", "hostname": "127.0.0.1", "port": 1080},
+            )
+            with mock.patch.object(ft, "FAST_TCP_CONNECT_TIMEOUT", 0.05):
+                with self.assertRaises(TimeoutError):
+                    await proto.connect(("127.0.0.1", 443))
+            unblock.set()
+            await asyncio.sleep(0.05)
+
+        with mock.patch.object(ft.socks, "socksocket", _SlowSock):
+            asyncio.run(_run_proxy_timeout())
+        self.assertTrue(timeout_closed.wait(timeout=2.0))

@@ -78,6 +78,19 @@ _uvloop_checked = False
 _uvloop_installed = False
 
 
+def create_event_loop() -> asyncio.AbstractEventLoop:
+    """Create a ``uvloop`` event loop on POSIX when available, else stdlib."""
+    if sys.platform != "win32":
+        try:
+            uvloop = __import__("uvloop")
+            new_loop = getattr(uvloop, "new_event_loop", None)
+            if callable(new_loop):
+                return cast(asyncio.AbstractEventLoop, new_loop())
+        except Exception:
+            pass
+    return asyncio.new_event_loop()
+
+
 def install_uvloop_if_available() -> bool:
     """Install ``uvloop`` as the default asyncio policy on POSIX when present."""
     global _uvloop_checked, _uvloop_installed  # pylint: disable=global-statement
@@ -91,7 +104,11 @@ def install_uvloop_if_available() -> bool:
     except ImportError:
         return False
     try:
-        uvloop.install()
+        policy_cls = getattr(uvloop, "EventLoopPolicy", None)
+        if policy_cls is not None:
+            asyncio.set_event_loop_policy(policy_cls())
+        else:
+            uvloop.install()
         _uvloop_installed = True
     except Exception:
         _uvloop_installed = False
@@ -170,15 +187,55 @@ class FastTCP(TCP):
         )
         sock.settimeout(FAST_TCP_CONNECT_TIMEOUT)
 
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, sock.connect, destination)
-        sock.setblocking(False)
-        tune_socket(sock)
+        aborted = threading.Event()
+        closed_lock = threading.Lock()
+        sock_closed = False
 
-        self.reader, self.writer = await asyncio.open_connection(
-            sock=sock,
-            limit=self.STREAM_LIMIT,
+        def _close_sock_once() -> None:
+            nonlocal sock_closed
+            with closed_lock:
+                if sock_closed:
+                    return
+                sock_closed = True
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+        def _connect_blocking() -> None:
+            if aborted.is_set():
+                _close_sock_once()
+                return
+            try:
+                sock.connect(destination)
+            except BaseException:
+                _close_sock_once()
+                raise
+            if aborted.is_set():
+                _close_sock_once()
+
+        loop = asyncio.get_running_loop()
+        fut = loop.run_in_executor(None, _connect_blocking)
+        fut.add_done_callback(
+            lambda _done: _close_sock_once() if aborted.is_set() else None
         )
+        try:
+            await fut
+            if aborted.is_set():
+                _close_sock_once()
+                raise asyncio.CancelledError
+            sock.setblocking(False)
+            tune_socket(sock)
+
+            self.reader, self.writer = await asyncio.open_connection(
+                sock=sock,
+                limit=self.STREAM_LIMIT,
+            )
+        except BaseException:
+            aborted.set()
+            if fut.cancel() or fut.done():
+                _close_sock_once()
+            raise
 
     async def _connect_via_direct(self, destination: Tuple[str, int]) -> None:
         host, port = destination
@@ -200,6 +257,17 @@ class FastTCP(TCP):
             await asyncio.wait_for(self._connect(address), FAST_TCP_CONNECT_TIMEOUT)
         except asyncio.TimeoutError as exc:
             raise TimeoutError("Connection timed out") from exc
+
+    async def _write_locked(self, data: bytes) -> None:
+        """Write and drain ``data`` while ``self.lock`` is already held."""
+        if self.writer is None:
+            return
+        try:
+            self.writer.write(data)
+            await self.writer.drain()
+        except Exception as exc:
+            log.info("Send exception: %s %s", type(exc).__name__, exc)
+            raise OSError(exc) from exc
 
     async def recv(self, length: int = 0) -> Optional[bytes]:
         if self.reader is None or length <= 0:
@@ -270,14 +338,13 @@ class FastTCPAbridgedO(FastTCP):
         prefix = (
             bytes([length]) if length <= 126 else b"\x7f" + length.to_bytes(3, "little")
         )
-        loop = asyncio.get_running_loop()
-        payload = await loop.run_in_executor(
-            pyrogram.crypto_executor,
-            aes.ctr256_encrypt,
-            prefix + data,
-            *self.encrypt,
-        )
-        await super().send(payload)
+        # Encrypt and buffer into StreamWriter atomically under self.lock so
+        # concurrent sends or cancellations cannot desynchronize the CTR state.
+        async with self.lock:
+            if self.writer is None:
+                return
+            payload = aes.ctr256_encrypt(prefix + data, *self.encrypt)
+            await self._write_locked(payload)
 
     async def recv(self, length: int = 0) -> Optional[bytes]:
         header = await super().recv(1)
@@ -292,6 +359,8 @@ class FastTCPAbridgedO(FastTCP):
         data = await super().recv(int.from_bytes(header, "little") * 4)
         if data is None:
             return None
+        if len(data) < 4096:
+            return aes.ctr256_decrypt(data, *self.decrypt)
         loop = asyncio.get_running_loop()
         return await loop.run_in_executor(
             pyrogram.crypto_executor,
@@ -346,9 +415,13 @@ class FastTCPIntermediateO(FastTCP):
         await super().send(bytes(nonce))
 
     async def send(self, data: bytes, *_args: Any) -> None:
-        await super().send(
-            aes.ctr256_encrypt(struct.pack("<i", len(data)) + data, *self.encrypt)
-        )
+        async with self.lock:
+            if self.writer is None:
+                return
+            payload = aes.ctr256_encrypt(
+                struct.pack("<i", len(data)) + data, *self.encrypt
+            )
+            await self._write_locked(payload)
 
     async def recv(self, length: int = 0) -> Optional[bytes]:
         header = await super().recv(4)
@@ -358,7 +431,15 @@ class FastTCPIntermediateO(FastTCP):
         data = await super().recv(struct.unpack("<i", header)[0])
         if data is None:
             return None
-        return aes.ctr256_decrypt(data, *self.decrypt)
+        if len(data) < 4096:
+            return aes.ctr256_decrypt(data, *self.decrypt)
+        loop = asyncio.get_running_loop()
+        return await loop.run_in_executor(
+            pyrogram.crypto_executor,
+            aes.ctr256_decrypt,
+            data,
+            *self.decrypt,
+        )
 
 
 class FastTCPFull(FastTCP):
@@ -373,11 +454,14 @@ class FastTCPFull(FastTCP):
         self.seq_no = 0
 
     async def send(self, data: bytes, *_args: Any) -> None:
-        seq = int(self.seq_no or 0)
-        frame = struct.pack("<II", len(data) + 12, seq) + data
-        frame += struct.pack("<I", crc32(frame))
-        self.seq_no = seq + 1
-        await super().send(frame)
+        async with self.lock:
+            if self.writer is None:
+                return
+            seq = int(self.seq_no or 0)
+            frame = struct.pack("<II", len(data) + 12, seq) + data
+            frame += struct.pack("<I", crc32(frame))
+            self.seq_no = seq + 1
+            await self._write_locked(frame)
 
     async def recv(self, length: int = 0) -> Optional[bytes]:
         header = await super().recv(4)
@@ -615,6 +699,16 @@ def get_cached_dc_auth_key(
     return None
 
 
+def _ensure_private_db_file(db_path: str) -> None:
+    """Create ``db_path`` with mode 0600 before SQLite opens it (no 0644 window)."""
+    fd = os.open(db_path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    try:
+        os.chmod(db_path, 0o600)
+    except OSError:
+        pass
+
+
 def put_cached_dc_auth_key(
     client: Any,
     dc_id: int,
@@ -637,8 +731,10 @@ def put_cached_dc_auth_key(
             parent = os.path.dirname(os.path.abspath(db_path))
             if parent:
                 os.makedirs(parent, exist_ok=True)
+            _ensure_private_db_file(db_path)
             conn = sqlite3.connect(db_path, timeout=5.0)
             try:
+                conn.execute("PRAGMA journal_mode=MEMORY")
                 _ensure_dc_key_table(conn)
                 conn.execute(
                     "INSERT INTO dc_auth_keys("
@@ -657,10 +753,6 @@ def put_cached_dc_auth_key(
                 conn.commit()
             finally:
                 conn.close()
-            try:
-                os.chmod(db_path, 0o600)
-            except OSError:
-                pass
         except (OSError, sqlite3.Error):
             pass
 
@@ -679,6 +771,7 @@ def delete_cached_dc_auth_key(
         try:
             conn = sqlite3.connect(db_path, timeout=5.0)
             try:
+                conn.execute("PRAGMA journal_mode=MEMORY")
                 _ensure_dc_key_table(conn)
                 conn.execute(
                     "DELETE FROM dc_auth_keys WHERE dc_id=? AND test_mode=? AND is_cdn=?",
