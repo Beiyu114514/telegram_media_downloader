@@ -1090,11 +1090,17 @@ class AuditFixesRemainingMediumTestCase(unittest.TestCase):
                 False,
             ),
             (
-                {"Referer": "http://localhost/settings", "X-Requested-With": "XMLHttpRequest"},
+                {
+                    "Referer": "http://localhost/settings",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
                 True,
             ),
             (
-                {"Referer": "http://evil.example/x", "X-Requested-With": "XMLHttpRequest"},
+                {
+                    "Referer": "http://evil.example/x",
+                    "X-Requested-With": "XMLHttpRequest",
+                },
                 False,
             ),
             ({"Origin": "http://localhost"}, False),
@@ -1102,7 +1108,9 @@ class AuditFixesRemainingMediumTestCase(unittest.TestCase):
             ({}, False),
         ]
         for headers, expected in cases:
-            with app.test_request_context("/api/v1/control", method="POST", headers=headers):
+            with app.test_request_context(
+                "/api/v1/control", method="POST", headers=headers
+            ):
                 self.assertEqual(is_same_origin_request(), expected, headers)
 
     def test_login_rate_limit_exempts_loopback_and_bounds_ip_table(self):
@@ -1206,7 +1214,9 @@ class AuditFixesRemainingMediumTestCase(unittest.TestCase):
             return [SimpleNamespace(id=mid, empty=False) for mid in message_ids]
 
         client.get_messages = _get_messages
-        application = SimpleNamespace(download_filter="", add_download_task_fn=mock.AsyncMock())
+        application = SimpleNamespace(
+            download_filter="", add_download_task_fn=mock.AsyncMock()
+        )
         with mock.patch.object(
             task_hub, "_resolve_client_for_record", return_value=client
         ), mock.patch.object(
