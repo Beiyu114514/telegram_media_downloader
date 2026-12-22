@@ -92,7 +92,7 @@ def _run_coro_on_loop(
         except TimeoutError:
             future.cancel()
             raise
-    return asyncio.run(coro_factory())
+    raise RuntimeError("application event loop is unavailable")
 
 
 def _build_sync_spec(  # pylint: disable=too-many-locals
@@ -420,6 +420,7 @@ def jobs_collection():
             spec,
             add_download_fn=add_fn,
             forward_fn=forward_fn,
+            wait_for_downloads=True,
         ),
         loop,
     )
@@ -644,8 +645,8 @@ def subscription_run(sub_id: str):
         return _error("client_not_ready", "scheduler is not ready", 503)
     loop = getattr(application, "loop", None)
     if loop is not None and loop.is_running():
-        lock_getter = getattr(scheduler, "_get_lock", None)
-        if callable(lock_getter) and lock_getter(sub_id).locked():
+        is_running_fn = getattr(scheduler, "is_subscription_running", None)
+        if callable(is_running_fn) and is_running_fn(sub_id):
             return (
                 jsonify(
                     {"triggered": False, "already_running": True, "item": existing}
@@ -661,6 +662,8 @@ def subscription_run(sub_id: str):
             )
         )
         return jsonify({"triggered": True, "item": existing}), 202
+    if loop is not None:
+        return _error("not_ready", "application event loop is unavailable", 503)
     res = cast(dict[str, Any], asyncio.run(scheduler.run_subscription(sub_id)) or {})
     return jsonify(
         {

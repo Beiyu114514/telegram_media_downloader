@@ -143,6 +143,7 @@ class CloudDrive:
         proc = await asyncio.create_subprocess_exec(
             drive_config.rclone_path,
             "mkdir",
+            "--",
             target,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -256,11 +257,12 @@ class CloudDrive:
             proc = await asyncio.create_subprocess_exec(
                 drive_config.rclone_path,
                 "copy",
-                file_path,
-                remote_dir,
                 "--create-empty-src-dirs",
                 "--ignore-existing",
                 "--progress",
+                "--",
+                os.path.abspath(file_path),
+                remote_dir,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
             )

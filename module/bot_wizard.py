@@ -122,12 +122,16 @@ async def resolve_latest_range(
 
 async def handle_wizard_input(
     deps: WizardDeps, client: pyrogram.Client, message: pyrogram.types.Message
-):
-    """Consume plain text input when a user has an active wizard step."""
+) -> bool:
+    """Consume plain text input when a user has an active wizard step.
+
+    Returns ``True`` when the message was consumed by an active wizard step so
+    the dispatcher can stop propagation to downstream handlers.
+    """
     user_id = deps.user_target_id(message)
     state = deps.bot.get_user_state(user_id)
     if not state or not message.text or message.text.strip().startswith("/"):
-        return
+        return False
 
     text = message.text.strip()
     step = state.get("step")
@@ -143,7 +147,7 @@ async def handle_wizard_input(
                 parse_mode=pyrogram.enums.ParseMode.HTML,
                 reply_markup=bot_ui.cancel_kb(),
             )
-            return
+            return True
         deps.bot.download_filter = filter_str
         deps.bot.update_config()
         deps.bot.clear_user_state(user_id)
@@ -161,7 +165,7 @@ async def handle_wizard_input(
                 ]
             ),
         )
-        return
+        return True
 
     if step == "src":
         state["src"] = text
@@ -186,7 +190,8 @@ async def handle_wizard_input(
                 parse_mode=pyrogram.enums.ParseMode.HTML,
                 reply_markup=bot_ui.cancel_kb(),
             )
-    elif step == "dst":
+        return True
+    if step == "dst":
         state["dst"] = text
         if mode == "listen":
             state["step"] = "filter"
@@ -206,7 +211,8 @@ async def handle_wizard_input(
                 parse_mode=pyrogram.enums.ParseMode.HTML,
                 reply_markup=bot_ui.range_kb(),
             )
-    elif step == "range_custom":
+        return True
+    if step == "range_custom":
         parsed = bot_ui.parse_range_text(text)
         if not parsed:
             await client.send_message(
@@ -217,7 +223,7 @@ async def handle_wizard_input(
                 parse_mode=pyrogram.enums.ParseMode.HTML,
                 reply_markup=bot_ui.cancel_kb(),
             )
-            return
+            return True
         state["start"], state["end"] = parsed
         state["step"] = "filter"
         deps.bot.set_user_state(user_id, state)
@@ -227,7 +233,8 @@ async def handle_wizard_input(
             parse_mode=pyrogram.enums.ParseMode.HTML,
             reply_markup=bot_ui.wizard_filter_kb(),
         )
-    elif step == "filter_custom":
+        return True
+    if step == "filter_custom":
         filter_str = replace_date_time(text)
         ok, err = deps.bot._validation_filter.check_filter(filter_str)
         if not ok:
@@ -237,7 +244,7 @@ async def handle_wizard_input(
                 parse_mode=pyrogram.enums.ParseMode.HTML,
                 reply_markup=bot_ui.cancel_kb(),
             )
-            return
+            return True
         state["filter"] = filter_str
         state["step"] = "confirm"
         deps.bot.set_user_state(user_id, state)
@@ -245,6 +252,8 @@ async def handle_wizard_input(
             state, deps.bot.download_filter
         )
         await deps.edit_or_send(client, user_id, card_text, reply_markup=keyboard)
+        return True
+    return False
 
 
 async def handle_link_callback(
@@ -605,6 +614,22 @@ async def handle_stop_task(
                         )
                     ]
                 )
+        if task_type is TaskType.ListenForward:
+            for rule in deps.bot.get_listen_rules_snapshot():
+                rule_id = str(rule.get("sub_id") or rule.get("chat_id") or "")
+                if not rule_id:
+                    continue
+                label_title = bot_ui.clip_label(
+                    rule.get("chat_title") or rule.get("chat_id") or rule_id, 18
+                )
+                buttons.append(
+                    [
+                        InlineKeyboardButton(
+                            f"📡 {label_title} ({rule.get('forwarded_count', 0)})",
+                            callback_data=f"{query_handler} task listen:{rule_id}",
+                        )
+                    ]
+                )
 
         if buttons:
             buttons.insert(
@@ -664,4 +689,14 @@ async def handle_stop_task(
                 ]
             ),
         )
-        deps.bot.stop_task(task_id)
+        if task_id == "all":
+            deps.bot.stop_task("all", task_type=task_type)
+            if task_type is TaskType.ListenForward:
+                for rule in deps.bot.get_listen_rules_snapshot():
+                    deps.bot.stop_listen_rule(
+                        str(rule.get("sub_id") or rule.get("chat_id") or "")
+                    )
+        elif task_id.startswith("listen:"):
+            deps.bot.stop_listen_rule(task_id.split(":", 1)[1])
+        else:
+            deps.bot.stop_task(task_id, task_type=task_type)

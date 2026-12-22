@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
+import { computed, onActivated, onDeactivated, onMounted, reactive, ref, watch } from 'vue'
 import {
   CircleCheck,
   Download,
@@ -131,6 +131,13 @@ const form = reactive<ConfigValues>({
 })
 
 const filterText = ref('')
+const panelActive = ref(true)
+onActivated(() => {
+  panelActive.value = true
+})
+onDeactivated(() => {
+  panelActive.value = false
+})
 const replaceText = ref('')
 const adRegexText = ref('')
 const whitelistKeywordsText = ref('')
@@ -449,7 +456,7 @@ const validationErrors = computed<Record<string, string>>(() => {
     errors.dc_pool_size_cap = t('config.err_dc_pool_size_cap')
   }
   const pipeDepth = form.pipeline_depth ?? 4
-  if (!Number.isInteger(pipeDepth) || pipeDepth < 1 || pipeDepth > 16) {
+  if (!Number.isInteger(pipeDepth) || pipeDepth < 1 || pipeDepth > 32) {
     errors.pipeline_depth = t('config.err_pipeline_depth')
   }
   const floodBase = form.transport_flood_base_delay ?? 2
@@ -1296,7 +1303,7 @@ async function submit(): Promise<void> {
 
       <Transport429Section
         v-show="activeTab === 'transport'"
-        :active="activeTab === 'transport'"
+        :active="panelActive && activeTab === 'transport'"
         :dc-pool-size-cap="form.dc_pool_size_cap ?? 8"
         :pipeline-depth="form.pipeline_depth ?? 4"
         :transport-flood-base-delay="form.transport_flood_base_delay ?? 2"
@@ -1310,7 +1317,7 @@ async function submit(): Promise<void> {
 
       <LiveLogsSection
         v-show="activeTab === 'logs'"
-        :active="activeTab === 'logs'"
+        :active="panelActive && activeTab === 'logs'"
       />
 
       <ConfigSection

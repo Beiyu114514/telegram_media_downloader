@@ -26,7 +26,11 @@ export interface BotCounts {
 }
 
 export interface AdNoticeRule {
-  rule: string
+  rule_id?: string
+  category?: string
+  score?: number
+  evidence?: string
+  rule?: string
   weight?: number
   detail?: string
 }

@@ -552,10 +552,14 @@ def _run_coro_on_loop(application, coro):
     import asyncio  # pylint: disable=import-outside-toplevel
 
     loop = getattr(application, "loop", None)
-    if loop is not None and loop.is_running():
-        fut = asyncio.run_coroutine_threadsafe(coro, loop)
+    if loop is None or not loop.is_running():
+        raise RuntimeError("application event loop is unavailable")
+    fut = asyncio.run_coroutine_threadsafe(coro, loop)
+    try:
         return fut.result(timeout=20)
-    return asyncio.run(coro)
+    except TimeoutError:
+        fut.cancel()
+        raise
 
 
 def pause_download_task(task_key: str) -> Tuple[bool, str]:
@@ -708,8 +712,10 @@ def start_retry_all_failed_job(
     loop = getattr(application, "loop", None)
     if loop is not None and loop.is_running():
         asyncio.run_coroutine_threadsafe(_runner(), loop)
-    else:
+    elif loop is None:
         asyncio.run(_runner())
+    else:
+        raise RuntimeError("application event loop is unavailable")
     return get_retry_job_status(job_id) or job_state
 
 

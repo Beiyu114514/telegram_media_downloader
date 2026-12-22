@@ -525,16 +525,24 @@ def _check_ext_and_type(
         )
         if explicit_extra_type and not policy.include_exts:
             return None
+        native_media_types = (
+            "photo",
+            "video",
+            "audio",
+            "voice",
+            "video_note",
+            "animation",
+            "sticker",
+        )
+        if (
+            media_type in native_media_types
+            and allowed_types
+            and media_type in allowed_types
+            and not policy.include_exts
+        ):
+            return None
         if not ext:
-            if media_type in (
-                "photo",
-                "video",
-                "audio",
-                "voice",
-                "video_note",
-                "animation",
-                "sticker",
-            ):
+            if media_type in native_media_types:
                 if allowed_types and media_type in allowed_types:
                     return None
             return "ext_not_allowed"

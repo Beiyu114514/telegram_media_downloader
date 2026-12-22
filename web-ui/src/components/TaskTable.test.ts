@@ -42,7 +42,17 @@ const task: Task = {
   eta_seconds: 30,
   status: 'downloading',
   source: 'dm_forward',
-  ad_notice: { score: 8, rules: [{ rule: 'spam_link' }] },
+  ad_notice: {
+    score: 8,
+    rules: [
+      {
+        rule_id: 'tg_invite_link',
+        category: 'tg_promo',
+        score: 3,
+        evidence: 'https://t.me/+abc123',
+      },
+    ],
+  },
   started_at: 100,
   updated_at: 200,
 }

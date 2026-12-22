@@ -350,13 +350,17 @@ async def upload_telegram_chat(
 
                 orig_cap = str(raw_cap)
                 stripped = strip_ad_lines(
-                    orig_cap, ad_policy, app.replace_advertisement_list
+                    orig_cap,
+                    ad_policy,
+                    app.replace_advertisement_list,
+                    message=message,
                 )
                 if stripped != orig_cap:
                     msg_to_send = copy.copy(message)
                     msg_to_send.caption = cast(Any, stripped)
                     msg_to_send.caption_entities = cast(Any, None)
             uploaded = False
+            fwd_status: Optional[ForwardStatus] = None
             try:
                 fwd_status = await upload_telegram_chat_message(
                     client,
@@ -372,23 +376,31 @@ async def upload_telegram_chat(
                 )
             except Exception as e:
                 logger.exception(f"Upload file {file_name} error: {e}")
+                fwd_status = ForwardStatus.FailedForward
             finally:
-                if uploaded and file_name and app.after_upload_telegram_delete:
+                if (
+                    uploaded
+                    and file_name
+                    and app.after_upload_telegram_delete
+                    and not getattr(node, "keep_local_file", False)
+                ):
                     try:
                         os.remove(file_name)
                     except FileNotFoundError:
                         pass
+            return fwd_status
+    return None
 
-            # forward text
-            # FIXME: fix upload text
-            # if (
-            #     download_status is DownloadStatus.SkipDownload
-            #     and message.text
-            #     and bot
-            # ):
-            #     await upload_telegram_chat(
-            #         client, app, node.upload_telegram_chat_id, message, file_name
-            #     )
+    # forward text
+    # FIXME: fix upload text
+    # if (
+    #     download_status is DownloadStatus.SkipDownload
+    #     and message.text
+    #     and bot
+    # ):
+    #     await upload_telegram_chat(
+    #         client, app, node.upload_telegram_chat_id, message, file_name
+    #     )
 
 
 async def upload_telegram_chat_message(
@@ -580,6 +592,68 @@ async def _upload_signal_message(
                 ),
                 message_thread_id=node.topic_id,
             )
+    elif getattr(message, "audio", None):
+        audio_obj = message.audio
+        if node.reply_to_message:
+            await node.reply_to_message.reply_audio(
+                file_name,
+                caption=caption,
+                duration=getattr(audio_obj, "duration", 0) or 0,
+                performer=getattr(audio_obj, "performer", None),
+                title=getattr(audio_obj, "title", None),
+                message_thread_id=node.topic_id,
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+            )
+        else:
+            await upload_user.send_audio(
+                cast(Union[int, str], upload_telegram_chat_id),
+                cast(str, file_name),
+                caption=caption or "",
+                duration=getattr(audio_obj, "duration", 0) or 0,
+                performer=cast(Any, getattr(audio_obj, "performer", None)),
+                title=cast(Any, getattr(audio_obj, "title", None)),
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+                progress=update_upload_stat,
+                progress_args=(
+                    message.id,
+                    ui_file_name,
+                    time.time(),
+                    node,
+                    upload_user,
+                ),
+                message_thread_id=node.topic_id,
+            )
+    elif getattr(message, "animation", None):
+        anim_obj = message.animation
+        if node.reply_to_message:
+            await node.reply_to_message.reply_animation(
+                file_name,
+                caption=caption,
+                duration=getattr(anim_obj, "duration", 0) or 0,
+                width=getattr(anim_obj, "width", 0) or 0,
+                height=getattr(anim_obj, "height", 0) or 0,
+                message_thread_id=node.topic_id,
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+            )
+        else:
+            await upload_user.send_animation(
+                cast(Union[int, str], upload_telegram_chat_id),
+                cast(str, file_name),
+                caption=caption or "",
+                duration=getattr(anim_obj, "duration", 0) or 0,
+                width=getattr(anim_obj, "width", 0) or 0,
+                height=getattr(anim_obj, "height", 0) or 0,
+                parse_mode=pyrogram.enums.ParseMode.HTML,
+                progress=update_upload_stat,
+                progress_args=(
+                    message.id,
+                    ui_file_name,
+                    time.time(),
+                    node,
+                    upload_user,
+                ),
+                message_thread_id=node.topic_id,
+            )
     elif message.text:
         if node.reply_to_message:
             await node.reply_to_message.reply(
@@ -594,6 +668,9 @@ async def _upload_signal_message(
                 message_thread_id=node.topic_id,
                 parse_mode=enums.ParseMode.HTML if text is not None else None,
             )
+    else:
+        return False
+    return True
 
 
 def truncate_caption(
@@ -858,15 +935,17 @@ async def _upload_telegram_chat_message(
                         node.upload_telegram_chat_id,
                         new_text,
                         parse_mode=enums.ParseMode.HTML,
+                        message_thread_id=node.topic_id,
                     )
                 else:
                     await message.copy(
                         cast(Union[int, str], node.upload_telegram_chat_id),
                         caption=caption,
                         parse_mode=enums.ParseMode.HTML,
+                        message_thread_id=node.topic_id,
                     )
         else:
-            await _upload_signal_message(
+            sent = await _upload_signal_message(
                 client,
                 cast(pyrogram.Client, upload_user),
                 app,
@@ -877,6 +956,8 @@ async def _upload_telegram_chat_message(
                 caption,
                 new_text,
             )
+            if sent is False:
+                return ForwardStatus.SkipForward
         return ForwardStatus.SuccessForward
 
     return await forward_multi_media(
@@ -909,26 +990,46 @@ async def forward_multi_media(
         media_obj.media = media.file_id
 
     need_fetch = False
+    fetch_event: Optional[asyncio.Event] = None
+    wait_event: Optional[asyncio.Event] = None
+    fetch_events = getattr(node, "_media_group_fetch_events", None)
+    if not isinstance(fetch_events, dict):
+        fetch_events = {}
+        setattr(node, "_media_group_fetch_events", fetch_events)
+
     async with node.media_group_ids_lock:
         if not node.media_group_ids.get(message.media_group_id):
-            node.media_group_ids[message.media_group_id] = {}
-            need_fetch = True
+            existing_event = fetch_events.get(message.media_group_id)
+            if existing_event is not None:
+                wait_event = existing_event
+            else:
+                fetch_event = asyncio.Event()
+                fetch_events[message.media_group_id] = fetch_event
+                need_fetch = True
 
     if need_fetch:
-        media_group = await get_media_group_with_retry(
-            client, node.chat_id, message.id, 5
-        )
-        if not media_group:
-            logger.error("Get Media Group Error! message id: {}", message.id)
+        try:
+            media_group = await get_media_group_with_retry(
+                client, node.chat_id, message.id, 5
+            )
+            if not media_group:
+                logger.error("Get Media Group Error! message id: {}", message.id)
+                async with node.media_group_ids_lock:
+                    node.media_group_ids.pop(message.media_group_id, None)
+                return ForwardStatus.FailedForward
             async with node.media_group_ids_lock:
-                node.media_group_ids.pop(message.media_group_id, None)
-            return ForwardStatus.FailedForward
-        async with node.media_group_ids_lock:
-            group_map = node.media_group_ids.setdefault(message.media_group_id, {})
-            if not group_map:
-                for it in media_group:
-                    group_map[it.id] = None
-                    node.upload_status[it.id] = None
+                group_map = node.media_group_ids.setdefault(message.media_group_id, {})
+                if not group_map:
+                    for it in media_group:
+                        group_map[it.id] = None
+                        node.upload_status.setdefault(it.id, UploadStatus.Uploading)
+        finally:
+            async with node.media_group_ids_lock:
+                fetch_events.pop(message.media_group_id, None)
+            if fetch_event is not None:
+                fetch_event.set()
+    elif wait_event is not None:
+        await wait_event.wait()
 
     need_upload = False
     async with node.media_group_ids_lock:
@@ -1022,11 +1123,16 @@ async def proc_cache_forward(
             download_status = node.download_status.get(key, DownloadStatus.Downloading)
             upload_status = node.upload_status.get(key, UploadStatus.Uploading)
 
-            # Skip if download is not needed or failed
-            if node.skip_msg_id(key) or download_status in {
-                DownloadStatus.SkipDownload,
-                DownloadStatus.FailedDownload,
-            }:
+            # Skip if download is not needed or failed, or upload was skipped
+            if (
+                node.skip_msg_id(key)
+                or download_status
+                in {
+                    DownloadStatus.SkipDownload,
+                    DownloadStatus.FailedDownload,
+                }
+                or upload_status == UploadStatus.SkipUpload
+            ):
                 continue
 
             # Return if any media is still downloading or uploading
@@ -1035,8 +1141,8 @@ async def proc_cache_forward(
                     check_download_status
                     and download_status == DownloadStatus.Downloading
                 )
+                or upload_status is None
                 or upload_status == UploadStatus.Uploading
-                or upload_status == UploadStatus.SkipUpload
             ):
                 return ForwardStatus.CacheForward
 
@@ -1057,8 +1163,15 @@ async def proc_cache_forward(
                         item.entities = None
 
         node.media_group_ids.pop(message.media_group_id)
+        removed_group = media_group
 
     forward_status = ForwardStatus.SuccessForward
+
+    async def _restore_group() -> None:
+        if removed_group is None:
+            return
+        async with node.media_group_ids_lock:
+            node.media_group_ids.setdefault(message.media_group_id, removed_group)
 
     reply_to_message_id = None
     message_thread_id = node.topic_id
@@ -1073,13 +1186,41 @@ async def proc_cache_forward(
     if not multi_media:
         return ForwardStatus.SkipForward
 
-    if not await send_media_group_v2(
-        client,
-        upload_telegram_chat_id,  # type: ignore
-        multi_media,
-        message_thread_id=message_thread_id,
-        reply_to_message_id=reply_to_message_id,
-    ):
+    sent = False
+    for attempt in range(2):
+        try:
+            sent = bool(
+                await send_media_group_v2(
+                    client,
+                    upload_telegram_chat_id,  # type: ignore
+                    multi_media,
+                    message_thread_id=message_thread_id,
+                    reply_to_message_id=reply_to_message_id,
+                )
+            )
+            break
+        except (
+            pyrogram.errors.FloodWait,
+            pyrogram.errors.FloodPremiumWait,
+        ) as wait_err:
+            wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
+            record_flood_wait(wait_val)
+            logger.warning(
+                f"Cache forward FloodWait {wait_val}s for group "
+                f"{message.media_group_id}"
+            )
+            if attempt > 0 or not await wait_for_cooldown(
+                node, sleep_func=sleep_with_stop
+            ):
+                await _restore_group()
+                node.stat_forward(ForwardStatus.FailedForward, len(multi_media))
+                return ForwardStatus.FailedForward
+        except BaseException:
+            await _restore_group()
+            raise
+
+    if not sent:
+        await _restore_group()
         forward_status = ForwardStatus.FailedForward
 
     node.stat_forward(forward_status, len(multi_media))
@@ -1138,7 +1279,11 @@ async def report_bot_download_status(
         return
     node.stat(download_status)
     node.total_download_byte += download_size
-    await report_bot_status(client, node)
+    await report_bot_status(
+        client,
+        node,
+        immediate_reply=download_status is not DownloadStatus.Downloading,
+    )
 
 
 async def report_bot_forward_status(
@@ -1158,7 +1303,11 @@ async def report_bot_forward_status(
         None
     """
     node.stat_forward(status)
-    await report_bot_status(client, node)
+    await report_bot_status(
+        client,
+        node,
+        immediate_reply=status is not ForwardStatus.Forwarding,
+    )
 
 
 async def report_bot_status(

@@ -26,6 +26,7 @@ let copiedTimer: ReturnType<typeof setTimeout> | null = null
 const isActive = computed(
   () =>
     selectedTask.value?.status === 'downloading' ||
+    selectedTask.value?.status === 'pending' ||
     selectedTask.value?.status === 'paused',
 )
 
@@ -135,7 +136,7 @@ onBeforeUnmount(() => {
             :key="idx"
             class="font-mono"
           >
-            {{ rule.rule }}<span v-if="rule.detail">: {{ rule.detail }}</span>
+            {{ rule.rule_id || rule.rule }}<span v-if="rule.score != null"> (+{{ rule.score }})</span><span v-if="rule.evidence || rule.detail">: {{ rule.evidence || rule.detail }}</span>
           </div>
         </AlertDescription>
       </Alert>
@@ -246,7 +247,7 @@ onBeforeUnmount(() => {
 
         <div class="flex items-center gap-2">
           <Button
-            v-if="selectedTask.status === 'downloading'"
+            v-if="selectedTask.status === 'downloading' || selectedTask.status === 'pending'"
             variant="outline"
             size="sm"
             type="button"

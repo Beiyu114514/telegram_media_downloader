@@ -14,3 +14,4 @@ flask-login==0.6.3
 waitress==3.0.2
 requests==2.34.2
 croniter==8.0.1
+tzdata>=2025.1; sys_platform == "win32"

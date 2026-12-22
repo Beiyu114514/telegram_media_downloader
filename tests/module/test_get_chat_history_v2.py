@@ -104,19 +104,20 @@ class GetChatHistoryTestCase(unittest.TestCase):
             result = asyncio.run(_collect(get_chat_history_v2(client, 123, limit=3)))
         self.assertEqual([m.id for m in result], [10, 9, 8])
 
-    def test_get_chat_history_empty_chunk_uses_fallback(self):
+    def test_get_chat_history_empty_chunk_stops_instead_of_looping(self):
         client = _Client(fallback_messages=[_Message(5), _Message(4)])
         with mock.patch(
             "module.get_chat_history_v2.get_chunk_v2",
-            new=mock.AsyncMock(return_value=[]),
-        ), mock.patch(
+            new=mock.AsyncMock(side_effect=[[_Message(5), _Message(4)], []]),
+        ) as chunk_mock, mock.patch(
             "module.get_chat_history_v2.wait_for_cooldown",
             new=mock.AsyncMock(return_value=True),
         ):
             result = asyncio.run(
-                _collect(get_chat_history_v2(client, 123, limit=2, offset_id=1))
+                _collect(get_chat_history_v2(client, 123, limit=10, reverse=False))
             )
         self.assertEqual([m.id for m in result], [5, 4])
+        self.assertEqual(chunk_mock.await_count, 2)
 
     def test_get_chat_history_empty_fallback_returns_none(self):
         client = _Client()

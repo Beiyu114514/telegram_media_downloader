@@ -453,22 +453,10 @@ async def download_media_resumable(
             ),
         )
 
-    file_id_obj = FileId.decode(str(media_obj.file_id))
     last_flush_notify = time.monotonic()
     is_small_fast_path = (
         expected_size <= SMALL_FILE_FAST_PATH_BYTES and bytes_written == 0
     )
-
-    if callable(on_chunk_flushed) and not is_small_fast_path:
-        await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
-    if callable(progress_cb):
-        await _invoke_callback(
-            progress_cb,
-            min(bytes_written, expected_size),
-            expected_size,
-            *progress_args,
-        )
-
     enable_fast_pool = (
         isinstance(client, pyrogram.Client)
         if use_fast_pool is None
@@ -489,7 +477,7 @@ async def download_media_resumable(
     ) -> Optional[ResumeOutcome]:
         nonlocal bytes_written, last_flush_notify
         assert bitmap is not None
-        next_idx = start_chunk
+        seq_bytes = start_chunk * CHUNK_SIZE
         async for chunk in chunk_iter:
             if callable(should_cancel) and should_cancel():
                 out_file.flush()
@@ -507,10 +495,24 @@ async def download_media_resumable(
                 )
             if not chunk:
                 continue
+            if seq_bytes + len(chunk) > expected_size:
+                out_file.flush()
+                return ResumeOutcome(
+                    status=ResumableDownloadResult.TRUNCATED,
+                    path=part_path,
+                    bytes_written=bytes_written,
+                    error=(
+                        f"sequential stream exceeded expected size "
+                        f"({seq_bytes + len(chunk)} > {expected_size} bytes)"
+                    ),
+                )
             await loop.run_in_executor(None, _write_chunk_sync, out_file, chunk)
-            bitmap.mark(next_idx)
-            next_idx += 1
-            bytes_written = bitmap.total_done_bytes()
+            seq_bytes += len(chunk)
+            if seq_bytes == expected_size:
+                bitmap.mark_prefix(bitmap.total_chunks)
+            else:
+                bitmap.mark_prefix(seq_bytes // CHUNK_SIZE)
+            bytes_written = seq_bytes
             disk_reservations.global_disk_reservations.commit(
                 res_id, max(0, expected_size - bytes_written)
             )
@@ -574,6 +576,8 @@ async def download_media_resumable(
         )
         producer_error: list[Optional[BaseException]] = [None]
         checkpoint_task: Optional[asyncio.Task[Any]] = None
+        producer_cancelled = False
+        consumer_exited = False
 
         async def _wait_checkpoint() -> None:
             nonlocal checkpoint_task
@@ -599,22 +603,26 @@ async def download_media_resumable(
             )
 
         async def _produce_chunks() -> None:
+            nonlocal producer_cancelled
             try:
                 async for item in chunk_iter:
-                    if (callable(should_cancel) and should_cancel()) or (
-                        callable(should_pause) and should_pause()
+                    if consumer_exited or (
+                        (callable(should_cancel) and should_cancel())
+                        or (callable(should_pause) and should_pause())
                     ):
                         break
                     await write_queue.put(item)
             except asyncio.CancelledError:
+                producer_cancelled = True
                 raise
             except BaseException as exc:  # pylint: disable=broad-except
                 producer_error[0] = exc
             finally:
-                try:
-                    await write_queue.put(None)
-                except asyncio.CancelledError:
-                    pass
+                if not producer_cancelled and not consumer_exited:
+                    try:
+                        await write_queue.put(None)
+                    except asyncio.CancelledError:
+                        pass
 
         producer_task = loop.create_task(_produce_chunks())
         try:
@@ -641,6 +649,23 @@ async def download_media_resumable(
                     )
                 if not chunk:
                     continue
+                expected_chunk_len = bitmap.chunk_size_at(idx)
+                if expected_chunk_len <= 0 or len(chunk) != expected_chunk_len:
+                    await _wait_checkpoint()
+                    await _persist_bitmap()
+                    if callable(on_chunk_flushed):
+                        await _invoke_callback(
+                            on_chunk_flushed, part_path, bytes_written
+                        )
+                    return ResumeOutcome(
+                        status=ResumableDownloadResult.TRUNCATED,
+                        path=part_path,
+                        bytes_written=bytes_written,
+                        error=(
+                            f"chunk {idx} length mismatch "
+                            f"({len(chunk)} != {expected_chunk_len} bytes)"
+                        ),
+                    )
                 await loop.run_in_executor(
                     None, _pwrite_all, raw_fd, chunk, idx * CHUNK_SIZE, fd_lock
                 )
@@ -722,8 +747,14 @@ async def download_media_resumable(
                 raise err
             return None
         finally:
+            consumer_exited = True
             if not producer_task.done():
                 producer_task.cancel()
+            while not write_queue.empty():
+                try:
+                    write_queue.get_nowait()
+                except asyncio.QueueEmpty:
+                    break
             await asyncio.gather(producer_task, return_exceptions=True)
             await _wait_checkpoint()
 
@@ -736,6 +767,17 @@ async def download_media_resumable(
                 pass
 
     try:
+        file_id_obj = FileId.decode(str(media_obj.file_id))
+        if callable(on_chunk_flushed) and not is_small_fast_path:
+            await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
+        if callable(progress_cb):
+            await _invoke_callback(
+                progress_cb,
+                min(bytes_written, expected_size),
+                expected_size,
+                *progress_args,
+            )
+
         fallback_needed = not enable_fast_pool
         if enable_fast_pool and is_small_fast_path:
             # Small single-chunk fast path: fetch into RAM, write & rename once
@@ -821,6 +863,10 @@ async def download_media_resumable(
                     bytes_written=written_size,
                 )
         elif enable_fast_pool:
+            # Persist initial bitmap BEFORE any positional pwrite so an abrupt
+            # crash/FloodWait/cancel before the first 2s checkpoint never leaves
+            # a sparse .resume.part without a .bitmap sidecar.
+            await _persist_bitmap()
             flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
             raw_fd = await loop.run_in_executor(None, os.open, part_path, flags, 0o644)
             fast_gen = fast_download.iter_file_chunks_unordered(
@@ -849,11 +895,21 @@ async def download_media_resumable(
                 await loop.run_in_executor(None, os.close, raw_fd)
                 if callable(should_cancel) and should_cancel():
                     remove_resume_part(part_path)
+                elif not bitmap.is_complete():
+                    try:
+                        await _persist_bitmap()
+                    except Exception:
+                        pass
 
         if fallback_needed and not bitmap.is_complete():
             resume_chunk = bitmap.contiguous_prefix()
             start_chunk = resume_chunk
             aligned_bytes = resume_chunk * CHUNK_SIZE
+            if os.path.exists(bmap_path):
+                try:
+                    os.remove(bmap_path)
+                except OSError:
+                    pass
             mode = "r+b" if os.path.exists(part_path) and aligned_bytes > 0 else "wb"
             with open(part_path, mode) as out_file:
                 if aligned_bytes > 0:

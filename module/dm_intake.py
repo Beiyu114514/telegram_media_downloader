@@ -17,6 +17,7 @@ import html
 import secrets
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from typing import Any, Optional, cast
 
@@ -42,6 +43,18 @@ ALBUM_MAX_WAIT_SECONDS = 2.5
 FORCE_CACHE_TTL_SECONDS = 3600.0
 MAX_FORCE_CACHE = 256
 GROUP_FINISHED_TTL_SECONDS = 3600.0
+_FLOOD_ERRORS = (
+    pyrogram.errors.FloodWait,
+    pyrogram.errors.FloodPremiumWait,
+)
+_PERMANENT_ORIGIN_ERRORS = (
+    pyrogram.errors.ChannelPrivate,
+    pyrogram.errors.ChatForbidden,
+    pyrogram.errors.PeerIdInvalid,
+    pyrogram.errors.ChatAdminRequired,
+    pyrogram.errors.UserNotParticipant,
+    pyrogram.errors.UsernameNotOccupied,
+)
 MAX_GROUPS = 256
 
 
@@ -120,11 +133,22 @@ async def _resolve_user_origin_sources(  # pylint: disable=too-many-locals
         fetch_arg: Any = ids_to_fetch[0] if len(ids_to_fetch) == 1 else ids_to_fetch
         try:
             fetched = await user_client.get_messages(origin_chat_id, fetch_arg)
+        except _FLOOD_ERRORS as exc:
+            wait_val = max(int(getattr(exc, "value", 60) or 60), 1)
+            if acc_id:
+                account_pool.global_account_pool.mark_flood_wait(acc_id, wait_val)
+            logger.warning(
+                f"DM origin route FloodWait {wait_val}s for chat {origin_chat_id}; "
+                "falling back to bot for this batch"
+            )
+            continue
         except Exception as exc:
             logger.debug(
                 f"DM origin route fallback to bot for chat {origin_chat_id}: {exc}"
             )
-            if acc_id:
+            # Only permanent permission/peer failures should poison the account
+            # route; timeouts and transient network errors must not.
+            if acc_id and isinstance(exc, _PERMANENT_ORIGIN_ERRORS):
                 account_pool.global_account_pool.record_source_access(
                     acc_id, origin_chat_id, account_pool.ACCESS_DENIED
                 )
@@ -205,6 +229,7 @@ def _render_album_card(  # pylint: disable=too-many-locals
     skipped_dups: int = 0,
     ad_notice: Optional[dict[str, Any]] = None,
     paused: bool = False,
+    group_token: Optional[str] = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Render one consolidated status card for a single DM file or album."""
     dl_map = (
@@ -270,24 +295,29 @@ def _render_album_card(  # pylint: disable=too-many-locals
         lines.append("")
         lines.extend(item_lines)
 
-    group_token = node.media_group_id or f"{node.chat_id}:{msg_ids[0]}"
+    resolved_token = group_token or (
+        f"{node.media_group_id}:{msg_ids[0]}"[:48]
+        if node.media_group_id
+        else f"{node.chat_id}:{msg_ids[0]}"
+    )
     buttons: list[list[InlineKeyboardButton]] = []
     if finished < total:
         toggle_btn = (
             InlineKeyboardButton(
                 f"▶️ {_t('Global Resume')}",
-                callback_data=f"dm:resume:{group_token}"[:64],
+                callback_data=f"dm:resume:{resolved_token}"[:64],
             )
             if all_paused
             else InlineKeyboardButton(
-                f"⏸ {_t('Pause')}", callback_data=f"dm:pause:{group_token}"[:64]
+                f"⏸ {_t('Pause')}", callback_data=f"dm:pause:{resolved_token}"[:64]
             )
         )
         buttons.append(
             [
                 toggle_btn,
                 InlineKeyboardButton(
-                    f"✖️ {_t('Cancel')}", callback_data=f"dm:cancel:{group_token}"[:64]
+                    f"✖️ {_t('Cancel')}",
+                    callback_data=f"dm:cancel:{resolved_token}"[:64],
                 ),
             ]
         )
@@ -296,7 +326,7 @@ def _render_album_card(  # pylint: disable=too-many-locals
             [
                 InlineKeyboardButton(
                     f"🔁 {_t('Retry Failed')}",
-                    callback_data=f"dm:retry:{group_token}"[:64],
+                    callback_data=f"dm:retry:{resolved_token}"[:64],
                 )
             ]
         )
@@ -310,14 +340,133 @@ def _render_album_card(  # pylint: disable=too-many-locals
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
+_LIVE_MANAGERS: "weakref.WeakSet[DMIntakeManager]" = weakref.WeakSet()
+_MANAGERS_LOCK = threading.Lock()
+
+
+async def resolve_origin_source_for_node(
+    application: Any,
+    bot_client: Any,
+    message: Any,
+    node: TaskNode,
+) -> dict[int, tuple[Any, Any]]:
+    """Resolve the User-client origin message for a resumed/retried DM task."""
+    user_client = getattr(application, "telegram_client", None)
+    if (
+        user_client is None
+        or user_client is bot_client
+        or not callable(getattr(user_client, "get_messages", None))
+    ):
+        return {}
+    origin_chat_id = getattr(node, "origin_chat_id", None)
+    origin_msg_id = getattr(node, "origin_message_id", None)
+    if origin_chat_id is None:
+        origin_chat_id = getattr(
+            getattr(message, "forward_from_chat", None), "id", None
+        )
+    if origin_msg_id is None:
+        origin_msg_id = getattr(message, "forward_from_message_id", None)
+    if origin_chat_id is None or not isinstance(origin_msg_id, int):
+        return {}
+    expected_uid = dedup.extract_file_unique_id(message)
+    if not expected_uid:
+        return {}
+    try:
+        origin_msg = await user_client.get_messages(origin_chat_id, origin_msg_id)
+    except Exception as exc:
+        logger.debug(
+            f"DM resume origin route fallback to bot for chat {origin_chat_id}: {exc}"
+        )
+        return {}
+    if origin_msg is None or getattr(origin_msg, "empty", False):
+        return {}
+    origin_uid = dedup.extract_file_unique_id(origin_msg)
+    if origin_uid and origin_uid == expected_uid:
+        return {int(getattr(message, "id", 0) or 0): (user_client, origin_msg)}
+    return {}
+
+
+def attach_resumed_card_callback(
+    new_node: TaskNode, chat_id: Any, message_id: int
+) -> bool:
+    """Attach the active DM status-card refresher to a resumed/retried TaskNode."""
+    with _MANAGERS_LOCK:
+        managers = list(_LIVE_MANAGERS)
+    for mgr in managers:
+        if mgr.bind_resumed_node(new_node, chat_id, message_id):
+            return True
+    return False
+
+
 class DMIntakeManager:
     """Aggregates private DM forwarded media/albums and dispatches unified tasks."""
 
     def __init__(self) -> None:
         self._lock = threading.RLock()
         self._pending: dict[tuple[Any, str], dict[str, Any]] = {}
+        self._flush_tasks: set[asyncio.Task[Any]] = set()
         self._force_cache: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._groups: OrderedDict[str, dict[str, Any]] = OrderedDict()
+        with _MANAGERS_LOCK:
+            _LIVE_MANAGERS.add(self)
+
+    def cancel_pending(self) -> None:
+        """Cancel pending album debounce timers and active flush tasks on shutdown."""
+        with self._lock:
+            buckets = list(self._pending.values())
+            self._pending.clear()
+            tasks = list(self._flush_tasks)
+        for bucket in buckets:
+            handle = bucket.get("handle")
+            if handle is not None:
+                try:
+                    handle.cancel()
+                except Exception:
+                    pass
+        for task in tasks:
+            if not task.done():
+                task.cancel()
+
+    def bind_resumed_node(
+        self, new_node: TaskNode, chat_id: Any, message_id: int
+    ) -> bool:
+        """Mirror resumed/retried task progress back onto the active DM status card."""
+        mid = int(message_id)
+        mgid = str(getattr(new_node, "media_group_id", "") or "")
+        single_token = f"{chat_id}:{mid}"
+        with self._lock:
+            group = (self._groups.get(mgid) if mgid else None) or self._groups.get(
+                single_token
+            )
+            if group is None:
+                for candidate in self._groups.values():
+                    cand_node = candidate.get("node")
+                    if (
+                        cand_node is not None
+                        and str(getattr(cand_node, "chat_id", "")) == str(chat_id)
+                        and mid in (candidate.get("msg_ids") or ())
+                    ):
+                        group = candidate
+                        break
+        if group is None:
+            return False
+
+        group_node: TaskNode = group["node"]
+        group["paused"] = False
+        group["finished_at"] = None
+        group_node.download_status[mid] = DownloadStatus.Downloading
+        base_cb = getattr(group_node, "album_card_callback", None)
+        if not callable(base_cb):
+            return False
+
+        async def _mirrored_refresh(force: bool = False) -> None:
+            if mid in new_node.download_status:
+                group_node.download_status[mid] = new_node.download_status[mid]
+            await base_cb(force=force)
+
+        new_node.reply_message_id = group_node.reply_message_id
+        new_node.album_card_callback = _mirrored_refresh
+        return True
 
     def _is_group_finished(self, group: dict[str, Any]) -> bool:
         """Return True when every message in a tracked group reached a terminal state."""
@@ -384,7 +533,11 @@ class DMIntakeManager:
         ad_notice: Optional[dict[str, Any]] = None,
     ) -> str:
         """Track a DM group/single-file card and bind its throttled refresher."""
-        group_token = node.media_group_id or f"{node.chat_id}:{msg_ids[0]}"
+        group_token = (
+            f"{node.media_group_id}:{msg_ids[0]}"[:48]
+            if node.media_group_id
+            else f"{node.chat_id}:{msg_ids[0]}"
+        )
         group_state: dict[str, Any] = {
             "node": node,
             "msg_ids": msg_ids,
@@ -408,6 +561,9 @@ class DMIntakeManager:
             if self._is_group_finished(group_state):
                 if group_state["finished_at"] is None:
                     group_state["finished_at"] = now
+                remove_node_fn = getattr(bot_inst, "remove_task_node", None)
+                if callable(remove_node_fn) and getattr(node, "task_id", None):
+                    remove_node_fn(node.task_id)
             else:
                 group_state["finished_at"] = None
             with self._lock:
@@ -421,6 +577,7 @@ class DMIntakeManager:
                 skipped_dups=skipped_dups,
                 ad_notice=ad_notice,
                 paused=bool(group_state["paused"]),
+                group_token=group_token,
             )
             try:
                 await bot_inst.bot.edit_message_text(
@@ -474,16 +631,53 @@ class DMIntakeManager:
         self, chat_id: Any, media_group_id: str, message_id: int
     ) -> Optional[Any]:
         """Look up the existing consolidated card refresher for a DM item."""
-        token = media_group_id or f"{chat_id}:{message_id}"
+        mid = int(message_id)
+        candidates = (
+            [f"{media_group_id}:{mid}"[:48], media_group_id] if media_group_id else []
+        )
+        candidates.append(f"{chat_id}:{mid}")
         with self._lock:
             self._prune_groups_locked()
-            group = self._groups.get(token)
-            if group is not None:
-                self._groups.move_to_end(token)
+            group = None
+            for tok in candidates:
+                if tok in self._groups:
+                    group = self._groups[tok]
+                    self._groups.move_to_end(tok)
+                    break
+            if group is None:
+                for tok, candidate in self._groups.items():
+                    cand_node = candidate.get("node")
+                    if (
+                        cand_node is not None
+                        and str(getattr(cand_node, "chat_id", "")) == str(chat_id)
+                        and mid in (candidate.get("msg_ids") or ())
+                    ):
+                        group = candidate
+                        self._groups.move_to_end(tok)
+                        break
         if not group:
             return None
         node = group.get("node")
         return getattr(node, "album_card_callback", None)
+
+    def _schedule_flush_task(
+        self, loop: asyncio.AbstractEventLoop, key: tuple[Any, str]
+    ) -> None:
+        """Spawn a strongly-referenced album flush task and log any errors."""
+        task = loop.create_task(self._flush_bucket(key))
+        with self._lock:
+            self._flush_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            with self._lock:
+                self._flush_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning(f"DM album flush failed for {key}: {exc}")
+
+        task.add_done_callback(_on_done)
 
     async def enqueue(
         self,
@@ -521,7 +715,9 @@ class DMIntakeManager:
             )
             bucket["handle"] = loop.call_later(
                 delay,
-                lambda: asyncio.ensure_future(self._flush_bucket(key)),
+                self._schedule_flush_task,
+                loop,
+                key,
             )
 
     async def _flush_bucket(self, key: tuple[Any, str]) -> None:
@@ -781,13 +977,24 @@ class DMIntakeManager:
                 task_hub.pause_task(f"{node.chat_id}:{mid}", paused_by="task")
         elif action == "resume":
             group["paused"] = False
+            group["finished_at"] = None
             for mid in msg_ids:
+                if node.download_status.get(mid) is DownloadStatus.Paused:
+                    node.download_status[mid] = DownloadStatus.Downloading
                 await task_hub.resume_task(f"{node.chat_id}:{mid}", bot_inst.app)
         elif action == "cancel":
             node.stop_transmission()
             for mid in msg_ids:
                 task_hub.cancel_task(f"{node.chat_id}:{mid}")
+            remove_node_fn = getattr(bot_inst, "remove_task_node", None)
+            if callable(remove_node_fn) and getattr(node, "task_id", None):
+                remove_node_fn(node.task_id)
         elif action == "retry":
+            group["paused"] = False
+            group["finished_at"] = None
+            for mid in msg_ids:
+                if node.download_status.get(mid) is DownloadStatus.FailedDownload:
+                    node.download_status[mid] = DownloadStatus.Downloading
             if node.media_group_id:
                 await task_hub.retry_all_failed(
                     bot_inst.app,

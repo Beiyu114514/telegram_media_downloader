@@ -185,6 +185,25 @@ class AdaptivePipelineController:  # pylint: disable=too-many-instance-attribute
             1, min(cap, max(1, int(remaining_chunks)), max(int(max_transmissions), 2))
         )
 
+    def set_base_depth(self, base_depth: int) -> int:
+        """Hot-update the base depth without faking an AIMD backoff.
+
+        Raises ``_current_depth`` with the base when the controller is healthy,
+        and clamps it when the base is lowered or a backoff is in progress.
+        """
+        with self._lock:
+            old_base = self.base_depth
+            new_base = max(1, min(int(base_depth), MAX_PIPELINE_DEPTH))
+            backing_off = self._current_depth < old_base
+            self.base_depth = new_base
+            self.min_depth = max(1, min(self.min_depth, new_base))
+            if new_base < self._current_depth:
+                self._current_depth = new_base
+                self._recovery_reads = 0
+            elif not backing_off:
+                self._current_depth = new_base
+            return self._current_depth
+
     def on_flood_wait(self, seconds: float = 0.0) -> int:
         """Immediately halve pipeline depth on an authoritative FloodWait."""
         del seconds
@@ -254,7 +273,7 @@ def get_aimd_controller(
             ctrl = AdaptivePipelineController(base_depth=safe_base)
             _client_aimd[client] = ctrl
         elif ctrl.base_depth != safe_base:
-            ctrl.base_depth = safe_base
+            ctrl.set_base_depth(safe_base)
         return ctrl
 
 
@@ -295,7 +314,7 @@ def set_transport_config(
                 1, min(int(pipeline_depth), MAX_PIPELINE_DEPTH)
             )
             for ctrl in list(_client_aimd.values()):
-                ctrl.base_depth = _runtime_pipeline_depth
+                ctrl.set_base_depth(_runtime_pipeline_depth)
         if transport_flood_base_delay is not None:
             _runtime_transport_base_delay = max(
                 1.0, min(float(transport_flood_base_delay), 60.0)
@@ -835,12 +854,14 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         except asyncio.TimeoutError:
             return bool(getattr(self, "_closing", False))
 
-    def _wake_pending_results(self) -> None:
+    def _wake_pending_results(self, error: Optional[BaseException] = None) -> None:
         """Unblock all in-flight ``send()`` waiters when transport drops."""
         results = getattr(self, "results", None)
         if not isinstance(results, dict):
             return
         for result in list(results.values()):
+            if error is not None and getattr(result, "value", None) is None:
+                result.value = error
             event = getattr(result, "event", None)
             if event is not None and hasattr(event, "set"):
                 event.set()
@@ -1019,7 +1040,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                     self.client.system_version,
                     self.client.lang_code,
                 )
-            except AuthKeyDuplicated as exc:
+            except (AuthKeyDuplicated, Unauthorized) as exc:
                 await self.stop()
                 raise exc
             except (OSError, RPCError) as exc:
@@ -1037,6 +1058,9 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 )
                 if await self._wait_backoff(max(flood_delay, retry_delay)):
                     return
+            except asyncio.CancelledError:
+                await self._stop_transport()
+                raise
             except Exception as exc:
                 await self.stop()
                 raise exc
@@ -1126,24 +1150,32 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         _session_log.debug("Sent: %s", message)
 
         if int(getattr(message, "length", 0) or 0) <= INLINE_PACK_MAX_BYTES:
-            payload = pyrogram_mtproto.pack(
-                message,
-                self.salt,
-                self.session_id,
-                self.auth_key,
-                self.auth_key_id,
-            )
+            try:
+                payload = pyrogram_mtproto.pack(
+                    message,
+                    self.salt,
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
+            except BaseException:
+                self.results.pop(msg_id, None)
+                raise
         else:
             loop = getattr(self, "loop", None) or asyncio.get_running_loop()
-            payload = await loop.run_in_executor(
-                pyrogram.crypto_executor,
-                pyrogram_mtproto.pack,
-                message,
-                self.salt,
-                self.session_id,
-                self.auth_key,
-                self.auth_key_id,
-            )
+            try:
+                payload = await loop.run_in_executor(
+                    pyrogram.crypto_executor,
+                    pyrogram_mtproto.pack,
+                    message,
+                    self.salt,
+                    self.session_id,
+                    self.auth_key,
+                    self.auth_key_id,
+                )
+            except BaseException:
+                self.results.pop(msg_id, None)
+                raise
 
         connection = self.connection
         if connection is None:
@@ -1151,9 +1183,9 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             raise OSError("Session connection is closed")
         try:
             await connection.send(payload)
-        except OSError as exc:
+        except BaseException:
             self.results.pop(msg_id, None)
-            raise exc
+            raise
 
         if not wait_response:
             return None
@@ -1168,6 +1200,9 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
 
         result_entry = self.results.pop(msg_id, None)
         result = result_entry.value if result_entry is not None else None
+
+        if isinstance(result, BaseException):
+            raise result
 
         if result is None:
             raise TimeoutError("Request timed out")
@@ -1370,6 +1405,27 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 break
             await self._dispatch_packet(data)
 
+    async def _handle_transport_404(self, connection: Any) -> Unauthorized:
+        """Invalidate auth key, wake pending waiters, and close connection on -404."""
+        fast_transport.delete_cached_dc_auth_key(
+            self.client,
+            self.dc_id,
+            self.test_mode,
+            is_cdn=self.is_cdn,
+        )
+        auth_exc = Unauthorized(
+            "Auth key not found in the system. You must delete your "
+            "session file and log in again with your phone number or "
+            "bot token."
+        )
+        self.mark_closing()
+        self._wake_pending_results(error=auth_exc)
+        try:
+            await connection.close()
+        except Exception:
+            pass
+        return auth_exc
+
     async def recv_worker(self) -> None:
         _session_log.info("NetworkTask started")
         loop = getattr(self, "loop", None) or asyncio.get_running_loop()
@@ -1398,24 +1454,25 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 connection = getattr(self, "connection", None)
                 if connection is None:
                     break
-                packet = await connection.recv()
+                try:
+                    packet = await connection.recv()
+                except Exception as exc:  # pylint: disable=broad-except
+                    if not getattr(self, "_closing", False):
+                        _session_log.warning("NetworkTask recv failed: %s", exc)
+                        self.is_started.clear()
+                        self._wake_pending_results(
+                            error=ConnectionError(f"Connection lost: {exc}")
+                        )
+                        self._schedule_restart()
+                    break
 
                 if packet is None or len(packet) == 4:
                     if packet:
                         error_code = -Int.read(BytesIO(packet))
 
                         if error_code == 404:
-                            fast_transport.delete_cached_dc_auth_key(
-                                self.client,
-                                self.dc_id,
-                                self.test_mode,
-                                is_cdn=self.is_cdn,
-                            )
-                            raise Unauthorized(
-                                "Auth key not found in the system. You must delete your "
-                                "session file and log in again with your phone number or "
-                                "bot token."
-                            )
+                            await _finish_dispatch(drain=False)
+                            raise await self._handle_transport_404(connection)
 
                         _session_log.warning(
                             "Server sent transport error: %s (%s)",
@@ -1426,15 +1483,13 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                         if error_code == 429 and not getattr(self, "_closing", False):
                             self._record_transport_flood()
 
-                    # Deliver any already-received complete packets before waking
-                    # remaining waiters as failed/EOF.
+                    # Mark the transport unavailable *before* waking waiters so
+                    # they see ConnectionError instead of a per-request timeout.
+                    self.is_started.clear()
                     await _finish_dispatch(drain=not getattr(self, "_closing", False))
-                    self._wake_pending_results()
+                    self._wake_pending_results(error=ConnectionError("Connection lost"))
 
-                    if (
-                        not getattr(self, "_closing", False)
-                        and self.is_started.is_set()
-                    ):
+                    if not getattr(self, "_closing", False):
                         self._schedule_restart()
 
                     break
@@ -1526,21 +1581,25 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
 
     async def _import_dc_authorization(self, session: Any) -> None:
         """Export auth from home DC and import into a newly created cross-DC session."""
-        for _ in range(3):
-            exported = await self._client.invoke(
-                raw.functions.auth.ExportAuthorization(dc_id=self._dc_id)
-            )
-            try:
-                await session.invoke(
-                    raw.functions.auth.ImportAuthorization(
-                        id=exported.id,
-                        bytes=exported.bytes,
-                    )
+        try:
+            for _ in range(3):
+                exported = await self._client.invoke(
+                    raw.functions.auth.ExportAuthorization(dc_id=self._dc_id)
                 )
-            except AuthBytesInvalid:
-                continue
-            else:
-                return
+                try:
+                    await session.invoke(
+                        raw.functions.auth.ImportAuthorization(
+                            id=exported.id,
+                            bytes=exported.bytes,
+                        )
+                    )
+                except AuthBytesInvalid:
+                    continue
+                else:
+                    return
+        except BaseException:
+            await self._safe_stop(session)
+            raise
         await self._safe_stop(session)
         raise AuthBytesInvalid
 
@@ -1596,10 +1655,12 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                 if isinstance(media_sessions, dict)
                 else None
             )
+            retiring_sessions = {s.session for s in self._slots if s.retiring or s.dead}
             if (
                 existing is not None
                 and isinstance(existing, ResilientSession)
                 and not getattr(existing, "_closing", False)
+                and existing not in retiring_sessions
             ):
                 self._auth_key = getattr(existing, "auth_key", None)
                 existing.set_transport_flood_callback(self.record_transport_flood)
@@ -1630,7 +1691,11 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
             if isinstance(media_sessions, dict):
                 prev = media_sessions.get(self._dc_id)
                 media_sessions[self._dc_id] = session
-                if prev is not None and prev is not session:
+                if (
+                    prev is not None
+                    and prev is not session
+                    and prev not in retiring_sessions
+                ):
                     await self._safe_stop(prev)
             _tune_session_socket(session)
             return session
@@ -1760,17 +1825,22 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                 if self._base_auth_task is auth_task and auth_task.done():
                     self._base_auth_task = None
 
+    def _active_slot_count_locked(self) -> int:
+        """Count non-dead, non-retiring slots against ``_max_size``."""
+        return sum(1 for slot in self._slots if not slot.dead and not slot.retiring)
+
     def _can_spawn_extra_locked(self, best: _SessionSlot) -> bool:
         """Return True when the pool may grow a new extra socket concurrently."""
         if best.in_flight <= 0 or self._closing or self._auth_key is None:
             return False
         return (
-            len(self._slots) + self._spawning < self._max_size
+            self._active_slot_count_locked() + self._spawning < self._max_size
             and time.monotonic() >= self._flood_until
         )
 
-    async def acquire(self) -> _SessionSlot:  # pylint: disable=too-many-branches
+    async def acquire(self) -> _SessionSlot:
         """Select a healthy session, growing the pool without holding ``_lock``."""
+        # pylint: disable=too-many-branches,too-many-statements
         spawn_attempted = False
         while True:
             need_primary = False
@@ -1806,6 +1876,8 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                 if self._closing:
                     await self._safe_stop(base_session)
                     raise OSError(f"DC{self._dc_id} session pool is closing")
+                retiring_spawn: Optional[tuple[bytes, bool, int, int]] = None
+                backoff_wait = False
                 async with self._lock:
                     existing = next(
                         (s for s in self._slots if s.session is base_session),
@@ -1816,13 +1888,39 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                     ):
                         existing = _SessionSlot(base_session, is_primary=True)
                         self._slots.append(existing)
-                    if existing is not None and not existing.dead:
+                    if (
+                        existing is not None
+                        and not existing.dead
+                        and not existing.retiring
+                    ):
                         if existing.in_flight == 0 or (
-                            (len(self._slots) + self._spawning) >= self._max_size
+                            (self._active_slot_count_locked() + self._spawning)
+                            >= self._max_size
                         ):
                             existing.in_flight += 1
                             return existing
-                continue
+                    elif (
+                        existing is not None
+                        and existing.retiring
+                        and not spawn_attempted
+                        and self._auth_key is not None
+                        and not self._closing
+                    ):
+                        self._spawning += 1
+                        retiring_spawn = (
+                            self._auth_key,
+                            self._test_mode,
+                            self._live_salt_locked(),
+                            self._auth_generation,
+                        )
+                    else:
+                        backoff_wait = True
+                if retiring_spawn is not None:
+                    spawn_args = retiring_spawn
+                else:
+                    if backoff_wait:
+                        await asyncio.sleep(0.01)
+                    continue
 
             assert spawn_args is not None
             spawn_attempted = True
@@ -1847,7 +1945,7 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                     if (
                         self._closing
                         or spawn_gen != self._auth_generation
-                        or len(self._slots) >= self._max_size
+                        or self._active_slot_count_locked() >= self._max_size
                     ):
                         discard = True
                     else:
@@ -1897,6 +1995,13 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
         )
         if slot.cancelled_bytes >= threshold:
             slot.retiring = True
+            if slot.is_primary and not self._is_cdn:
+                media_sessions = getattr(self._client, "media_sessions", None)
+                if (
+                    isinstance(media_sessions, dict)
+                    and media_sessions.get(self._dc_id) is slot.session
+                ):
+                    media_sessions.pop(self._dc_id, None)
 
     async def release(self, slot: _SessionSlot) -> None:
         """Release an in-flight RPC reference back to the slot."""
@@ -2003,7 +2108,7 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
             auth_task.cancel()
             await asyncio.gather(auth_task, return_exceptions=True)
         for slot in slots:
-            if not slot.is_primary:
+            if not slot.is_primary or self._is_cdn:
                 await self._safe_stop(slot.session)
         if pending_stops:
             await asyncio.gather(*pending_stops, return_exceptions=True)
@@ -2202,7 +2307,7 @@ def _decrypt_and_verify_cdn_chunk(
         covered >= len(mv),
         "cdn hashes do not cover full chunk",
     )
-    return decrypted
+    return cast(bytes, decrypted)
 
 
 async def _reupload_cdn_file_coalesced(
@@ -2221,21 +2326,32 @@ async def _reupload_cdn_file_coalesced(
         if time.monotonic() - last_reup < CDN_REUPLOAD_COALESCE_SECONDS:
             return
         origin_slot = await origin_pool.acquire()
+        slot_released = False
         try:
-            reupload_hashes = await origin_slot.session.send(
-                raw.functions.upload.ReuploadCdnFile(
-                    file_token=file_token,
-                    request_token=request_token,
-                ),
-                timeout=chunk_timeout,
-            )
+            try:
+                reupload_hashes = await origin_slot.session.send(
+                    raw.functions.upload.ReuploadCdnFile(
+                        file_token=file_token,
+                        request_token=request_token,
+                    ),
+                    timeout=chunk_timeout,
+                )
+            except (AuthKeyUnregistered, Unauthorized):
+                await origin_pool.invalidate_auth(origin_slot)
+                slot_released = True
+                raise
+            except Exception:
+                await origin_pool.invalidate(origin_slot)
+                slot_released = True
+                raise
         finally:
-            await origin_pool.release(origin_slot)
+            if not slot_released:
+                await origin_pool.release(origin_slot)
         _index_cdn_hashes(cdn_state, reupload_hashes)
         reuploaded_at[req_token] = time.monotonic()
 
 
-async def _fetch_cdn_chunk(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
+async def _fetch_cdn_chunk(  # pylint: disable=too-many-arguments,too-many-locals,too-many-branches,too-many-statements
     client: Any,
     origin_dc: int,
     cdn_state: dict[str, Any],
@@ -2277,16 +2393,21 @@ async def _fetch_cdn_chunk(  # pylint: disable=too-many-arguments,too-many-local
                     raise
                 except _RETRIABLE_ERRORS as exc:
                     is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
-                    if is_timeout and not cdn_pool.should_invalidate_on_timeout(
-                        slot,
-                        CHUNK_SIZE,
-                        fast=bool(estimator is not None and estimator.is_fast()),
-                    ):
-                        pass
-                    else:
-                        await cdn_pool.invalidate(slot)
-                        slot = None
+                    if slot is not None:
+                        if is_timeout and not cdn_pool.should_invalidate_on_timeout(
+                            slot,
+                            CHUNK_SIZE,
+                            fast=bool(estimator is not None and estimator.is_fast()),
+                        ):
+                            pass
+                        else:
+                            await cdn_pool.invalidate(slot)
+                            slot = None
                     raise
+                if isinstance(res, raw.types.BadMsgNotification):
+                    await cdn_pool.invalidate(slot)
+                    slot = None
+                    raise OSError(f"CDN BadMsgNotification({res.error_code})")
                 cdn_pool.note_success(slot)
         finally:
             if slot is not None:
@@ -2324,16 +2445,27 @@ async def _fetch_cdn_chunk(  # pylint: disable=too-many-arguments,too-many-local
                     if covered_until >= end_offset:
                         break
                     origin_slot = await origin_pool.acquire()
+                    slot_released = False
                     try:
-                        fetched_hashes = await origin_slot.session.send(
-                            raw.functions.upload.GetCdnFileHashes(
-                                file_token=redirect.file_token,
-                                offset=covered_until,
-                            ),
-                            timeout=chunk_timeout,
-                        )
+                        try:
+                            fetched_hashes = await origin_slot.session.send(
+                                raw.functions.upload.GetCdnFileHashes(
+                                    file_token=redirect.file_token,
+                                    offset=covered_until,
+                                ),
+                                timeout=chunk_timeout,
+                            )
+                        except (AuthKeyUnregistered, Unauthorized):
+                            await origin_pool.invalidate_auth(origin_slot)
+                            slot_released = True
+                            raise
+                        except Exception:
+                            await origin_pool.invalidate(origin_slot)
+                            slot_released = True
+                            raise
                     finally:
-                        await origin_pool.release(origin_slot)
+                        if not slot_released:
+                            await origin_pool.release(origin_slot)
                     if _index_cdn_hashes(cdn_state, fetched_hashes) == 0:
                         break
                 relevant_hashes, covered_until = _collect_covering_cdn_hashes(
@@ -2425,6 +2557,27 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
                     raise
                 except CdnRedirectError:
                     raise
+                except (AuthKeyUnregistered, Unauthorized) as auth_err:
+                    # CDN auth was evicted by _fetch_cdn_chunk; retry so the pool
+                    # can mint a fresh CDN key instead of permanently falling back.
+                    last_error = auth_err
+                    if retries_used < max_retries:
+                        if reserved:
+                            budget.release(
+                                dc_id=current_dc,
+                                size_bytes=chunk_bytes,
+                                small=small_download,
+                            )
+                            reserved = False
+                        delay = RETRY_BACKOFF_SECONDS[
+                            min(retries_used, len(RETRY_BACKOFF_SECONDS) - 1)
+                        ]
+                        retries_used += 1
+                        await asyncio.sleep(delay)
+                        continue
+                    raise CdnRedirectError(
+                        f"CDN auth failed after retries ({type(auth_err).__name__})"
+                    ) from auth_err
                 except _RETRIABLE_ERRORS as exc:
                     if aimd is not None:
                         aimd.on_timeout()
@@ -2479,7 +2632,7 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
                     if hops <= max_hops:
                         continue
                     raise
-                except AuthKeyUnregistered as auth_err:
+                except (AuthKeyUnregistered, Unauthorized) as auth_err:
                     # Cross-DC key revoked server-side; evict whole pool & re-auth.
                     await pool.invalidate_auth(slot)
                     slot = None
@@ -2496,16 +2649,17 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
                     raise
                 except _RETRIABLE_ERRORS as exc:
                     is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
-                    if is_timeout and not pool.should_invalidate_on_timeout(
-                        slot,
-                        chunk_bytes,
-                        fast=bool(estimator is not None and estimator.is_fast()),
-                    ):
-                        # Keep shared healthy socket alive; release slot in finally.
-                        pass
-                    else:
-                        await pool.invalidate(slot)
-                        slot = None
+                    if slot is not None:
+                        if is_timeout and not pool.should_invalidate_on_timeout(
+                            slot,
+                            chunk_bytes,
+                            fast=bool(estimator is not None and estimator.is_fast()),
+                        ):
+                            # Keep shared healthy socket alive; release slot in finally.
+                            pass
+                        else:
+                            await pool.invalidate(slot)
+                            slot = None
                     if aimd is not None:
                         aimd.on_timeout()
                     last_error = exc
@@ -2524,6 +2678,25 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
                         await asyncio.sleep(delay)
                         continue
                     raise
+                if isinstance(result, raw.types.BadMsgNotification):
+                    await pool.invalidate(slot)
+                    slot = None
+                    last_error = OSError(f"BadMsgNotification({result.error_code})")
+                    if retries_used < max_retries:
+                        if reserved:
+                            budget.release(
+                                dc_id=current_dc,
+                                size_bytes=chunk_bytes,
+                                small=small_download,
+                            )
+                            reserved = False
+                        delay = RETRY_BACKOFF_SECONDS[
+                            min(retries_used, len(RETRY_BACKOFF_SECONDS) - 1)
+                        ]
+                        retries_used += 1
+                        await asyncio.sleep(delay)
+                        continue
+                    raise last_error
                 pool.note_success(slot)
                 if aimd is not None:
                     aimd.on_chunk_success()
@@ -2552,14 +2725,14 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
                 )
             raise
         finally:
-            if pool is not None and slot is not None:
-                await pool.release(slot)
             if reserved:
                 budget.release(
                     dc_id=current_dc,
                     size_bytes=chunk_bytes,
                     small=small_download,
                 )
+            if pool is not None and slot is not None:
+                await pool.release(slot)
     if last_error is not None:
         raise last_error
     raise TimeoutError("chunk download failed")
@@ -2697,9 +2870,11 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals,too-man
     cdn_state: dict[str, Any] = {}
     queue_indices = list(chunk_indices)
     cursor = 0
+    eof_idx: Optional[int] = None
     pending: dict[asyncio.Task[bytes], int] = {}
     started_at: dict[asyncio.Task[bytes], float] = {}
     idx_to_tasks: dict[int, set[asyncio.Task[bytes]]] = {}
+    cancelled_siblings: set[asyncio.Task[bytes]] = set()
     completed_latencies: deque[float] = deque(maxlen=16)
     hedged_indices: set[int] = set()
 
@@ -2735,6 +2910,8 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals,too-man
         while cursor < len(queue_indices) and len(idx_to_tasks) < target_depth:
             idx = queue_indices[cursor]
             cursor += 1
+            if eof_idx is not None and idx >= eof_idx:
+                continue
             _launch_chunk_task(idx)
 
     def _compute_tail_hedge_timeout() -> tuple[Optional[float], float]:
@@ -2784,7 +2961,6 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals,too-man
                 continue
 
             ready: list[tuple[int, bytes]] = []
-            eof = False
             for done_task in done_tasks:
                 t_start = started_at.pop(done_task, None)
                 if done_task not in pending:
@@ -2811,6 +2987,7 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals,too-man
                         started_at.pop(sib, None)
                         if not sib.done():
                             sib.cancel()
+                            cancelled_siblings.add(sib)
                         ResilientSession._consume_future_exception(  # pylint: disable=protected-access
                             sib
                         )
@@ -2819,15 +2996,36 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals,too-man
                 if t_start is not None:
                     completed_latencies.append(max(0.001, time.monotonic() - t_start))
                 if not chunk:
-                    eof = True
-                    break
+                    # Remember the first EOF offset but keep already in-flight
+                    # lower-index chunks alive; a stray empty high chunk must
+                    # not truncate the file.
+                    eof_idx = idx if eof_idx is None else min(eof_idx, idx)
+                    continue
                 ready.append((idx, chunk))
+            if eof_idx is not None:
+                for pending_task, pending_idx in list(pending.items()):
+                    if pending_idx < eof_idx:
+                        continue
+                    pending.pop(pending_task, None)
+                    started_at.pop(pending_task, None)
+                    task_set = idx_to_tasks.get(pending_idx)
+                    if task_set is not None:
+                        task_set.discard(pending_task)
+                        if not task_set:
+                            idx_to_tasks.pop(pending_idx, None)
+                    if not pending_task.done():
+                        pending_task.cancel()
+                        cancelled_siblings.add(pending_task)
+                    ResilientSession._consume_future_exception(  # pylint: disable=protected-access
+                        pending_task
+                    )
             # Dispatch replacement RPCs BEFORE yielding so disk writes overlap I/O.
-            if not eof:
-                _fill_window()
+            _fill_window()
             for idx, chunk in ready:
+                if eof_idx is not None and idx >= eof_idx:
+                    continue
                 yield idx, chunk
-            if eof:
+            if eof_idx is not None and not pending:
                 return
     finally:
         _adjust_active_files(client, -1)
@@ -2838,4 +3036,9 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals,too-man
             idx_to_tasks.clear()
             for pending_task in pending_tasks:
                 pending_task.cancel()
+                cancelled_siblings.add(pending_task)
             await asyncio.gather(*pending_tasks, return_exceptions=True)
+        if cancelled_siblings:
+            siblings_to_drain = list(cancelled_siblings)
+            cancelled_siblings.clear()
+            await asyncio.gather(*siblings_to_drain, return_exceptions=True)

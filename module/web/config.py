@@ -195,9 +195,7 @@ def _build_config_unlocked(application) -> dict:
         "download_small_bucket": bool(
             getattr(application, "download_small_bucket", True)
         ),
-        "download_pacing_ms": int(
-            getattr(application, "download_pacing_ms", 0) or 0
-        ),
+        "download_pacing_ms": int(getattr(application, "download_pacing_ms", 0) or 0),
         "filter_advertisement_list": _as_list(
             getattr(application, "filter_advertisement_list", None)
         ),
@@ -284,8 +282,19 @@ def _validate_string(
     return cleaned
 
 
+def _is_same_or_inside(path: str, parent: str) -> bool:
+    """Return True when ``path`` equals ``parent`` or sits beneath ``parent``."""
+    try:
+        return os.path.commonpath([path, parent]) == parent
+    except ValueError:
+        return False
+
+
 def _validate_save_path(value: str, errors: Dict[str, str]) -> Optional[str]:
-    """Reject traversal segments, existing files, and sensitive app dirs."""
+    """Reject traversal, option prefixes, app internals, and sensitive host dirs."""
+    if value.startswith("-"):
+        errors["save_path"] = "must not start with '-'"
+        return None
     parts = [p for p in value.replace("\\", "/").split("/") if p]
     if ".." in parts:
         errors["save_path"] = "must not contain '..' path segments"
@@ -298,23 +307,72 @@ def _validate_save_path(value: str, errors: Dict[str, str]) -> Optional[str]:
         os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
     )
     resolved = os.path.realpath(value)
-    forbidden = [
-        app_root,
-        os.path.join(app_root, "sessions"),
-        os.path.join(app_root, "module"),
-        os.path.join(app_root, "utils"),
+
+    # Reject the application root itself and any ancestor directory (e.g. "/" or "$HOME").
+    if resolved == app_root or _is_same_or_inside(app_root, resolved):
+        errors["save_path"] = "must not point to the application root or an ancestor"
+        return None
+
+    forbidden_app_dirs = [
+        os.path.join(app_root, name)
+        for name in (
+            "sessions",
+            "module",
+            "utils",
+            "log",
+            "rclone",
+            "web-ui",
+            "tests",
+            ".git",
+            ".github",
+        )
     ]
-    for target in forbidden:
-        try:
-            if resolved == target or (
-                target != app_root and os.path.commonpath([resolved, target]) == target
-            ):
-                errors["save_path"] = (
-                    "must not point to a sensitive application directory"
-                )
-                return None
-        except ValueError:
+    for target in forbidden_app_dirs:
+        if _is_same_or_inside(resolved, os.path.realpath(target)):
+            errors["save_path"] = "must not point to a sensitive application directory"
+            return None
+
+    sensitive_host_dirs = [
+        "/etc",
+        "/bin",
+        "/sbin",
+        "/usr",
+        "/proc",
+        "/sys",
+        "/boot",
+        "/dev",
+        "/lib",
+        "/lib64",
+        "/run",
+        "/var/run",
+        os.path.expanduser("~/.ssh"),
+        os.path.expanduser("~/.gnupg"),
+        os.path.expanduser("~/.aws"),
+        os.path.expanduser("~/.kube"),
+        os.path.expanduser("~/.config/rclone"),
+    ]
+    for target in sensitive_host_dirs:
+        if not target:
             continue
+        real_target = os.path.realpath(target)
+        if _is_same_or_inside(resolved, real_target):
+            errors["save_path"] = "must not point to a sensitive system directory"
+            return None
+
+    raw_allowed = (os.environ.get("TMD_ALLOWED_SAVE_ROOTS") or "").strip()
+    if raw_allowed:
+        allowed_roots = [
+            os.path.realpath(entry.strip())
+            for entry in raw_allowed.split(os.pathsep)
+            if entry.strip()
+        ]
+        if allowed_roots and not any(
+            _is_same_or_inside(resolved, root) for root in allowed_roots
+        ):
+            errors["save_path"] = (
+                "must be located inside an allowed save root directory"
+            )
+            return None
     return value
 
 
@@ -576,7 +634,9 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
         ("download_pacing_ms", 0, 500),
     ):
         if field in values:
-            val = _validate_int(field, values[field], errors, minimum=minimum, maximum=maximum)
+            val = _validate_int(
+                field, values[field], errors, minimum=minimum, maximum=maximum
+            )
             if val is not None:
                 normalized[field] = val
 
@@ -723,15 +783,24 @@ def _apply_normalized(application, normalized: dict) -> dict:
                     transport_flood_max_delay=normalized.get(
                         "transport_flood_max_delay"
                     ),
-                    download_byte_budget_mb=normalized.get(
-                        "download_byte_budget_mb"
-                    ),
-                    download_small_bucket=normalized.get(
-                        "download_small_bucket"
-                    ),
+                    download_byte_budget_mb=normalized.get("download_byte_budget_mb"),
+                    download_small_bucket=normalized.get("download_small_bucket"),
                     download_pacing_ms=normalized.get("download_pacing_ms"),
                 )
-            application.update_config(immediate=True)
+            application.update_config(immediate=False)
+            persist = getattr(application, "persist_config", None)
+            try:
+                running_loop = asyncio.get_running_loop()
+            except RuntimeError:
+                running_loop = None
+            if (
+                callable(persist)
+                and running_loop is not None
+                and running_loop is getattr(application, "loop", None)
+            ):
+                persist(force=True)
+            else:
+                application.update_config(immediate=True)
         except Exception:
             for key in normalized:
                 attr = _FIELD_ATTRS[key]
@@ -770,9 +839,7 @@ def _apply_normalized(application, normalized: dict) -> dict:
                     download_small_bucket=bool(
                         old_values.get("download_small_bucket", True)
                     ),
-                    download_pacing_ms=int(
-                        old_values.get("download_pacing_ms") or 0
-                    ),
+                    download_pacing_ms=int(old_values.get("download_pacing_ms") or 0),
                 )
             if old_temp_save_path is not None:
                 application.temp_save_path = old_temp_save_path

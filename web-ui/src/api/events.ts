@@ -116,6 +116,8 @@ export function createLogStream(options: LogStreamOptions): StreamHandle {
   let reconnectTimer: ReturnType<typeof setTimeout> | null = null
   let retryDelayMs = 1000
   let cursor = Math.max(0, options.afterId ?? 0)
+  let consecutiveFailures = 0
+  let openedOnce = false
 
   const clearReconnect = () => {
     if (reconnectTimer !== null) {
@@ -142,6 +144,8 @@ export function createLogStream(options: LogStreamOptions): StreamHandle {
 
     current.addEventListener('open', () => {
       if (closed || source !== current) return
+      openedOnce = true
+      consecutiveFailures = 0
       retryDelayMs = 1000
       options.onStatus('connected')
     })
@@ -151,6 +155,7 @@ export function createLogStream(options: LogStreamOptions): StreamHandle {
       try {
         const payload: unknown = JSON.parse((event as MessageEvent<string>).data)
         if (isValidLogsBatch(payload)) {
+          consecutiveFailures = 0
           cursor = Math.max(cursor, payload.latest_id)
           options.onBatch(payload)
         }
@@ -161,14 +166,20 @@ export function createLogStream(options: LogStreamOptions): StreamHandle {
 
     current.addEventListener('error', () => {
       if (closed || source !== current) return
-      options.onStatus('reconnecting')
-      if (current.readyState === EventSource.CLOSED) {
-        current.close()
-        source = null
-        const waitMs = retryDelayMs
-        retryDelayMs = Math.min(retryDelayMs * 2, 30_000)
-        reconnectTimer = setTimeout(connect, waitMs)
+      // Close explicitly; otherwise the browser keeps retrying a 401/429
+      // response forever and never surfaces a terminal state.
+      current.close()
+      source = null
+      consecutiveFailures += 1
+      if (!openedOnce && consecutiveFailures >= 5) {
+        closed = true
+        options.onStatus('closed')
+        return
       }
+      options.onStatus('reconnecting')
+      const waitMs = retryDelayMs
+      retryDelayMs = Math.min(retryDelayMs * 2, 30_000)
+      reconnectTimer = setTimeout(connect, waitMs)
     })
   }
 

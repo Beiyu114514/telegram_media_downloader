@@ -373,6 +373,7 @@ async def handle_sub_command(  # pylint: disable=too-many-locals,too-many-statem
         if not chat_id:
             await client.send_message(user_id, _t("Invalid chat link"))
             return
+        src_entity = None
         try:
             src_entity = await resolve_chat(bot_inst.client, chat_id)
             chat_id = src_entity.id
@@ -438,6 +439,9 @@ async def handle_sub_command(  # pylint: disable=too-many-locals,too-many-statem
             "upload_telegram_chat_id": str(dst_id) if dst_id else None,
             "source_topic_id": source_topic_id,
             "target_topic_id": int(dst_topic or 0),
+            "has_protected_content": bool(
+                getattr(src_entity, "has_protected_content", False)
+            ),
             "hashtags": normalize_hashtags(flags.get("tag")),
             "schedule": schedule,
             "filters": {
@@ -611,7 +615,11 @@ def build_unified_status_card(  # pylint: disable=too-many-locals
     state, total_speed = get_live_state_and_speed()
     is_paused = state is DownloadState.StopDownload
     hide_name = bool(getattr(getattr(bot_inst, "app", None), "hide_file_name", False))
-    unified = task_hub.build_unified_tasks(hide_file_name=hide_name)
+    unified = task_hub.build_unified_tasks(
+        hide_file_name=hide_name,
+        statuses=("downloading", "paused", "failed"),
+        live_only=True,
+    )
     active = [t for t in unified if t["status"] == "downloading"]
     paused = [t for t in unified if t["status"] == "paused"]
     failed = [t for t in unified if t["status"] == "failed"]

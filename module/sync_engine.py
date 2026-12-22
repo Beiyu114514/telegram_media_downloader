@@ -615,6 +615,43 @@ def _evaluate_single_message(
     return "matched", info
 
 
+async def _iter_with_ordered_albums(source_iter: Any):
+    """Buffer contiguous ``media_group_id`` runs and yield each album ascending by ID.
+
+    Reverse history scans yield newest-to-oldest (e.g. 103, 102, 101), while
+    album captions and ad disclosures live on the earliest message (101).
+    Yielding contiguous album runs in ascending ID order ensures caption
+    inheritance and album-level ad suppression always see the head item first.
+    """
+    buf: list[Any] = []
+    buf_gid: Optional[str] = None
+    async for msg in source_iter:
+        gid = str(getattr(msg, "media_group_id", None) or "")
+        if gid:
+            if buf_gid == gid:
+                buf.append(msg)
+                continue
+            if buf:
+                buf.sort(key=lambda m: int(getattr(m, "id", 0) or 0))
+                for item in buf:
+                    yield item
+                buf = []
+            buf_gid = gid
+            buf.append(msg)
+        else:
+            if buf:
+                buf.sort(key=lambda m: int(getattr(m, "id", 0) or 0))
+                for item in buf:
+                    yield item
+                buf = []
+                buf_gid = None
+            yield msg
+    if buf:
+        buf.sort(key=lambda m: int(getattr(m, "id", 0) or 0))
+        for item in buf:
+            yield item
+
+
 async def preview_history(  # pylint: disable=too-many-locals
     client: Any,
     app: Application,
@@ -643,19 +680,22 @@ async def preview_history(  # pylint: disable=too-many-locals
     truncated = False
     seen_ids: set[int] = set()
     local_captions: dict[str, str] = {}
+    local_album_ads: dict[str, AdDecision] = {}
 
-    async for message in iter_history_messages(
-        client,
-        chat_id,
-        start_ts=start_ts,
-        end_ts=end_ts,
-        hashtags=spec.hashtags,
-        tag_mode=spec.tag_mode,
-        source_topic_id=spec.source_topic_id,
-        min_id=spec.min_id,
-        max_id=spec.max_id,
-        media_policy=media_policy if not spec.include_album else None,
-        limit=max_scan + 1,
+    async for message in _iter_with_ordered_albums(
+        iter_history_messages(
+            client,
+            chat_id,
+            start_ts=start_ts,
+            end_ts=end_ts,
+            hashtags=spec.hashtags,
+            tag_mode=spec.tag_mode,
+            source_topic_id=spec.source_topic_id,
+            min_id=spec.min_id,
+            max_id=spec.max_id,
+            media_policy=media_policy if not spec.include_album else None,
+            limit=max_scan + 1,
+        )
     ):
         msg_id = int(getattr(message, "id", 0) or 0)
         if msg_id in seen_ids:
@@ -683,6 +723,19 @@ async def preview_history(  # pylint: disable=too-many-locals
             scope=scope,
             record_dup_hit=False,
         )
+        if verdict == "skipped_ad" and group_key:
+            local_album_ads[group_key] = info["ad_decision"]
+        elif (
+            verdict == "matched"
+            and group_key
+            and not getattr(message, "caption", None)
+            and group_key in local_album_ads
+        ):
+            cached_ad = local_album_ads[group_key]
+            if cached_ad.matched and cached_ad.action == "skip":
+                verdict = "skipped_ad"
+                info["skip_reason"] = f"ad:{cached_ad.primary_rule}"
+                info["ad_decision"] = cached_ad
         if verdict == "matched":
             matched += 1
             estimated_bytes += int(info["size_bytes"])
@@ -736,12 +789,13 @@ def _safe_record_job_item(*args: Any, **kwargs: Any) -> None:
         pass
 
 
-def _make_completion_callback(
+def _make_completion_callback(  # pylint: disable=too-many-arguments
     job_id: str,
     scope: str,
     spec: SyncSpec,
     uid_by_msg: dict[int, str],
     failed_ids: set[int],
+    paused_ids: set[int],
     pending_events: dict[int, asyncio.Event],
     queued_inflight: dict[int, str],
 ) -> Callable[..., None]:
@@ -804,12 +858,13 @@ def _make_completion_callback(
                 error=error or "download failed",
             )
         elif download_status is DownloadStatus.Paused:
+            paused_ids.add(msg_id)
             _safe_record_job_item(
                 job_id,
                 node.chat_id,
                 msg_id,
                 file_unique_id=file_uid,
-                status="skipped",
+                status="paused",
                 skip_reason=skip_reason or "paused",
             )
         else:
@@ -856,6 +911,8 @@ async def _expand_album_if_needed(
         item_id = int(getattr(item, "id", 0) or 0)
         if item_id and item_id not in seen_ids:
             expanded.append(item)
+    if expanded:
+        expanded.sort(key=lambda m: int(getattr(m, "id", 0) or 0))
     return expanded or [message]
 
 
@@ -913,14 +970,51 @@ async def execute_sync_job(
     active_node.media_filter_override = media_policy.to_dict()
     active_node.chat_title = spec.chat_title or str(chat_id)
     active_node.task_source = spec.job_type
+    active_node.keep_local_file = spec.kind == "both"
 
     uid_by_msg: dict[int, str] = {}
     failed_ids: set[int] = set()
+    paused_ids: set[int] = set()
     pending_events: dict[int, asyncio.Event] = {}
     queued_inflight: dict[int, str] = {}
     active_node.job_completion_callback = _make_completion_callback(
-        job_id, scope, spec, uid_by_msg, failed_ids, pending_events, queued_inflight
+        job_id,
+        scope,
+        spec,
+        uid_by_msg,
+        failed_ids,
+        paused_ids,
+        pending_events,
+        queued_inflight,
     )
+    if spec.upload_telegram_chat_id and (
+        spec.kind == "both" or (spec.kind == "forward" and spec.has_protected_content)
+    ):
+        fwd_scope = dedup.forward_scope(spec.upload_telegram_chat_id)
+
+        def _on_forward_done(_node: TaskNode, message: Any, fwd_status: Any) -> None:
+            msg_id = int(getattr(message, "id", 0) or 0)
+            file_uid = uid_by_msg.get(msg_id) or dedup.extract_file_unique_id(message)
+            status_name = getattr(fwd_status, "name", None)
+            if status_name == "FailedForward":
+                failed_ids.add(msg_id)
+                increment_job_counters(job_id, failed_count=1)
+                return
+            if fwd_status is None or status_name == "SkipForward":
+                return
+            if spec.dedup_enabled and file_uid:
+                media_type, _ = resolve_media_info(message)
+                dedup.record_media(
+                    fwd_scope,
+                    file_uid,
+                    chat_id=_node.chat_id,
+                    message_id=msg_id,
+                    media_type=media_type or "",
+                    status="forwarded",
+                )
+            increment_job_counters(job_id, forwarded_count=1)
+
+        active_node.forward_completion_callback = _on_forward_done
 
     update_job_status(job_id, "running", started_at=time.time())
     register_job_runtime(job_id, active_node, asyncio.current_task())
@@ -970,7 +1064,7 @@ async def execute_sync_job(
                 node=active_node,
             )
 
-        async for message in source_iter:
+        async for message in _iter_with_ordered_albums(source_iter):
             if active_node.is_stop_transmission:
                 final_status = "cancelled"
                 break
@@ -1239,8 +1333,11 @@ async def execute_sync_job(
                 *(event.wait() for event in list(pending_events.values())),
                 return_exceptions=True,
             )
-        if final_status == "completed" and failed_ids:
-            final_status = "partial"
+        if final_status == "completed":
+            if failed_ids:
+                final_status = "partial"
+            elif paused_ids:
+                final_status = "paused"
     except asyncio.CancelledError:
         final_status = "cancelled"
         raise
@@ -1260,13 +1357,23 @@ async def execute_sync_job(
         )
 
     safe_high_water = orig_high_water
+    scanned_high_water = high_water
     if final_status == "completed":
         safe_high_water = high_water
-    elif final_status == "partial" and failed_ids:
-        safe_high_water = max(orig_high_water, min(failed_ids) - 1)
+    elif final_status == "paused" and paused_ids:
+        safe_high_water = max(orig_high_water, min(paused_ids) - 1)
+        scanned_high_water = safe_high_water
+    elif final_status == "partial":
+        blocking = failed_ids | paused_ids
+        if blocking:
+            safe_high_water = max(orig_high_water, min(blocking) - 1)
+        if paused_ids:
+            scanned_high_water = max(orig_high_water, min(paused_ids) - 1)
     return {
         "status": final_status,
         "last_seen_message_id": safe_high_water,
+        "scanned_high_water": scanned_high_water,
         "failed_ids": sorted(failed_ids),
+        "paused_ids": sorted(paused_ids),
         "error": final_error,
     }

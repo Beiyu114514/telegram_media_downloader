@@ -441,13 +441,16 @@ class FastTCPAbridgedO(FastTCP):
         if data is None:
             return None
         if len(data) < 4096:
-            return aes.ctr256_decrypt(data, *self.decrypt)
+            return cast(Optional[bytes], aes.ctr256_decrypt(data, *self.decrypt))
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            pyrogram.crypto_executor,
-            aes.ctr256_decrypt,
-            data,
-            *self.decrypt,
+        return cast(
+            Optional[bytes],
+            await loop.run_in_executor(
+                pyrogram.crypto_executor,
+                aes.ctr256_decrypt,
+                data,
+                *self.decrypt,
+            ),
         )
 
 
@@ -513,13 +516,16 @@ class FastTCPIntermediateO(FastTCP):
         if data is None:
             return None
         if len(data) < 4096:
-            return aes.ctr256_decrypt(data, *self.decrypt)
+            return cast(Optional[bytes], aes.ctr256_decrypt(data, *self.decrypt))
         loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            pyrogram.crypto_executor,
-            aes.ctr256_decrypt,
-            data,
-            *self.decrypt,
+        return cast(
+            Optional[bytes],
+            await loop.run_in_executor(
+                pyrogram.crypto_executor,
+                aes.ctr256_decrypt,
+                data,
+                *self.decrypt,
+            ),
         )
 
 
@@ -672,9 +678,9 @@ def resolve_dc_address(
             if addrs:
                 idx = _dc_options_cursors.get(key, 0) % len(addrs)
                 _dc_options_cursors[key] = idx + 1
-                return addrs[idx]
+                return cast(Tuple[str, int], addrs[idx])
 
-    return DataCenter(dc_id, t_mode, use_v6, bool(media))
+    return cast(Tuple[str, int], DataCenter(dc_id, t_mode, use_v6, bool(media)))
 
 
 class FastConnection(Connection):  # pylint: disable=too-many-instance-attributes

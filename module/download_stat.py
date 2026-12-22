@@ -684,11 +684,24 @@ def mark_download_finished(  # pylint: disable=too-many-arguments
         return
 
     with _lock:
-        messages = _download_result.get(chat_id)
-        if not messages or message_id not in messages:
+        direct_messages = _download_result.get(chat_id)
+        if direct_messages is not None and message_id in direct_messages:
+            actual_chat, actual_msg = chat_id, message_id
+            stat = direct_messages[message_id]
+        else:
+            matches = _find_stat_keys_locked(chat_id, message_id)
+            if matches:
+                actual_chat, actual_msg = matches[0]
+                messages = _download_result.get(actual_chat)
+                stat = messages.get(actual_msg) if messages else None
+            else:
+                actual_chat, actual_msg = chat_id, message_id
+                stat = None
+
+        if stat is None:
             _create_minimal_stat_locked(
-                chat_id,
-                message_id,
+                actual_chat,
+                actual_msg,
                 file_name=file_name,
                 file_path=file_path,
                 total_size=total_size,
@@ -700,11 +713,10 @@ def mark_download_finished(  # pylint: disable=too-many-arguments
                     else status
                 ),
             )
-            messages = _download_result.setdefault(chat_id, {})
+            stat = _download_result[actual_chat][actual_msg]
 
-        stat = messages[message_id]
-        _cancelled_tasks.pop(_cancel_key(chat_id, message_id), None)
-        _paused_tasks.pop(_cancel_key(chat_id, message_id), None)
+        _cancelled_tasks.pop(_cancel_key(actual_chat, actual_msg), None)
+        _paused_tasks.pop(_cancel_key(actual_chat, actual_msg), None)
         stat.pop("paused_by", None)
         if status == TASK_STATUS_COMPLETED:
             stat.pop("error", None)
@@ -714,7 +726,7 @@ def mark_download_finished(  # pylint: disable=too-many-arguments
         if skip_reason:
             stat["skip_reason"] = str(skip_reason)
         if status == TASK_STATUS_COMPLETED:
-            _mark_task_completed_locked(chat_id, message_id)
+            _mark_task_completed_locked(actual_chat, actual_msg)
             return
 
         now = time.time()
@@ -722,8 +734,8 @@ def mark_download_finished(  # pylint: disable=too-many-arguments
         stat["download_speed"] = 0
         stat["end_time"] = now
         stat["updated_at"] = now
-        _sync_key_index_locked(chat_id, message_id, status)
-        _track_finished_locked(chat_id, message_id)
+        _sync_key_index_locked(actual_chat, actual_msg, status)
+        _track_finished_locked(actual_chat, actual_msg)
 
 
 # pylint: disable=too-many-locals,too-many-statements
@@ -749,7 +761,6 @@ async def update_download_status(
     chat_id = node.chat_id
 
     if is_task_cancelled(chat_id, message_id):
-        clear_task_cancel(chat_id, message_id)
         client.stop_transmission()
         return
 
@@ -766,6 +777,11 @@ async def update_download_status(
         global _last_download_time
         global _last_global_delta_mono
 
+        direct_messages = _download_result.get(chat_id)
+        if direct_messages is None or message_id not in direct_messages:
+            matches = _find_stat_keys_locked(chat_id, message_id)
+            if matches:
+                chat_id, message_id = matches[0]
         if not _download_result.get(chat_id):
             _download_result[chat_id] = {}
 

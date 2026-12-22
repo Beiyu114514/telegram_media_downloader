@@ -832,7 +832,7 @@ class MediaDownloaderExtraTestCase(unittest.TestCase):
         messages[3].caption = "other"
         messages[3].media_group_id = "g2"
         media_downloader.app.download_filter = mock.Mock()
-        media_downloader.app.download_filter.exec.return_value = False
+        media_downloader.app.download_filter.eval_with_meta_data.return_value = False
         cfg.download_filter = "filter"
 
         async def history(*_args, **_kwargs):

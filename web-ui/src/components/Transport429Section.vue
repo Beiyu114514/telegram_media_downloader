@@ -369,7 +369,7 @@ const speedMbps = computed(() => {
             :aria-invalid="!!errors.pipeline_depth || undefined"
             type="number"
             min="1"
-            max="16"
+            max="32"
             step="1"
             @update:model-value="(val) => emit('updateField', 'pipeline_depth', val)"
           />

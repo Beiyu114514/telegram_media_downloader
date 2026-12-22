@@ -73,7 +73,7 @@ class CloudDriveTestCase(unittest.TestCase):
             self.assertTrue(ok)
             exec_mock.assert_awaited_once()
             self.assertEqual(
-                exec_mock.call_args[0][:3], ("rclone", "mkdir", "/remote/")
+                exec_mock.call_args[0][:4], ("rclone", "mkdir", "--", "/remote/")
             )
 
     def test_aligo_mkdir(self):
@@ -260,3 +260,35 @@ class CloudDriveTestCase(unittest.TestCase):
 
         other = CloudDriveConfig(enable_upload_file=True, upload_adapter="other")
         self.assertFalse(_run(CloudDrive.upload_file(other, "/tmp", "/tmp/a")))
+
+
+class RcloneArgumentHardeningTestCase(unittest.TestCase):
+    def test_rclone_upload_places_options_before_argument_terminator(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            local_file = os.path.join(tmp, "-leading-dash.mp4")
+            with open(local_file, "wb") as handle:
+                handle.write(b"data")
+            config = CloudDriveConfig(rclone_path="rclone", remote_dir="/remote")
+            proc = _FakeProcess([])
+            with mock.patch.object(
+                CloudDrive, "rclone_mkdir", new=mock.AsyncMock(return_value=True)
+            ), mock.patch(
+                "module.cloud_drive.asyncio.create_subprocess_exec",
+                new=mock.AsyncMock(return_value=proc),
+            ) as exec_mock:
+                self.assertTrue(
+                    _run(CloudDrive.rclone_upload_file(config, tmp, local_file))
+                )
+            args = exec_mock.call_args[0]
+            self.assertEqual(
+                args[:6],
+                (
+                    "rclone",
+                    "copy",
+                    "--create-empty-src-dirs",
+                    "--ignore-existing",
+                    "--progress",
+                    "--",
+                ),
+            )
+            self.assertEqual(args[6], os.path.abspath(local_file))

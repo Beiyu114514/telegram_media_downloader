@@ -92,7 +92,7 @@ class DownloadBotCoreTestCase(_BotTestBase):
             bot_module.asyncio, "sleep", new=fake_sleep
         ):
             _run(bot.update_reply_message())
-        report_mock.assert_awaited_once_with(bot.bot, node)
+        report_mock.assert_awaited_once_with(bot.bot, node, immediate_reply=True)
         self.assertNotIn(1, bot.task_node)
 
     def test_assign_config_and_update_config(self):
@@ -869,7 +869,9 @@ class ForwardBotTestCase(_BotTestBase):
         query.data = "stop_download task 1"
         bot_module._bot.stop_task = mock.Mock()
         _run(bot_module.stop_task(client, query, "stop_download", TaskType.Download))
-        bot_module._bot.stop_task.assert_called_once_with("1")
+        bot_module._bot.stop_task.assert_called_once_with(
+            "1", task_type=TaskType.Download
+        )
 
         with mock.patch.object(
             bot_module, "stop_task", new=mock.AsyncMock()

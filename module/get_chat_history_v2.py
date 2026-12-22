@@ -117,30 +117,7 @@ async def get_chat_history_v2(
                 )
 
         if not messages:
-            # Avoid scanning an entire chat or looping on reverse=True end-of-history.
-            if reverse or max_id or offset_id <= 0:
-                return
-            if not await wait_for_cooldown(node, sleep_func=sleep_with_stop):
-                return
-            break_count = max(offset_id - 1, 0)
-            fallback_count = 0
-            try:
-                async for message in self.get_chat_history(chat_id):
-                    if node and getattr(node, "is_stop_transmission", False):
-                        return
-                    if break_count > 0:
-                        break_count -= 1
-                        continue
-                    messages.append(message)
-                    fallback_count += 1
-                    if fallback_count >= chunk_limit + 1:
-                        break
-            except _FLOOD_ERROR_TYPES as wait_err:
-                wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
-                record_flood_wait(wait_val)
-                raise
-            if not messages:
-                return
+            return
 
         offset_id = messages[-1].id + (1 if reverse else 0)
 

@@ -1,9 +1,10 @@
 """JSON API blueprint for the web UI."""
 
 import functools
+import ipaddress
 import threading
 import time
-from collections import defaultdict, deque
+from collections import deque
 from typing import Deque, Dict
 
 from flask import Blueprint, current_app, jsonify, request, session
@@ -31,11 +32,13 @@ api_bp = Blueprint("api", __name__, url_prefix="/api/v1")
 
 LOGIN_WINDOW_SECONDS = 60.0
 LOGIN_MAX_FAILURES_PER_IP = 10
-LOGIN_MAX_FAILURES_GLOBAL = 50
+LOGIN_MAX_FAILURES_GLOBAL = 200
+LOGIN_MAX_TRACKED_IPS = 1024
 MAX_QUERY_LENGTH = 256
 
 _rate_lock = threading.Lock()
-_ip_failures: Dict[str, Deque[float]] = defaultdict(deque)
+_control_lock = threading.Lock()
+_ip_failures: Dict[str, Deque[float]] = {}
 _global_failures: Deque[float] = deque()
 
 
@@ -78,19 +81,41 @@ def _prune_deque(bucket: Deque[float], cutoff: float) -> None:
         bucket.popleft()
 
 
+def _is_loopback_ip(remote_ip: str) -> bool:
+    """Return True when ``remote_ip`` parses as a loopback address."""
+    try:
+        return ipaddress.ip_address(remote_ip).is_loopback
+    except ValueError:
+        return False
+
+
+def _prune_ip_failures_locked(cutoff: float) -> None:
+    """Drop expired per-IP buckets and cap the tracked-IP table."""
+    for ip in list(_ip_failures):
+        bucket = _ip_failures[ip]
+        _prune_deque(bucket, cutoff)
+        if not bucket:
+            _ip_failures.pop(ip, None)
+    while len(_ip_failures) > LOGIN_MAX_TRACKED_IPS:
+        _ip_failures.pop(next(iter(_ip_failures)), None)
+
+
 def _check_login_rate_limit(remote_ip: str) -> int:
     """Return Retry-After seconds if rate-limited, else 0."""
     now = time.monotonic()
     cutoff = now - LOGIN_WINDOW_SECONDS
     with _rate_lock:
         _prune_deque(_global_failures, cutoff)
-        ip_bucket = _ip_failures[remote_ip]
-        _prune_deque(ip_bucket, cutoff)
-        if not ip_bucket:
-            _ip_failures.pop(remote_ip, None)
-        elif len(ip_bucket) >= LOGIN_MAX_FAILURES_PER_IP:
+        _prune_ip_failures_locked(cutoff)
+        ip_bucket = _ip_failures.get(remote_ip)
+        if ip_bucket and len(ip_bucket) >= LOGIN_MAX_FAILURES_PER_IP:
             return max(1, int(LOGIN_WINDOW_SECONDS - (now - ip_bucket[0])))
-        if len(_global_failures) >= LOGIN_MAX_FAILURES_GLOBAL:
+        # A global lock protects the instance from distributed guessing, but
+        # must never lock out the local administrator.
+        if (
+            not _is_loopback_ip(remote_ip)
+            and len(_global_failures) >= LOGIN_MAX_FAILURES_GLOBAL
+        ):
             return max(1, int(LOGIN_WINDOW_SECONDS - (now - _global_failures[0])))
     return 0
 
@@ -98,9 +123,17 @@ def _check_login_rate_limit(remote_ip: str) -> int:
 def _record_login_failure(remote_ip: str) -> None:
     """Record a failed login attempt for the client IP and global bucket."""
     now = time.monotonic()
+    cutoff = now - LOGIN_WINDOW_SECONDS
     with _rate_lock:
-        _ip_failures[remote_ip].append(now)
+        _prune_ip_failures_locked(cutoff)
+        bucket = _ip_failures.get(remote_ip)
+        if bucket is None:
+            bucket = deque()
+            _ip_failures[remote_ip] = bucket
+        bucket.append(now)
         _global_failures.append(now)
+        while len(_ip_failures) > LOGIN_MAX_TRACKED_IPS:
+            _ip_failures.pop(next(iter(_ip_failures)), None)
 
 
 def _clear_login_failures(remote_ip: str) -> None:
@@ -263,38 +296,48 @@ def control():
     if data is None:
         return _error("invalid_request", "body must be a JSON object", 400)
     action = data.get("action")
-    current = get_download_state()
 
-    if action == "pause":
-        if current is DownloadState.Downloading:
-            set_download_state(DownloadState.StopDownload)
-            task_hub.pause_all_active_for_global()
-    elif action == "resume":
-        if current is DownloadState.StopDownload:
-            set_download_state(DownloadState.Downloading)
-            try:
-                import asyncio  # pylint: disable=import-outside-toplevel
+    with _control_lock:
+        current = get_download_state()
 
-                loop = getattr(application, "loop", None)
-                if loop is not None and loop.is_running():
-                    fut = asyncio.run_coroutine_threadsafe(
-                        task_hub.resume_globally_paused(application), loop
-                    )
-                    fut.add_done_callback(
-                        lambda f: (
-                            logger.warning(
-                                f"resume_globally_paused failed: {f.exception()}"
-                            )
-                            if not f.cancelled() and f.exception() is not None
-                            else None
+        if action == "pause":
+            if current is DownloadState.Downloading:
+                set_download_state(DownloadState.StopDownload)
+                task_hub.pause_all_active_for_global()
+        elif action == "resume":
+            if current is DownloadState.StopDownload:
+                set_download_state(DownloadState.Downloading)
+                try:
+                    import asyncio  # pylint: disable=import-outside-toplevel
+
+                    loop = getattr(application, "loop", None)
+                    if loop is not None and loop.is_running():
+                        fut = asyncio.run_coroutine_threadsafe(
+                            task_hub.resume_globally_paused(application), loop
                         )
+                        fut.add_done_callback(
+                            lambda f: (
+                                logger.warning(
+                                    f"resume_globally_paused failed: {f.exception()}"
+                                )
+                                if not f.cancelled() and f.exception() is not None
+                                else None
+                            )
+                        )
+                    elif loop is None:
+                        asyncio.run(task_hub.resume_globally_paused(application))
+                    else:
+                        raise RuntimeError("application event loop is unavailable")
+                except Exception as exc:
+                    logger.warning(f"resume_globally_paused failed: {exc}")
+                    set_download_state(DownloadState.StopDownload)
+                    return _error(
+                        "task_start_failed",
+                        "failed to schedule global resume",
+                        503,
                     )
-                else:
-                    asyncio.run(task_hub.resume_globally_paused(application))
-            except Exception as exc:
-                logger.warning(f"resume_globally_paused failed: {exc}")
-    else:
-        return _error("invalid_request", "action must be pause or resume", 400)
+        else:
+            return _error("invalid_request", "action must be pause or resume", 400)
 
     return jsonify(
         service.build_summary(
@@ -788,9 +831,7 @@ def transport_status():
 def transport_clear_cooldown():
     """Clear active transport-429 and RPC FloodWait cooldown timers."""
     body = _json_object() or {}
-    fast_download.clear_transport_cooldowns(
-        reset_events=bool(body.get("reset_events"))
-    )
+    fast_download.clear_transport_cooldowns(reset_events=bool(body.get("reset_events")))
     application = _application()
     client = getattr(application, "telegram_client", None) if application else None
     return jsonify(fast_download.get_transport_status(client))

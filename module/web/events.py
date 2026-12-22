@@ -6,20 +6,38 @@ import time
 from typing import Optional
 
 from flask import Blueprint, Response, current_app, jsonify, request
-from flask_login import login_required
+from flask_login import current_user, login_required
 from loguru import logger
 
 from module import log_stream
 from module.download_stat import record_speed_sample
 from module.web import service
-from module.web.auth import read_authorized
+from module.web.auth import (
+    AUTH_REQUIRED_KEY,
+    auth_required,
+    load_user,
+    read_authorized,
+)
 
 events_bp = Blueprint("events", __name__, url_prefix="/api/v1")
 
 POLL_INTERVAL_SECONDS = 1.0
 HEARTBEAT_INTERVAL_SECONDS = 15.0
-MAX_SSE_CONNECTIONS = 16
-MAX_LOG_SSE_CONNECTIONS = 8
+MAX_SSE_CONNECTIONS = 8
+MAX_LOG_SSE_CONNECTIONS = 4
+
+
+def _session_still_valid(
+    flask_app, initial_auth_required: bool, session_id: str
+) -> bool:
+    """Re-verify auth/session validity on each SSE tick outside request context."""
+    now_auth_required = bool(flask_app.config.get(AUTH_REQUIRED_KEY, False))
+    if not now_auth_required:
+        return True
+    if not initial_auth_required or not session_id:
+        return False
+    return load_user(session_id) is not None
+
 
 _stream_lock = threading.Lock()
 _active_streams = 0
@@ -85,7 +103,9 @@ def events():
         )
 
     application = current_app.config.get("TMD_APPLICATION")
-    hide_file_name = bool(getattr(application, "hide_file_name", False))
+    flask_app = current_app._get_current_object()  # pylint: disable=protected-access
+    initial_auth_required = auth_required()
+    session_id = str(current_user.get_id() or "") if initial_auth_required else ""
 
     with _stream_lock:
         if _active_streams >= MAX_SSE_CONNECTIONS:
@@ -110,7 +130,13 @@ def events():
                     application, "is_running", True
                 ):
                     break
+                if not _session_still_valid(
+                    flask_app, initial_auth_required, session_id
+                ):
+                    yield 'event: unauthorized\ndata: {"error":"session_revoked"}\n\n'
+                    break
                 now = time.monotonic()
+                hide_file_name = bool(getattr(application, "hide_file_name", False))
                 try:
                     payload = _snapshot_payload(
                         hide_file_name=hide_file_name,
@@ -178,6 +204,9 @@ def log_stream_events():
         )
 
     application = current_app.config.get("TMD_APPLICATION")
+    flask_app = current_app._get_current_object()  # pylint: disable=protected-access
+    initial_auth_required = auth_required()
+    session_id = str(current_user.get_id() or "") if initial_auth_required else ""
     with _stream_lock:
         if _active_log_streams >= MAX_LOG_SSE_CONNECTIONS:
             return (
@@ -196,6 +225,9 @@ def log_stream_events():
         local_cursor = max(0, cursor)
         last_heartbeat = time.monotonic()
         try:
+            if not _session_still_valid(flask_app, initial_auth_required, session_id):
+                yield 'event: unauthorized\ndata: {"error":"session_revoked"}\n\n'
+                return
             initial = log_stream.snapshot(
                 after_id=local_cursor,
                 limit=200,
@@ -210,6 +242,11 @@ def log_stream_events():
                 if application is not None and not getattr(
                     application, "is_running", True
                 ):
+                    break
+                if not _session_still_valid(
+                    flask_app, initial_auth_required, session_id
+                ):
+                    yield 'event: unauthorized\ndata: {"error":"session_revoked"}\n\n'
                     break
                 latest = log_stream.wait_since(
                     local_cursor, timeout=POLL_INTERVAL_SECONDS

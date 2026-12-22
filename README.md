@@ -135,6 +135,15 @@ docker-compose down
 docker-compose up -d
 ```
 
+Local image slimming options:
+```sh
+# Omit the bundled rclone binary (~61 MB); only for download-only deployments.
+docker build --build-arg INSTALL_RCLONE=0 -t tmd:slim .
+# Match host UID/GID for writable bind mounts.
+docker build --build-arg APP_UID="$(id -u)" --build-arg APP_GID="$(id -g)" -t tmd .
+```
+`docker-compose build` exposes the same knobs via `INSTALL_RCLONE`, `TDL_UID`, and `TDL_GID` environment variables.
+
 ## Upgrade installation
 
 ```sh
@@ -232,6 +241,7 @@ max_concurrent_transmissions: 25
 web_host: 127.0.0.1
 web_port: 5000
 web_login_secret: 123
+web_cookie_secure: false
 debug_web: false
 log_level: INFO
 start_timeout: 60
@@ -285,6 +295,8 @@ group_add_advertisement: {}
 - **debug_web** - Run the Flask web server in debug mode, default `false`
 - **language** - Application language, the default is English (`EN`), optional `ZH`(Chinese),`RU`,`UA`
 - **web_login_secret** - Web page login password. If not configured, the page is accessible locally without login, and only loopback requests may change configuration or pause/resume downloads; configure it before exposing the web UI remotely.
+- **web_cookie_secure** - Set the session cookie `Secure` flag, default `false`. Enable it when the web UI is served over HTTPS.
+- **Web API CSRF** - Mutation requests must include `X-Requested-With: XMLHttpRequest`; browsers additionally validate Origin/Referer scheme and host.
 - **log_level** - see `logging._nameToLevel`, default `INFO`.
 - **start_timeout** - Telegram client startup timeout in seconds, default `60`.
 - **forward_limit** - Limit the number of forwards per minute, the default is 33, please do not modify this parameter by default.

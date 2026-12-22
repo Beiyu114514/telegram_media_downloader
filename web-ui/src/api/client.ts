@@ -93,6 +93,7 @@ async function request<T>(
   timeoutMs: number = DEFAULT_TIMEOUT_MS,
 ): Promise<T> {
   const headers = new Headers(init.headers)
+  headers.set('X-Requested-With', 'XMLHttpRequest')
   if (init.body && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json')
   }

@@ -4,7 +4,9 @@
 
 import asyncio
 import copy
+import errno
 import functools
+import io
 import os
 import tempfile
 import threading
@@ -33,23 +35,47 @@ from utils.meta_data import MetaData
 
 
 def _atomic_dump_yaml(path: str, data) -> None:
-    """Atomically write YAML to path via sibling temp file, fsync, and replace."""
+    """Atomically write YAML to path via sibling temp file, fsync, and replace.
+
+    Falls back to in-place overwrite when Docker single-file bind mounts return
+    EBUSY/EXDEV on ``os.replace`` or when the parent directory is read-only.
+    """
     target_dir = os.path.dirname(os.path.abspath(path)) or "."
     os.makedirs(target_dir, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(prefix=".tmd_yaml_", suffix=".tmp", dir=target_dir)
     yaml_dumper = yaml.YAML()
+    buf = io.StringIO()
+    yaml_dumper.dump(data, buf)
+    rendered = buf.getvalue()
+    tmp_path: Optional[str] = None
     try:
+        fd, tmp_path = tempfile.mkstemp(
+            prefix=".tmd_yaml_", suffix=".tmp", dir=target_dir
+        )
         with os.fdopen(fd, "w", encoding="utf-8") as yaml_file:
-            yaml_dumper.dump(data, yaml_file)
+            yaml_file.write(rendered)
             yaml_file.flush()
             os.fsync(yaml_file.fileno())
         os.replace(tmp_path, path)
+        return
+    except OSError as exc:
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+        if exc.errno not in (errno.EBUSY, errno.EXDEV, errno.EACCES, errno.EROFS):
+            raise
     except Exception:
-        try:
-            os.remove(tmp_path)
-        except OSError:
-            pass
+        if tmp_path:
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
         raise
+    with open(path, "w", encoding="utf-8") as yaml_file:
+        yaml_file.write(rendered)
+        yaml_file.flush()
+        os.fsync(yaml_file.fileno())
 
 
 _yaml = yaml.YAML()
@@ -227,6 +253,7 @@ class TaskNode:
         self.dedup_scope: Optional[str] = None
         self.re_download_if_deleted: bool = False
         self.job_completion_callback: Optional[Callable[..., Any]] = None
+        self.forward_completion_callback: Optional[Callable[..., Any]] = None
         self.ad_policy_override: Optional[dict] = None
         self.media_filter_override: Optional[dict] = None
         self.media_group_id: str = ""
@@ -235,6 +262,7 @@ class TaskNode:
         self.force_download: bool = False
         self.ad_notice: Optional[dict] = None
         self.album_card_callback: Optional[Callable[..., Any]] = None
+        self.keep_local_file: bool = False
         self._config_deleted: bool = False
 
     @property
@@ -382,7 +410,7 @@ class ChatDownloadConfig:
         self.total_task: int = 0
         self.finish_task: int = 0
         self.need_check: bool = False
-        self.upload_telegram_chat_id: Union[int, str] = None
+        self.upload_telegram_chat_id: Optional[Union[int, str]] = None
         self.node: TaskNode = TaskNode(0)
         self.chat_id: Union[int, str, None] = None
         self.topic_title: Optional[str] = None
@@ -505,6 +533,7 @@ class Application:  # pylint: disable=too-many-public-methods
         self.language = Language.EN
         self.after_upload_telegram_delete: bool = True
         self.web_login_secret: str = ""
+        self.web_cookie_secure: bool = False
         self.debug_web: bool = False
         self.log_level: str = "INFO"
         self.start_timeout: int = 60
@@ -533,7 +562,7 @@ class Application:  # pylint: disable=too-many-public-methods
         self.loop = fast_transport.create_event_loop()
         asyncio.set_event_loop(self.loop)
         self.config_lock = threading.RLock()
-        self._yaml_write_lock = threading.Lock()
+        self._yaml_write_lock = threading.RLock()
         self._persist_gen_lock = threading.Lock()
         self._persist_generation = 0
         self.progress_save_interval = 30
@@ -730,6 +759,16 @@ class Application:  # pylint: disable=too-many-public-methods
         else:
             secret_text = str(raw_web_secret)
             self.web_login_secret = secret_text if secret_text.strip() else ""
+        raw_cookie_secure = _config.get("web_cookie_secure", self.web_cookie_secure)
+        if isinstance(raw_cookie_secure, str):
+            self.web_cookie_secure = raw_cookie_secure.strip().lower() in (
+                "1",
+                "true",
+                "yes",
+                "on",
+            )
+        else:
+            self.web_cookie_secure = bool(raw_cookie_secure)
         self.debug_web = _config.get("debug_web", self.debug_web)
         self.log_level = _config.get("log_level", self.log_level)
 
@@ -787,6 +826,13 @@ class Application:  # pylint: disable=too-many-public-methods
             self.re_download_if_deleted = _config["re_download_if_deleted"]
         if isinstance(_config.get("state_db_path"), str):
             self.state_db_path = _config["state_db_path"].strip()
+        try:
+            # pylint: disable=import-outside-toplevel
+            from module import log_stream as _log_stream
+
+            _log_stream.register_app_secrets(self)
+        except Exception:
+            pass
         try:
             date = datetime(2023, 10, 31)
             date.strftime(self.date_format)
@@ -1064,8 +1110,9 @@ class Application:  # pylint: disable=too-many-public-methods
             bool: The result of executing the filter.
         """
         if download_config.download_filter:
-            self.download_filter.set_meta_data(meta_data)
-            return self.download_filter.exec(download_config.download_filter)
+            return self.download_filter.eval_with_meta_data(
+                meta_data, download_config.download_filter
+            )
 
         return True
 
@@ -1205,7 +1252,7 @@ class Application:  # pylint: disable=too-many-public-methods
                 ordered_keys = self._reindex_chat_configs_locked(
                     chat_entries, survivors
                 )
-                self.update_config(immediate=True)
+                self._persist_chat_config_locked()
             except Exception:
                 self._restore_chat_state_locked(snap)
                 raise
@@ -1285,7 +1332,7 @@ class Application:  # pylint: disable=too-many-public-methods
                     str(getattr(surv, "chat_id", None)) == str(old_chat_id)
                     for surv in survivors
                 )
-                self.update_config(immediate=True)
+                self._persist_chat_config_locked()
             except Exception:
                 chat_entries[entry_idx] = old_entry_copy
                 (
@@ -1355,7 +1402,7 @@ class Application:  # pylint: disable=too-many-public-methods
                     == str(getattr(removed_cfg, "chat_id", None))
                     for surv in survivors
                 )
-                self.update_config(immediate=True)
+                self._persist_chat_config_locked()
             except Exception:
                 self._restore_chat_state_locked(snap)
                 raise
@@ -1380,13 +1427,32 @@ class Application:  # pylint: disable=too-many-public-methods
         immediate: bool
             If update config immediate,default True
         """
-        snapshot = None
         with self.config_lock:
             self._update_config_locked(immediate=False)
-            if immediate:
+        if not immediate:
+            return
+        # Serialize with background snapshot writers, then take a *fresh*
+        # snapshot so an immediate save can never be skipped as "stale".
+        with self._yaml_write_lock:
+            with self.config_lock:
                 snapshot = self._prepare_config_snapshot_locked()
-        if snapshot is not None:
-            self._write_yaml_snapshots(*snapshot)
+            self._write_yaml_snapshots(*snapshot, force=True)
+
+    def persist_config(self, *, force: bool = False) -> None:
+        """Persist YAML without blocking the application event loop when active."""
+        self._maybe_persist_progress(force=force)
+
+    def _persist_chat_config_locked(self) -> None:
+        """Update chat config and persist it off the main loop when possible."""
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and running_loop is self.loop:
+            self.update_config(immediate=False)
+            self.persist_config(force=True)
+        else:
+            self.update_config(immediate=True)
 
     def _prepare_config_snapshot_locked(self) -> tuple[int, str, Any, str, Any]:
         """Build deep-copied YAML snapshots and bump generation under ``config_lock``."""
@@ -1418,11 +1484,13 @@ class Application:  # pylint: disable=too-many-public-methods
         config_snap: Any,
         app_data_file: str,
         app_data_snap: Any,
+        *,
+        force: bool = False,
     ) -> None:
         """Write YAML snapshots serially and skip any stale background generation."""
         write_lock = getattr(self, "_yaml_write_lock", None)
         if write_lock is None:
-            write_lock = threading.Lock()
+            write_lock = threading.RLock()
             self._yaml_write_lock = write_lock
         gen_lock = getattr(self, "_persist_gen_lock", None)
         with write_lock:
@@ -1431,7 +1499,7 @@ class Application:  # pylint: disable=too-many-public-methods
                     current_gen = int(getattr(self, "_persist_generation", 0))
             else:
                 current_gen = int(getattr(self, "_persist_generation", 0))
-            if generation < current_gen:
+            if not force and generation < current_gen:
                 return
             _atomic_dump_yaml(config_file, config_snap)
             _atomic_dump_yaml(app_data_file, app_data_snap)

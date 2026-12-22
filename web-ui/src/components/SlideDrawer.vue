@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onBeforeUnmount, watch } from 'vue'
+import { onActivated, onBeforeUnmount, onDeactivated, watch } from 'vue'
 import { X } from '@lucide/vue'
 import { Button } from '@/components/ui/button'
 import { t } from '../i18n'
@@ -27,26 +27,42 @@ function onKeydown(event: KeyboardEvent): void {
   }
 }
 
+function attachListeners(): void {
+  if (typeof window === 'undefined') return
+  window.addEventListener('keydown', onKeydown)
+  document.body.style.overflow = 'hidden'
+}
+
+function detachListeners(): void {
+  if (typeof window === 'undefined') return
+  window.removeEventListener('keydown', onKeydown)
+  document.body.style.overflow = ''
+}
+
 watch(
   () => props.open,
   (isOpen) => {
-    if (typeof window === 'undefined') return
     if (isOpen) {
-      window.addEventListener('keydown', onKeydown)
-      document.body.style.overflow = 'hidden'
+      attachListeners()
     } else {
-      window.removeEventListener('keydown', onKeydown)
-      document.body.style.overflow = ''
+      detachListeners()
     }
   },
   { immediate: true },
 )
 
-onBeforeUnmount(() => {
-  if (typeof window !== 'undefined') {
-    window.removeEventListener('keydown', onKeydown)
-    document.body.style.overflow = ''
+onActivated(() => {
+  if (props.open) {
+    attachListeners()
   }
+})
+
+onDeactivated(() => {
+  detachListeners()
+})
+
+onBeforeUnmount(() => {
+  detachListeners()
 })
 </script>
 

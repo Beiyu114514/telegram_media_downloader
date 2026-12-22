@@ -36,6 +36,7 @@ _inflight_lock = threading.Lock()
 _inflight_enqueues: set[str] = set()
 _global_resume_lock = threading.Lock()
 _global_resume_active = False
+_global_resume_pending = False
 
 
 def _parse_task_key(task_key: str) -> Tuple[Optional[Any], Optional[int]]:
@@ -182,6 +183,9 @@ def build_node_from_record(
     node.origin_chat_id = data.get("origin_chat_id")
     node.origin_message_id = data.get("origin_message_id")
     node.force_download = bool(force or data.get("force_download", False))
+    if data.get("dedup_scope"):
+        node.dedup_scope = str(data["dedup_scope"])
+    node.keep_local_file = bool(data.get("keep_local_file", False))
     ad_notice = record.get("ad_notice")
     node.ad_notice = dict(ad_notice) if isinstance(ad_notice, dict) else None
     if node.task_source in ("dm_forward", "history_pull", "subscription_tick"):
@@ -397,9 +401,13 @@ def build_unified_tasks(
     *,
     hide_file_name: bool = False,
     statuses: Optional[Sequence[str]] = None,
+    live_only: bool = False,
 ) -> list[dict[str, Any]]:
     """Return merged task DTOs combining live stats and SQLite task metadata."""
-    raw_mem, global_state, _ = download_stat.get_download_snapshot()
+    if live_only:
+        raw_mem, global_state, _ = download_stat.get_live_download_snapshot()
+    else:
+        raw_mem, global_state, _ = download_stat.get_download_snapshot()
     global_paused = global_state is DownloadState.StopDownload
 
     merged: dict[str, dict[str, Any]] = {}
@@ -1166,6 +1174,20 @@ async def _enqueue_record(
 
         node = build_node_from_record(record, force=force)
         node.client = client if node.task_source == "dm_forward" else None
+        if node.task_source == "dm_forward":
+            try:
+                import importlib  # pylint: disable=import-outside-toplevel
+
+                dm_intake_mod = importlib.import_module("module.dm_intake")
+                origin_sources = await dm_intake_mod.resolve_origin_source_for_node(
+                    application, client, message, node
+                )
+                if origin_sources:
+                    # pylint: disable=protected-access
+                    node._origin_download_sources = origin_sources  # type: ignore[attr-defined]
+                dm_intake_mod.attach_resumed_card_callback(node, chat_id, message_id)
+            except Exception as exc:
+                logger.debug(f"DM resume hook skipped for {key}: {exc}")
         download_stat.reset_task_stat(chat_id, message_id)
         added = await add_fn(message, node)
         if added:
@@ -1260,34 +1282,50 @@ async def retry_all_failed(  # pylint: disable=too-many-locals
 
         group_chat_id = group[0].get("chat_id")
         msg_ids = [int(rec.get("message_id") or 0) for rec in group]
-        fetch_arg: Any = msg_ids[0] if len(msg_ids) == 1 else msg_ids
         by_id: dict[int, Any] = {}
         fetch_error = ""
-        try:
-            fetched = await client.get_messages(
-                chat_id=group_chat_id, message_ids=fetch_arg
-            )
+        for offset in range(0, len(msg_ids), RESUME_BATCH_SIZE):
+            chunk = msg_ids[offset : offset + RESUME_BATCH_SIZE]
+            fetch_arg: Any = chunk[0] if len(chunk) == 1 else chunk
+            if not await flood_wait.wait_for_cooldown():
+                fetch_error = "flood_wait"
+                break
+            try:
+                fetched = await client.get_messages(
+                    chat_id=group_chat_id, message_ids=fetch_arg
+                )
+            except _FLOOD_ERROR_TYPES as wait_err:
+                wait_val = max(int(getattr(wait_err, "value", 60) or 60), 1)
+                flood_wait.record_flood_wait(wait_val)
+                logger.warning(
+                    f"FloodWait {wait_val}s fetching retry batch for "
+                    f"{group_chat_id}; leaving task errors unchanged"
+                )
+                fetch_error = "flood_wait"
+                break
+            except Exception as exc:
+                fetch_error = f"message fetch failed: {exc}"
+                break
             if isinstance(fetched, (list, tuple)):
                 for msg in fetched:
                     if msg is not None:
                         by_id[int(getattr(msg, "id", 0) or 0)] = msg
             elif fetched is not None:
                 by_id[int(getattr(fetched, "id", 0) or 0)] = fetched
-        except Exception as exc:
-            fetch_error = f"message fetch failed: {exc}"
 
         for rec in group:
             mid = int(rec.get("message_id") or 0)
-            if fetch_error:
-                task_store.mark_finished(
-                    group_chat_id,
-                    mid,
-                    task_store.TASK_STATUS_FAILED,
-                    error=fetch_error,
-                )
-                download_stat.mark_download_finished(
-                    group_chat_id, mid, "failed", error=fetch_error
-                )
+            if mid not in by_id and fetch_error:
+                if fetch_error != "flood_wait":
+                    task_store.mark_finished(
+                        group_chat_id,
+                        mid,
+                        task_store.TASK_STATUS_FAILED,
+                        error=fetch_error,
+                    )
+                    download_stat.mark_download_finished(
+                        group_chat_id, mid, "failed", error=fetch_error
+                    )
                 failed += 1
                 errors.append({"key": str(rec.get("key")), "reason": fetch_error})
                 continue
@@ -1451,53 +1489,61 @@ async def _resume_record_chunk(
 async def resume_globally_paused(application: Any) -> int:
     """Re-enqueue globally paused tasks in bounded keyset batches."""
     # pylint: disable=global-statement,too-many-locals
-    global _global_resume_active
-    with _global_resume_lock:
-        if _global_resume_active:
-            logger.debug("resume_globally_paused already running; skipping duplicate")
-            return 0
-        _global_resume_active = True
-
+    global _global_resume_active, _global_resume_pending
     resumed = 0
-    cursor = ""
-    try:
-        while not _should_abort_global_resume(application):
-            batch = task_store.list_paused_by_global_batch(
-                after_key=cursor, limit=RESUME_BATCH_SIZE
-            )
-            if not batch:
-                break
-            cursor = str(batch[-1].get("key") or "")
+    while True:
+        with _global_resume_lock:
+            if _global_resume_active:
+                _global_resume_pending = True
+                logger.debug(
+                    "resume_globally_paused already running; queued a follow-up pass"
+                )
+                return resumed
+            _global_resume_active = True
+            _global_resume_pending = False
 
-            grouped: dict[tuple[bool, str], list[dict[str, Any]]] = {}
-            for rec in batch:
-                is_dm = str(rec.get("source") or "") == "dm_forward"
-                grouped.setdefault((is_dm, str(rec.get("chat_id"))), []).append(rec)
-
-            aborted = False
-            for group in grouped.values():
-                if _should_abort_global_resume(application):
-                    aborted = True
+        cursor = ""
+        try:
+            while not _should_abort_global_resume(application):
+                batch = task_store.list_paused_by_global_batch(
+                    after_key=cursor, limit=RESUME_BATCH_SIZE
+                )
+                if not batch:
                     break
-                client = _resolve_client_for_record(group[0], application)
-                add_fn = getattr(application, "add_download_task_fn", None)
-                if client is None or not callable(add_fn):
-                    continue
-                group_chat_id = group[0].get("chat_id")
-                for offset in range(0, len(group), RESUME_BATCH_SIZE):
-                    chunk = group[offset : offset + RESUME_BATCH_SIZE]
-                    chunk_resumed, aborted = await _resume_record_chunk(
-                        chunk, group_chat_id, client, application
-                    )
-                    resumed += chunk_resumed
+                cursor = str(batch[-1].get("key") or "")
+
+                grouped: dict[tuple[bool, str], list[dict[str, Any]]] = {}
+                for rec in batch:
+                    is_dm = str(rec.get("source") or "") == "dm_forward"
+                    grouped.setdefault((is_dm, str(rec.get("chat_id"))), []).append(rec)
+
+                aborted = False
+                for group in grouped.values():
+                    if _should_abort_global_resume(application):
+                        aborted = True
+                        break
+                    client = _resolve_client_for_record(group[0], application)
+                    add_fn = getattr(application, "add_download_task_fn", None)
+                    if client is None or not callable(add_fn):
+                        continue
+                    group_chat_id = group[0].get("chat_id")
+                    for offset in range(0, len(group), RESUME_BATCH_SIZE):
+                        chunk = group[offset : offset + RESUME_BATCH_SIZE]
+                        chunk_resumed, aborted = await _resume_record_chunk(
+                            chunk, group_chat_id, client, application
+                        )
+                        resumed += chunk_resumed
+                        if aborted:
+                            break
                     if aborted:
                         break
-                if aborted:
+                if aborted or len(batch) < RESUME_BATCH_SIZE:
                     break
-            if aborted or len(batch) < RESUME_BATCH_SIZE:
-                break
-            await asyncio.sleep(0)
-        return resumed
-    finally:
-        with _global_resume_lock:
-            _global_resume_active = False
+                await asyncio.sleep(0)
+        finally:
+            with _global_resume_lock:
+                _global_resume_active = False
+                rerun = _global_resume_pending
+                _global_resume_pending = False
+        if not rerun:
+            return resumed

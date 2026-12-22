@@ -1,12 +1,19 @@
 # -*- mode: python ; coding: utf-8 -*-
+from PyInstaller.utils.hooks import collect_data_files
+
+_extra_datas = []
+try:
+    _extra_datas.extend(collect_data_files('tzdata'))
+except Exception:
+    pass
 
 
 a = Analysis(
     ['media_downloader.py'],
     pathex=[],
     binaries=[],
-    datas=[('./module/static/','./module/static'), ('./module/parsetab.py','./module/'),('./module/parser.out','./module/')],
-    hiddenimports=[],
+    datas=[('./module/static/','./module/static'), ('./module/parsetab.py','./module/'),('./module/parser.out','./module/')] + _extra_datas,
+    hiddenimports=['waitress', 'tzdata'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],

@@ -29,6 +29,9 @@ class _Waiter:
     size_bytes: int
     future: asyncio.Future[bool]
     loop: asyncio.AbstractEventLoop
+    dc_id: Any = None
+    small: bool = False
+    bucket_small: bool = False
     granted: bool = False
 
 
@@ -53,6 +56,7 @@ class DownloadByteBudget:
         self._limit_bytes = max(int(limit_bytes or 0), 0)
         self._small_bucket = bool(small_bucket)
         self._buckets: Dict[Tuple[Any, bool], _Bucket] = {}
+        self._outstanding: Dict[Tuple[Any, bool, int], list[bool]] = {}
         self._total_waits = 0
 
     @property
@@ -91,9 +95,30 @@ class DownloadByteBudget:
             self._buckets[key] = bucket
         return bucket
 
+    def _record_lease_locked(
+        self, dc_id: Any, requested_small: bool, size: int, bucket_small: bool
+    ) -> None:
+        """Remember which bucket charged a reservation so release can't drift."""
+        key = (dc_id, bool(requested_small), int(size))
+        self._outstanding.setdefault(key, []).append(bool(bucket_small))
+
+    def _pop_lease_locked(
+        self, dc_id: Any, requested_small: bool, size: int
+    ) -> Optional[bool]:
+        """Return the bucket key of an outstanding reservation, if tracked."""
+        key = (dc_id, bool(requested_small), int(size))
+        entries = self._outstanding.get(key)
+        if not entries:
+            return None
+        bucket_small = entries.pop()
+        if not entries:
+            self._outstanding.pop(key, None)
+        return bucket_small
+
     @staticmethod
     def _resolve_waiter(waiter: _Waiter, granted: bool) -> None:
         """Resolve a waiter future safely from any thread."""
+
         def _set() -> None:
             if not waiter.future.done():
                 waiter.future.set_result(granted)
@@ -115,10 +140,23 @@ class DownloadByteBudget:
                 waiter.granted = False
                 self._resolve_waiter(waiter, False)
                 continue
+            if waiter.size_bytes > self._limit_bytes:
+                # A hot limit shrink can leave oversized waiters at the head.
+                # Grant them untracked instead of deadlocking every follower.
+                bucket.waiters.popleft()
+                waiter.granted = False
+                self._resolve_waiter(waiter, False)
+                continue
             if bucket.used_bytes + waiter.size_bytes <= self._limit_bytes:
                 bucket.waiters.popleft()
                 bucket.used_bytes += waiter.size_bytes
                 waiter.granted = True
+                self._record_lease_locked(
+                    waiter.dc_id,
+                    waiter.small,
+                    waiter.size_bytes,
+                    waiter.bucket_small,
+                )
                 self._resolve_waiter(waiter, True)
             else:
                 break
@@ -143,9 +181,17 @@ class DownloadByteBudget:
             if not bucket.waiters and bucket.used_bytes + size <= self._limit_bytes:
                 bucket.used_bytes += size
                 bucket.reservations += 1
+                self._record_lease_locked(dc_id, small, size, bucket_small)
                 return True
             loop = asyncio.get_running_loop()
-            waiter = _Waiter(size, loop.create_future(), loop)
+            waiter = _Waiter(
+                size,
+                loop.create_future(),
+                loop,
+                dc_id=dc_id,
+                small=bool(small),
+                bucket_small=bucket_small,
+            )
             bucket.waiters.append(waiter)
             bucket.waits += 1
             self._total_waits += 1
@@ -154,21 +200,26 @@ class DownloadByteBudget:
             await waiter.future
         except asyncio.CancelledError:
             with self._lock:
-                bucket = self._bucket_for_locked(dc_id, bucket_small)
-                if waiter.granted:
-                    bucket.used_bytes = max(0, bucket.used_bytes - size)
-                else:
-                    try:
-                        bucket.waiters.remove(waiter)
-                    except ValueError:
-                        pass
-                self._drain_locked(bucket)
+                granted_bucket = self._buckets.get((dc_id, bucket_small))
+                if granted_bucket is not None:
+                    if waiter.granted:
+                        granted_bucket.used_bytes = max(
+                            0, granted_bucket.used_bytes - size
+                        )
+                        self._pop_lease_locked(dc_id, small, size)
+                    else:
+                        try:
+                            granted_bucket.waiters.remove(waiter)
+                        except ValueError:
+                            pass
+                    self._drain_locked(granted_bucket)
             raise
 
         with self._lock:
-            bucket = self._bucket_for_locked(dc_id, bucket_small)
             if waiter.granted:
-                bucket.reservations += 1
+                granted_bucket = self._buckets.get((dc_id, bucket_small))
+                if granted_bucket is not None:
+                    granted_bucket.reservations += 1
                 return True
             return False
 
@@ -178,9 +229,9 @@ class DownloadByteBudget:
         if size <= 0:
             return
         with self._lock:
-            if self._limit_bytes <= 0 and not self._buckets:
+            bucket_small = self._pop_lease_locked(dc_id, small, size)
+            if bucket_small is None:
                 return
-            bucket_small = bool(small and self._small_bucket)
             bucket = self._buckets.get((dc_id, bucket_small))
             if bucket is None:
                 return

@@ -133,7 +133,7 @@ def _get_db_write_executor() -> ThreadPoolExecutor:
         return _db_write_executor
 
 
-def _shutdown_db_write_executor() -> None:
+def _shutdown_db_write_executor(*, wait: bool = True) -> None:
     """Shut down and reset the lazy DB write executor cleanly."""
     global _db_write_executor  # pylint: disable=global-statement
     with _db_exec_lock:
@@ -141,7 +141,7 @@ def _shutdown_db_write_executor() -> None:
         _db_write_executor = None
     if executor is not None:
         try:
-            executor.shutdown(wait=False)
+            executor.shutdown(wait=wait)
         except Exception:  # pylint: disable=broad-except
             pass
 
@@ -175,6 +175,13 @@ def is_task_active_in_worker(chat_id: Any, message_id: Any) -> bool:
     """Return True if a worker is currently executing ``(chat_id, message_id)``."""
     with _queue_lock:
         return _queue_key(chat_id, message_id) in _active_worker_tasks
+
+
+def _is_task_tracked(chat_id: Any, message_id: Any) -> bool:
+    """Return True if ``(chat_id, message_id)`` is queued or active in a worker."""
+    key = _queue_key(chat_id, message_id)
+    with _queue_lock:
+        return key in _active_worker_tasks or key in _queued_entries
 
 
 def get_active_worker_keys() -> set[Tuple[str, str]]:
@@ -765,7 +772,7 @@ async def _run_post_download_upload(  # pylint: disable=too-many-arguments
     file_size: int,
 ) -> None:
     """Run Telegram forwarding, cloud drive upload, and bot status reporting."""
-    await upload_telegram_chat(
+    fwd_status = await upload_telegram_chat(
         client,
         node.upload_user if node.upload_user else client,
         app,
@@ -774,6 +781,16 @@ async def _run_post_download_upload(  # pylint: disable=too-many-arguments
         download_status,
         file_name,
     )
+    fwd_cb = getattr(node, "forward_completion_callback", None)
+    if (
+        callable(fwd_cb)
+        and node.upload_telegram_chat_id
+        and download_status is DownloadStatus.SuccessDownload
+    ):
+        try:
+            fwd_cb(node, message, fwd_status)
+        except Exception as exc:
+            logger.debug(f"forward_completion_callback failed: {exc}")
 
     # rclone / cloud drive upload
     if (
@@ -903,8 +920,6 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
             except Exception as exc:
                 logger.debug(f"job_completion_callback failed on pause: {exc}")
         return
-    if not node.bot:
-        app.set_download_id(node, message.id, download_status)
 
     file_size = os.path.getsize(file_name) if file_name else 0
     stat_file_name = file_name or ""
@@ -942,13 +957,19 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
                 downloaded_bytes=file_size,
             )
         )
-        if getattr(node, "task_source", None) == "dm_forward":
+        node_dedup_scope = getattr(node, "dedup_scope", None)
+        should_record_dedup = getattr(node, "task_source", None) == "dm_forward" or (
+            bool(node_dedup_scope)
+            and not callable(getattr(node, "job_completion_callback", None))
+        )
+        if should_record_dedup:
             uid = dedup.extract_file_unique_id(message)
             if uid:
+                target_scope = str(node_dedup_scope or dedup.LOCAL_SCOPE)
                 try:
                     await _run_db_io(
                         lambda: dedup.record_media(
-                            dedup.LOCAL_SCOPE,
+                            target_scope,
                             uid,
                             chat_id=node.chat_id,
                             message_id=message.id,
@@ -963,7 +984,7 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
                         )
                     )
                 except Exception as exc:
-                    logger.debug(f"dedup.record_media failed for DM task: {exc}")
+                    logger.debug(f"dedup.record_media failed for task: {exc}")
     elif download_status is DownloadStatus.FailedDownload:
         error_message = _pop_node_error(node, message.id) or "download failed"
         mark_download_finished(
@@ -1046,11 +1067,15 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
         except BaseException:
             _pending_uploads = max(0, _pending_uploads - 1)
             raise
+        if not node.bot:
+            app.set_download_id(node, message.id, download_status)
         return
 
     await _run_post_download_upload(
         client, node, message, download_status, file_name, file_size
     )
+    if not node.bot:
+        app.set_download_id(node, message.id, download_status)
 
 
 # pylint: disable = R0915,R0914
@@ -1114,16 +1139,43 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
         _set_node_error(node, orig_msg_id, "stopped")
         return DownloadStatus.FailedDownload, None
 
+    override_raw = getattr(node, "media_filter_override", None)
+    override_policy = (
+        MediaFilterPolicy.from_dict(override_raw)
+        if isinstance(override_raw, dict)
+        else MediaFilterPolicy()
+    )
+    has_media_override = not override_policy.is_empty()
+    scan_media_types = (
+        list(
+            dict.fromkeys(
+                [
+                    *media_types,
+                    "audio",
+                    "document",
+                    "photo",
+                    "video",
+                    "voice",
+                    "video_note",
+                    "animation",
+                    "sticker",
+                ]
+            )
+        )
+        if has_media_override
+        else list(media_types)
+    )
+
     flood_state: dict = {}
     has_inline_media = any(
-        getattr(message, _t_name, None) is not None for _t_name in media_types
+        getattr(message, _t_name, None) is not None for _t_name in scan_media_types
     )
     if not has_inline_media and getattr(message, "media", None):
         message = await _safe_fetch_message(client, message, node, flood_state)
         if message is None:
             return DownloadStatus.FailedDownload, None
     try:
-        for _type in media_types:
+        for _type in scan_media_types:
             _media = getattr(message, _type, None)
             if _media is None:
                 continue
@@ -1140,12 +1192,13 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
             if app.hide_file_name:
                 ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
 
-            if _can_download(_type, file_formats, file_format):
-                override_raw = getattr(node, "media_filter_override", None)
-                media_policy = MediaFilterPolicy.from_dict(
-                    override_raw
-                    if isinstance(override_raw, dict)
-                    else getattr(app, "default_media_filter", None)
+            if has_media_override or _can_download(_type, file_formats, file_format):
+                media_policy = (
+                    override_policy
+                    if has_media_override
+                    else MediaFilterPolicy.from_dict(
+                        getattr(app, "default_media_filter", None)
+                    )
                 )
                 if not media_policy.is_empty():
                     media_decision = evaluate_message_media(message, media_policy)
@@ -1249,6 +1302,18 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
             or getattr(node, "is_stop_transmission", False)
         )
 
+    def _restore_backup_file() -> None:
+        """Restore the previous file when a paused/cancelled retry overwrote it."""
+        if not backup_path or not os.path.exists(backup_path):
+            return
+        try:
+            if not os.path.exists(file_name):
+                os.replace(backup_path, file_name)
+            else:
+                os.remove(backup_path)
+        except OSError:
+            pass
+
     async def _on_chunk_flushed(part_path: str, written: int) -> None:
         loop = asyncio.get_running_loop()
         ad_notice = getattr(node, "ad_notice", None)
@@ -1331,6 +1396,7 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                         down_byte=outcome.bytes_written,
                         total_size=media_size,
                     )
+                    _restore_backup_file()
                     return DownloadStatus.Paused, None
                 if (
                     outcome.status
@@ -1338,6 +1404,7 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                 ):
                     download_stat.clear_task_cancel(node.chat_id, message_id)
                     _set_node_skip_reason(node, message_id, "cancelled")
+                    _restore_backup_file()
                     return DownloadStatus.SkipDownload, None
                 if (
                     outcome.status
@@ -1385,13 +1452,19 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                     transfer_message = refetched
                     if not using_origin_route:
                         message = refetched
-                    for _t_name in media_types:
+                    for _t_name in scan_media_types:
                         cand = getattr(transfer_message, _t_name, None)
                         if cand is not None:
                             transfer_media = cand
                             if not using_origin_route:
                                 _media = cand
+                            media_size = getattr(cand, "file_size", 0) or media_size
+                            current_unique_id = str(
+                                getattr(cand, "file_unique_id", None)
+                                or current_unique_id
+                            )
                             break
+                    download_stat.reset_task_stat(node.chat_id, message_id)
                     retry += 1
                     continue
                 if (
@@ -1453,6 +1526,12 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
 
                 await asyncio.get_running_loop().run_in_executor(None, _verify_and_move)
                 return DownloadStatus.SuccessDownload, file_name
+            if download_stat.is_task_cancelled(node.chat_id, message_id):
+                download_stat.clear_task_cancel(node.chat_id, message_id)
+                _cleanup_temp_files(temp_file_name)
+                _set_node_skip_reason(node, message_id, "cancelled")
+                _restore_backup_file()
+                return DownloadStatus.SkipDownload, None
             if _should_pause_now() and not _should_cancel_now():
                 reason = (
                     download_stat.get_task_pause_reason(node.chat_id, message_id)
@@ -1467,6 +1546,7 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                     paused_by=reason,
                     total_size=media_size,
                 )
+                _restore_backup_file()
                 return DownloadStatus.Paused, None
             if getattr(node, "is_stop_transmission", False):
                 _set_node_error(node, message_id, "stopped")
@@ -1548,7 +1628,21 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                 if refetched is None:
                     break
                 transfer_message = refetched
-                message = refetched
+                if not using_origin_route:
+                    message = refetched
+                for _t_name in scan_media_types:
+                    cand = getattr(transfer_message, _t_name, None)
+                    if cand is not None:
+                        transfer_media = cand
+                        if not using_origin_route:
+                            _media = cand
+                        media_size = getattr(cand, "file_size", 0) or media_size
+                        current_unique_id = str(
+                            getattr(cand, "file_unique_id", None) or current_unique_id
+                        )
+                        break
+                download_stat.reset_task_stat(node.chat_id, message_id)
+                retry += 1
         except (TypeError, TimeoutError) as timeout_err:
             last_attempt = _check_timeout(retry, message.id)
             _set_node_error(node, message_id, "timeout")
@@ -1598,12 +1692,8 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
         retry += 1
 
     _cleanup_temp_files(temp_file_name)
-    if backup_path and os.path.exists(backup_path):
-        if not os.path.exists(file_name):
-            try:
-                os.replace(backup_path, file_name)
-            except OSError:
-                pass
+    _restore_backup_file()
+    download_stat.reset_task_stat(node.chat_id, message_id)
     return DownloadStatus.FailedDownload, None
 
 
@@ -1622,6 +1712,8 @@ def _check_config() -> bool:
             rotation="10 MB",
             retention="10 days",
             level=app.log_level,
+            backtrace=False,
+            diagnose=False,
         )
     except Exception as e:
         logger.exception(f"load config error: {e}")
@@ -1859,7 +1951,9 @@ async def _recover_chat_tasks(
     # pylint: disable=global-statement,too-many-locals
     global _recovery_retry_attempts
     config_key = getattr(node, "config_key", None) or node.chat_id
-    records = task_store.get_unfinished_tasks(chat_id=node.chat_id, source="config")
+    records = _filter_untracked_records(
+        task_store.get_unfinished_tasks(chat_id=node.chat_id, source="config")
+    )
     records = [
         record
         for record in records
@@ -1901,6 +1995,8 @@ async def _recover_chat_tasks(
         with task_store.batch():
             for record in chunk:
                 message_id = _as_int(record.get("message_id"))
+                if _is_task_tracked(node.chat_id, message_id):
+                    continue
                 task_store.mark_recovered(record)
                 recovered_node = node
                 message = by_id.get(message_id)
@@ -1916,7 +2012,7 @@ async def _recover_chat_tasks(
                 added = await add_download_task(message, recovered_node)
                 if added:
                     recovered += 1
-                else:
+                elif not _is_task_tracked(node.chat_id, message_id):
                     task_store.mark_finished(
                         node.chat_id,
                         message_id,
@@ -1938,7 +2034,7 @@ async def _recover_chat_tasks(
 async def recover_orphaned_tasks(client, *, schedule_retry: bool = True) -> int:
     """Re-queue unfinished tasks that are not covered by a config chat scan."""
     # pylint: disable=too-many-locals
-    records = task_store.get_unfinished_tasks()
+    records = _filter_untracked_records(task_store.get_unfinished_tasks())
     grouped: dict = {}
     skipped_deleted_chats: dict[str, int] = {}
     for record in records:
@@ -1994,6 +2090,8 @@ async def recover_orphaned_tasks(client, *, schedule_retry: bool = True) -> int:
             with task_store.batch():
                 for record in chunk:
                     message_id = _as_int(record.get("message_id"), -1)
+                    if _is_task_tracked(chat_id, message_id):
+                        continue
                     node = _node_from_task_record(record)
                     if node.task_source == "dm_forward":
                         node.client = target_client
@@ -2011,7 +2109,7 @@ async def recover_orphaned_tasks(client, *, schedule_retry: bool = True) -> int:
                     added = await add_download_task(message, node)
                     if added:
                         recovered += 1
-                    else:
+                    elif not _is_task_tracked(chat_id, message_id):
                         task_store.mark_finished(
                             chat_id,
                             message_id,
@@ -2394,11 +2492,18 @@ async def download_chat_task(
     with task_store.batch():
         if chat_download_config.ids_to_retry:
             logger.info(f"{_t('Downloading files failed during last run')}...")
-            if await wait_for_cooldown(node, sleep_func=sleep_with_stop):
-                skipped_messages: list = await client.get_messages(  # type: ignore
-                    chat_id=node.chat_id, message_ids=chat_download_config.ids_to_retry
+            skipped_messages = await _fetch_recovery_messages(
+                client,
+                node.chat_id,
+                chat_download_config.ids_to_retry,
+                node,
+            )
+            if skipped_messages is None:
+                logger.warning(
+                    f"Could not fetch retry messages for chat {node.chat_id}; "
+                    "retrying them on the next run"
                 )
-
+            else:
                 for message in skipped_messages:
                     await add_download_task(message, node)
 
@@ -2471,6 +2576,13 @@ async def download_chat_task(
                     message.id,
                     TASK_STATUS_SKIPPED,
                     task_id=node.task_id,
+                )
+                task_store.mark_finished(
+                    node.chat_id,
+                    message.id,
+                    task_store.TASK_STATUS_SKIPPED,
+                    node=node,
+                    skip_reason="filter",
                 )
                 if message.media_group_id:
                     await upload_telegram_chat(
@@ -2769,6 +2881,7 @@ def main():
                     orig_cap,
                     ad_policy,
                     app.replace_advertisement_list,
+                    message=message,
                 )
                 if stripped != orig_cap:
                     msg_to_send = copy.copy(message)
@@ -2869,6 +2982,7 @@ def main():
             app.loop.run_until_complete(stop_server(client))
         except Exception as exc:
             logger.warning(f"Failed to stop Telegram client cleanly: {exc}")
+        _shutdown_db_write_executor(wait=True)
         try:
             state_db.close_db()
         except Exception as exc:
@@ -2885,7 +2999,6 @@ def main():
             pass
         _upload_queue = None
         _pending_uploads = 0
-        _shutdown_db_write_executor()
         logger.success(
             f"{_t('Updated last read message_id to config file')},"
             f"{_t('total download')} {app.total_download_task}, "

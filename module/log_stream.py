@@ -37,12 +37,90 @@ _condition = threading.Condition(_lock)
 _buffer: Deque[Dict[str, Any]] = deque(maxlen=MAX_BUFFERED_LINES)
 _next_id = 1
 _installed_loguru_id: Optional[int] = None
+_installed_loguru_level: str = "DEBUG"
 _installed_stdlib_handler: Optional[logging.Handler] = None
 _seeded_paths: set[str] = set()
+_registered_secrets: set[str] = set()
 _tls = threading.local()
+
+_SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    # Telegram bot tokens: <digits>:<35+ token chars>
+    (re.compile(r"\b\d{6,15}:[A-Za-z0-9_-]{25,}\b"), "[REDACTED_BOT_TOKEN]"),
+    # Proxy / URL embedded credentials: scheme://user:password@host
+    (
+        re.compile(
+            r"(?P<scheme>[a-zA-Z][a-zA-Z0-9+.-]*://)(?P<user>[^:/@\s]+):(?P<pwd>[^@\s]+)@"
+        ),
+        r"\g<scheme>\g<user>:[REDACTED]@",
+    ),
+    # Authorization / Bearer tokens
+    (
+        re.compile(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s\"',;]+"),
+        r"\1[REDACTED]",
+    ),
+    (
+        re.compile(r"(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}"),
+        r"\1[REDACTED]",
+    ),
+    # Explicit sensitive key=value or key: value pairs
+    (
+        re.compile(
+            r"(?i)((?:api_hash|bot_token|web_login_secret|secret_key|password|passwd)"
+            r"\s*[:=]\s*['\"]?)([^'\"\s,;}]+)"
+        ),
+        r"\1[REDACTED]",
+    ),
+)
+
+
+def register_secret(value: Any) -> None:
+    """Register a runtime secret literal to be masked out of all log entries."""
+    if not isinstance(value, str):
+        return
+    cleaned = value.strip()
+    if len(cleaned) < 6:
+        return
+    with _lock:
+        _registered_secrets.add(cleaned)
+
+
+def register_app_secrets(app: Any) -> None:
+    """Register known sensitive credentials from an Application instance."""
+    if app is None:
+        return
+    for attr in ("api_hash", "bot_token", "web_login_secret"):
+        register_secret(getattr(app, attr, None))
+    proxy = getattr(app, "proxy", None)
+    if isinstance(proxy, dict):
+        register_secret(proxy.get("password"))
+    extra_accounts = getattr(app, "extra_accounts", None)
+    if isinstance(extra_accounts, list):
+        for acc in extra_accounts:
+            if isinstance(acc, dict):
+                for key in ("api_hash", "bot_token", "session_string"):
+                    register_secret(acc.get(key))
+                acc_proxy = acc.get("proxy")
+                if isinstance(acc_proxy, dict):
+                    register_secret(acc_proxy.get("password"))
+
+
+def scrub_secrets(text: str) -> str:
+    """Redact registered secrets and common credential patterns from log text."""
+    if not text:
+        return text
+    with _lock:
+        secrets_snapshot = sorted(_registered_secrets, key=len, reverse=True)
+    result = text
+    for secret in secrets_snapshot:
+        if secret in result:
+            result = result.replace(secret, "[REDACTED]")
+    for pattern, repl in _SECRET_PATTERNS:
+        result = pattern.sub(repl, result)
+    return result
 
 
 def _normalize_level(raw: Any) -> str:
+    """Normalize log level aliases into canonical uppercase names."""
     text = str(raw or "INFO").strip().upper()
     if text == "WARN":
         return "WARNING"
@@ -54,6 +132,7 @@ def _normalize_level(raw: Any) -> str:
 
 
 def _truncate(text: str) -> str:
+    """Strip null bytes and cap log message length to ``MAX_LINE_LENGTH``."""
     cleaned = text.replace("\x00", "")
     if len(cleaned) > MAX_LINE_LENGTH:
         return cleaned[:MAX_LINE_LENGTH] + " …[truncated]"
@@ -75,8 +154,8 @@ def append_entry(
         "id": 0,
         "ts": stamp,
         "level": norm_level,
-        "source": _truncate(str(source or "").strip())[:160],
-        "message": _truncate(str(message or "").rstrip("\r\n")),
+        "source": _truncate(scrub_secrets(str(source or "").strip()))[:160],
+        "message": _truncate(scrub_secrets(str(message or "").rstrip("\r\n"))),
     }
     with _condition:
         entry["id"] = _next_id
@@ -87,6 +166,7 @@ def append_entry(
 
 
 def _loguru_sink(message: Any) -> None:
+    """Capture structured loguru records into the ring buffer."""
     if getattr(_tls, "in_sink", False):
         return
     _tls.in_sink = True
@@ -126,9 +206,10 @@ class _StdlibRingHandler(logging.Handler):
                     msg = f"{msg}\n{self.format(record)}"
                 except Exception:
                     pass
-            ts_str = time.strftime(
-                "%Y-%m-%d %H:%M:%S", time.localtime(record.created)
-            ) + f".{int(record.msecs):03d}"
+            ts_str = (
+                time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(record.created))
+                + f".{int(record.msecs):03d}"
+            )
             append_entry(record.levelname, record.name, msg, ts=ts_str)
         except Exception:
             pass
@@ -136,19 +217,30 @@ class _StdlibRingHandler(logging.Handler):
             _tls.in_sink = False
 
 
-def install_log_capture() -> None:
+def install_log_capture(level: Optional[str] = None) -> None:
     """Idempotently attach loguru and stdlib logging ring-buffer sinks."""
-    global _installed_loguru_id, _installed_stdlib_handler  # pylint: disable=global-statement
+    global _installed_loguru_id, _installed_loguru_level, _installed_stdlib_handler  # pylint: disable=global-statement
+    target_level = _normalize_level(level) if level else "DEBUG"
     with _lock:
-        if _installed_loguru_id is None:
-            from loguru import logger  # pylint: disable=import-outside-toplevel
+        from loguru import logger  # pylint: disable=import-outside-toplevel
 
+        if _installed_loguru_id is None or (
+            level is not None and target_level != _installed_loguru_level
+        ):
+            if _installed_loguru_id is not None:
+                try:
+                    logger.remove(_installed_loguru_id)
+                except ValueError:
+                    pass
             _installed_loguru_id = logger.add(
                 _loguru_sink,
-                level="DEBUG",
+                level=target_level,
                 enqueue=False,
                 format="{message}",
+                backtrace=False,
+                diagnose=False,
             )
+            _installed_loguru_level = target_level
         if _installed_stdlib_handler is None:
             handler = _StdlibRingHandler(level=logging.INFO)
             logging.getLogger().addHandler(handler)
@@ -203,9 +295,8 @@ def seed_from_file(log_path: str, max_lines: int = 200) -> int:
     return len(parsed)
 
 
-def _matches(
-    entry: Dict[str, Any], *, min_rank: int, query_lower: str
-) -> bool:
+def _matches(entry: Dict[str, Any], *, min_rank: int, query_lower: str) -> bool:
+    """Check whether one buffered log entry matches level and search filters."""
     if min_rank > 0 and _LEVEL_RANK.get(entry["level"], 0) < min_rank:
         return False
     if query_lower:
@@ -232,7 +323,7 @@ def snapshot(
         latest_id = _next_id - 1
         buffered = len(_buffer)
         earliest_id = _buffer[0]["id"] if _buffer else latest_id + 1
-        dropped = after > 0 and buffered > 0 and after < (earliest_id - 1)
+        dropped = buffered > 0 and 0 < after < earliest_id - 1
         items = [
             dict(entry)
             for entry in _buffer
@@ -243,9 +334,10 @@ def snapshot(
         items = items[-safe_limit:]
     elif len(items) > safe_limit:
         items = items[:safe_limit]
+    cursor_id = items[-1]["id"] if items else latest_id
     return {
         "items": items,
-        "latest_id": latest_id,
+        "latest_id": cursor_id,
         "buffered": buffered,
         "max_size": MAX_BUFFERED_LINES,
         "dropped": dropped,
@@ -290,3 +382,4 @@ def reset_for_tests() -> None:
         _buffer.clear()
         _next_id = 1
         _seeded_paths.clear()
+        _registered_secrets.clear()

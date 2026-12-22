@@ -119,9 +119,7 @@ class DownloadBudgetTestCase(unittest.TestCase):
                 await budget.acquire(dc_id=4, size_bytes=1024 * 1024, small=False)
             )
             # Oversized request bypasses instead of deadlocking.
-            self.assertFalse(
-                await budget.acquire(dc_id=2, size_bytes=2 * 1024 * 1024)
-            )
+            self.assertFalse(await budget.acquire(dc_id=2, size_bytes=2 * 1024 * 1024))
             budget.release(dc_id=2, size_bytes=1024 * 1024, small=False)
             budget.release(dc_id=2, size_bytes=1024 * 1024, small=True)
             budget.release(dc_id=4, size_bytes=1024 * 1024, small=False)
@@ -219,7 +217,9 @@ class PacingAndPoolRecycleTestCase(unittest.TestCase):
                 self.assertFalse(slot.retiring)
                 pool.note_cancelled_response(slot, 128 * 1024, fast=False)
                 self.assertTrue(slot.retiring)
-                self.assertIsNone(pool._pick_slot_locked())  # pylint: disable=protected-access
+                self.assertIsNone(
+                    pool._pick_slot_locked()
+                )  # pylint: disable=protected-access
                 await pool.release(slot)
                 await asyncio.sleep(0)
                 self.assertTrue(slot.dead)
@@ -331,3 +331,37 @@ class AccountPoolPremiumTestCase(unittest.TestCase):
         self.assertEqual(snap["premium"]["byte_budget_mb"], 16)
         self.assertFalse(snap["free"]["is_premium"])
         self.assertEqual(snap["free"]["byte_budget_mb"], 2)
+
+
+class DownloadBudgetHotConfigTestCase(unittest.TestCase):
+    def test_small_bucket_toggle_keeps_release_target(self):
+        budget = DownloadByteBudget(1024 * 1024)
+
+        async def _run():
+            self.assertTrue(await budget.acquire(dc_id=2, size_bytes=1024, small=True))
+            self.assertEqual(
+                budget.snapshot()["buckets"][0]["small"], True  # noqa: E712
+            )
+            budget.set_limit(1024 * 1024, small_bucket=False)
+            budget.release(dc_id=2, size_bytes=1024, small=True)
+            snap = budget.snapshot()
+            self.assertEqual(snap["buckets"][0]["used_bytes"], 0)
+            self.assertEqual(snap["buckets"][0]["small"], True)  # noqa: E712
+
+        asyncio.run(_run())
+
+    def test_limit_shrink_wakes_oversized_waiter_instead_of_deadlock(self):
+        budget = DownloadByteBudget(1024)
+
+        async def _run():
+            self.assertTrue(await budget.acquire(dc_id=2, size_bytes=1024))
+            waiter = asyncio.create_task(budget.acquire(dc_id=2, size_bytes=1024))
+            await asyncio.sleep(0)
+            self.assertFalse(waiter.done())
+            budget.set_limit(512)
+            self.assertFalse(await asyncio.wait_for(waiter, timeout=0.5))
+            self.assertEqual(budget.snapshot()["buckets"][0]["waiting"], 0)
+            budget.release(dc_id=2, size_bytes=1024)
+            self.assertEqual(budget.snapshot()["buckets"][0]["used_bytes"], 0)
+
+        asyncio.run(_run())

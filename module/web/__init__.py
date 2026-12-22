@@ -127,7 +127,7 @@ def run_web_server(app: Application):
                 "waitress is not installed; falling back to Flask threaded dev server."
             )
         else:
-            waitress.serve(flask_app, host=host, port=port, threads=16)
+            waitress.serve(flask_app, host=host, port=port, threads=32)
             return
 
     flask_app.run(
@@ -168,7 +168,8 @@ def init_web(app: Application):
                 "remote access will be blocked until web_login_secret is configured."
             )
 
-        log_stream.install_log_capture()
+        log_stream.register_app_secrets(app)
+        log_stream.install_log_capture(level=str(getattr(app, "log_level", "INFO")))
         if not _flask_app.config.get("TESTING"):
             log_dir = str(getattr(app, "log_file_path", "") or "")
             if log_dir:

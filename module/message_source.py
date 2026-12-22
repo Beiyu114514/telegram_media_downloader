@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import math
 import re
+from collections import deque
 from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Iterable, Optional, Sequence, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -506,7 +507,12 @@ async def iter_incremental_messages(
 ) -> AsyncGenerator[Any, None]:
     """Yield messages newer than ``last_seen_message_id`` in ascending ID order."""
     if source_topic_id > 0:
-        collected = []
+        # Search returns newest-first; keep only the oldest ``limit`` messages
+        # after the cursor so a long topic cannot grow an unbounded list.
+        bounded_limit = max(1, int(limit or 100))
+        collected: deque[Any] = deque(maxlen=bounded_limit)
+        scanned = 0
+        max_scan = max(bounded_limit * 20, 2000)
         async for message in search_messages_raw(
             client,
             chat_id,
@@ -515,11 +521,12 @@ async def iter_incremental_messages(
             limit=0,
             node=node,
         ):
-            if int(getattr(message, "id", 0) or 0) > last_seen_message_id:
-                collected.append(message)
-        collected.sort(key=lambda msg: int(getattr(msg, "id", 0) or 0))
-        if limit and limit > 0:
-            collected = collected[:limit]
+            if int(getattr(message, "id", 0) or 0) <= last_seen_message_id:
+                continue
+            collected.appendleft(message)
+            scanned += 1
+            if scanned >= max_scan:
+                break
         for message in collected:
             yield message
         return

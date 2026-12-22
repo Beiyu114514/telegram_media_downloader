@@ -24,58 +24,196 @@ MAX_CUSTOM_RULES = 200
 _HARD_SCORE = 100
 
 
+def _parse_brace_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int]:
+    """Parse ``{m,n}`` at ``idx`` returning ``(is_quant, is_repeating, end_idx)``."""
+    close = pattern.find("}", idx + 1)
+    if close == -1:
+        return False, False, idx
+    body = pattern[idx + 1 : close]
+    if not body:
+        return False, False, idx
+    parts = body.split(",")
+    if len(parts) == 1:
+        if not parts[0].isdigit():
+            return False, False, idx
+        count = int(parts[0])
+        return True, count > 1, close
+    if (
+        len(parts) == 2
+        and (parts[0] == "" or parts[0].isdigit())
+        and (parts[1] == "" or parts[1].isdigit())
+    ):
+        if parts[0] == "" and parts[1] == "":
+            return False, False, idx
+        upper = int(parts[1]) if parts[1] else None
+        is_rep = upper is None or upper > 1
+        return True, is_rep, close
+    return False, False, idx
+
+
+def _skip_group_header(pattern: str, idx: int) -> tuple[bool, int]:
+    """Skip ``(?...)`` group header after ``(``; return ``(is_backref, next_idx)``."""
+    length = len(pattern)
+    if idx >= length or pattern[idx] != "?":
+        return False, idx
+    idx += 1
+    if idx >= length:
+        return False, idx
+    ch = pattern[idx]
+    if ch == "<":
+        idx += 1
+        if idx < length and pattern[idx] in ("=", "!"):
+            return False, idx + 1
+        return False, idx
+    if ch == "P":
+        idx += 1
+        if idx < length and pattern[idx] == "<":
+            end_name = pattern.find(">", idx + 1)
+            return False, (end_name + 1 if end_name != -1 else idx)
+        if idx < length and pattern[idx] == "=":
+            return True, idx + 1
+        return False, idx
+    if ch in (":", "=", "!"):
+        return False, idx + 1
+    while idx < length and pattern[idx] in "aiLmsux-":
+        idx += 1
+    if idx < length and pattern[idx] == ":":
+        idx += 1
+    return False, idx
+
+
+def _parse_group_close_quantifier(pattern: str, idx: int) -> tuple[bool, bool, int]:
+    """Parse optional quantifier right after ``)`` -> ``(is_rep, is_opt, advance)``."""
+    next_ch = pattern[idx + 1] if idx + 1 < len(pattern) else ""
+    if next_ch in ("+", "*"):
+        return True, False, 2
+    if next_ch == "?":
+        return False, True, 2
+    if next_ch == "{":
+        is_q, is_rep, end_brace = _parse_brace_quantifier(pattern, idx + 1)
+        if is_q:
+            return is_rep, not is_rep, end_brace - idx + 1
+    return False, False, 1
+
+
 def _has_redos_risk(pattern: str) -> bool:
-    """Detect nested/overlapping quantifiers across parenthesized groups."""
+    """Detect catastrophic/polynomial backtracking patterns (ReDoS risk)."""
+    # pylint: disable=too-many-branches,too-many-statements
     in_class = False
     escaped = False
-    stack: list[dict[str, Any]] = [{"has_quant": False, "has_alt": False}]
+    stack: list[dict[str, Any]] = [
+        {"has_quant": False, "has_alt": False, "prev_unbounded": False}
+    ]
+    unbounded_wildcards = 0
+    last_atom_was_dot = False
+    last_token_was_quant = False
     idx = 0
     length = len(pattern)
     while idx < length:
         ch = pattern[idx]
         if escaped:
+            if not in_class and ch in "123456789":
+                return True
             escaped = False
+            last_atom_was_dot = False
+            last_token_was_quant = False
             idx += 1
             continue
         if ch == "\\":
             escaped = True
             idx += 1
             continue
-        if ch == "[":
+        if ch == "[" and not in_class:
             in_class = True
             idx += 1
             continue
         if ch == "]" and in_class:
             in_class = False
+            nxt = pattern[idx + 1] if idx + 1 < length else ""
+            if nxt not in ("+", "*", "{"):
+                stack[-1]["prev_unbounded"] = False
+            last_atom_was_dot = False
+            last_token_was_quant = False
             idx += 1
             continue
         if in_class:
             idx += 1
             continue
         if ch == "(":
-            stack.append({"has_quant": False, "has_alt": False})
-            idx += 1
+            stack.append(
+                {"has_quant": False, "has_alt": False, "prev_unbounded": False}
+            )
+            last_atom_was_dot = False
+            last_token_was_quant = False
+            is_backref, idx = _skip_group_header(pattern, idx + 1)
+            if is_backref:
+                return True
             continue
         if ch == ")" and len(stack) > 1:
             group = stack.pop()
-            next_ch = pattern[idx + 1] if idx + 1 < length else ""
-            is_quantified = next_ch in "+*{"
-            if is_quantified and (group["has_quant"] or group["has_alt"]):
+            is_rep, is_opt, advance = _parse_group_close_quantifier(pattern, idx)
+            if is_rep and (
+                group["has_quant"] or group["has_alt"] or stack[-1]["prev_unbounded"]
+            ):
                 return True
-            if is_quantified or next_ch == "?":
+            if is_rep or is_opt or group["has_quant"]:
                 stack[-1]["has_quant"] = True
-            if group["has_quant"]:
-                stack[-1]["has_quant"] = True
-            idx += 1
+            stack[-1]["prev_unbounded"] = is_rep
+            last_atom_was_dot = False
+            last_token_was_quant = is_rep or is_opt
+            idx += advance
             continue
         if ch == "|":
             stack[-1]["has_alt"] = True
-        elif ch in "+*":
+            stack[-1]["prev_unbounded"] = False
+            last_atom_was_dot = False
+            last_token_was_quant = False
+            idx += 1
+            continue
+        if ch in "+*":
             stack[-1]["has_quant"] = True
-        elif ch == "{":
-            close = pattern.find("}", idx + 1)
-            if close != -1 and "," in pattern[idx + 1 : close]:
+            if stack[-1]["prev_unbounded"]:
+                return True
+            stack[-1]["prev_unbounded"] = True
+            if last_atom_was_dot:
+                unbounded_wildcards += 1
+                if unbounded_wildcards >= 4:
+                    return True
+            last_atom_was_dot = False
+            last_token_was_quant = True
+            idx += 1
+            continue
+        if ch == "?":
+            if not last_token_was_quant:
                 stack[-1]["has_quant"] = True
+                stack[-1]["prev_unbounded"] = False
+            last_atom_was_dot = False
+            last_token_was_quant = True
+            idx += 1
+            continue
+        if ch == "{":
+            is_q, is_rep, end_brace = _parse_brace_quantifier(pattern, idx)
+            if is_q:
+                stack[-1]["has_quant"] = True
+                if is_rep and stack[-1]["prev_unbounded"]:
+                    return True
+                stack[-1]["prev_unbounded"] = is_rep
+                if is_rep and last_atom_was_dot:
+                    unbounded_wildcards += 1
+                    if unbounded_wildcards >= 4:
+                        return True
+                last_atom_was_dot = False
+                last_token_was_quant = True
+                idx = end_brace + 1
+                continue
+        nxt = pattern[idx + 1] if idx + 1 < length else ""
+        if not (
+            nxt in ("+", "*")
+            or (nxt == "{" and _parse_brace_quantifier(pattern, idx + 1)[1])
+        ):
+            stack[-1]["prev_unbounded"] = False
+        last_atom_was_dot = ch == "."
+        last_token_was_quant = False
         idx += 1
     return False
 
@@ -124,10 +262,13 @@ AD_RULE_PACKS: dict[str, dict[str, Any]] = {
                 "sponsor_tag",
                 4,
                 re.compile(
-                    r"(?:^|[\s\W])(?:#(?:ad|ads|sponsored|promo|广告|推广|赞助)(?=$|[\s\W])|"
+                    r"(?:"
+                    r"#(?:(?:ad|ads|sponsored|promo)(?![A-Za-z0-9_])|广告|推广|赞助)|"
                     r"\[(?:广告|赞助|推广|sponsored|paid\s+promotion)\]|"
-                    r"(?:^|[\s\W])(?:sponsored|paid\s+promotion)(?=$|[\s\W])|"
-                    r"广告位招租|商务合作|合作联系|推广合作|(?<!\w)реклама(?!\w))",
+                    r"(?<![A-Za-z0-9_])(?:sponsored|paid\s+promotion)(?![A-Za-z0-9_])|"
+                    r"广告位招租|商务合作|合作联系|推广合作|"
+                    r"(?<!\w)реклама(?!\w)"
+                    r")",
                     re.I,
                 ),
                 "Explicit ad or sponsorship marker",
@@ -170,8 +311,8 @@ AD_RULE_PACKS: dict[str, dict[str, Any]] = {
                 "promo_query_url",
                 2,
                 re.compile(
-                    r"https?://\S+[?&](?:aff|invite|promo|utm_campaign|"
-                    r"ref=[A-Za-z0-9_-]{6,})(?:=|&|$)",
+                    r"https?://\S+[?&](?:(?:aff|invite|promo|utm_campaign)(?:=|&|\s|$)|"
+                    r"ref=[A-Za-z0-9_-]{6,}(?=&|\s|$))",
                     re.I,
                 ),
                 "Affiliate or referral URL parameter",
@@ -686,6 +827,7 @@ def strip_ad_lines(
     *,
     sender_ids: Optional[set[str]] = None,
     urls: Optional[list[str]] = None,
+    message: Any = None,
 ) -> str:
     """Remove explicit replacement strings and lines triggering ad rules."""
     if not text:
@@ -696,17 +838,42 @@ def strip_ad_lines(
         if token:
             cleaned = cleaned.replace(token, "")
 
+    eff_senders = (
+        sender_ids
+        if sender_ids is not None
+        else (_extract_sender_ids(message) if message is not None else None)
+    )
+    eff_urls = (
+        urls
+        if urls is not None
+        else (_extract_urls(cleaned, message) if message is not None else None)
+    )
     whole = evaluate_content(
-        text=cleaned, policy=policy, sender_ids=sender_ids, urls=urls
+        text=cleaned, policy=policy, sender_ids=eff_senders, urls=eff_urls
     )
     if whole.whitelisted or not whole.matched:
         return cleaned.strip()
 
-    kept_lines: list[str] = []
-    for line in cleaned.splitlines():
-        line_decision = evaluate_content(text=line, policy=policy)
-        if not line_decision.reasons and not line_decision.matched:
-            kept_lines.append(line)
+    lines = cleaned.splitlines()
+    evaluated = [(line, evaluate_content(text=line, policy=policy)) for line in lines]
+    # First pass: drop only lines that individually match the policy (preserving
+    # benign lines with incidental sub-threshold cues).
+    kept_first = [line for line, dec in evaluated if dec.whitelisted or not dec.matched]
+    first_result = "\n".join(kept_first).strip()
+    if len(kept_first) < len(lines):
+        recheck = evaluate_content(
+            text=first_result, policy=policy, sender_ids=eff_senders
+        )
+        if recheck.whitelisted or not recheck.matched:
+            return first_result
+
+    # Second pass: when multiple sub-threshold lines combined to trip the whole
+    # caption, strip the contributing lines while keeping whitelisted/clean ones.
+    kept_lines = [
+        line
+        for line, dec in evaluated
+        if dec.whitelisted or (not dec.reasons and not dec.matched)
+    ]
     return "\n".join(kept_lines).strip()
 
 

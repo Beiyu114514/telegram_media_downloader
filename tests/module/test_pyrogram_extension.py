@@ -909,11 +909,17 @@ class ProcCacheForwardTestCase(unittest.TestCase):
         self.assertEqual(result, ForwardStatus.CacheForward)
 
         node.download_status = {1: DownloadStatus.SuccessDownload}
-        node.upload_status = {1: UploadStatus.SkipUpload}
+        node.upload_status = {1: None}
         result = _run(
             pe.proc_cache_forward(mock.Mock(), node, message, True, mock.Mock())
         )
         self.assertEqual(result, ForwardStatus.CacheForward)
+
+        node.upload_status = {1: UploadStatus.SkipUpload}
+        result = _run(
+            pe.proc_cache_forward(mock.Mock(), node, message, True, mock.Mock())
+        )
+        self.assertEqual(result, ForwardStatus.SkipForward)
 
     def test_send_media_group_success_and_reply(self):
         node = self._node()

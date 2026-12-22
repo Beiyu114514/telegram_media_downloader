@@ -3,7 +3,9 @@
 # pylint: disable=too-many-lines
 
 import asyncio
+import errno
 import html
+import io
 import os
 import secrets
 import tempfile
@@ -87,13 +89,38 @@ def _build_validation_filter() -> Filter:
     return validator
 
 
+_DOWNLOADABLE_MEDIA_TYPES = frozenset(
+    {
+        "photo",
+        "video",
+        "document",
+        "audio",
+        "voice",
+        "video_note",
+        "animation",
+        "sticker",
+    }
+)
+
+
 def _user_target_id(message: Any):
-    """Return the user/chat id to reply to for a Pyrogram message."""
+    """Return the user/chat id to reply to for a Pyrogram message.
+
+    CallbackQuery.message is authored by the bot itself (``from_user.is_bot=True``),
+    so fall back to ``message.chat.id`` when ``from_user`` is a bot or matches
+    our own bot id.
+    """
     from_user = getattr(message, "from_user", None)
-    if from_user is not None and getattr(from_user, "id", None) is not None:
-        return from_user.id
     chat = getattr(message, "chat", None)
-    return getattr(chat, "id", None)
+    chat_id = getattr(chat, "id", None)
+    if from_user is not None and getattr(from_user, "id", None) is not None:
+        is_bot = bool(getattr(from_user, "is_bot", False))
+        self_bot_id = getattr(getattr(_bot, "bot_info", None), "id", None)
+        if is_bot or (self_bot_id is not None and from_user.id == self_bot_id):
+            if chat_id is not None:
+                return chat_id
+        return from_user.id
+    return chat_id
 
 
 def _callback_user_id(query: Any):
@@ -343,16 +370,17 @@ class DownloadBot:
         """Stop an active listen_forward rule (SQLite subscription or runtime node)."""
         return bot_sync.stop_listen_rule(self, chat_id_str)
 
-    def stop_task(self, task_id: str):
-        """Stop task"""
+    def stop_task(self, task_id: str, task_type: Optional[TaskType] = None):
+        """Stop one task or all tasks, optionally restricted to a task type."""
         with self._get_state_lock():
             if task_id == "all":
                 for value in list(self.task_node.values()):
-                    value.stop_transmission()
+                    if task_type is None or value.task_type is task_type:
+                        value.stop_transmission()
             else:
                 try:
                     task = self.task_node.get(int(task_id))
-                    if task:
+                    if task and (task_type is None or task.task_type is task_type):
                         task.stop_transmission()
                 except Exception:
                     pass
@@ -361,11 +389,14 @@ class DownloadBot:
         """Update reply message"""
         while self.is_running:
             for _, value in self.task_node.copy().items():
-                if value.is_running:
+                if value.is_running and not value.is_finish():
                     await report_bot_status(self.bot, value)
 
             for key, value in self.task_node.copy().items():
                 if value.is_running and value.is_finish():
+                    # Bypass the 1s throttle so the terminal card is not lost
+                    # right before the node is removed.
+                    await report_bot_status(self.bot, value, immediate_reply=True)
                     self.remove_task_node(key)
             await asyncio.sleep(3)
 
@@ -378,25 +409,43 @@ class DownloadBot:
         return True
 
     def update_config(self):
-        """Atomically persist bot configuration."""
+        """Atomically persist bot configuration with single-file mount fallback."""
         self.config["download_filter"] = self.download_filter
         target_dir = os.path.dirname(os.path.abspath(self.config_path)) or "."
         os.makedirs(target_dir, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=".bot_yaml_", suffix=".tmp", dir=target_dir
-        )
+        buf = io.StringIO()
+        self._yaml.dump(self.config, buf)
+        rendered = buf.getvalue()
+        tmp_path: Optional[str] = None
         try:
+            fd, tmp_path = tempfile.mkstemp(
+                prefix=".bot_yaml_", suffix=".tmp", dir=target_dir
+            )
             with os.fdopen(fd, "w", encoding="utf-8") as yaml_file:
-                self._yaml.dump(self.config, yaml_file)
+                yaml_file.write(rendered)
                 yaml_file.flush()
                 os.fsync(yaml_file.fileno())
             os.replace(tmp_path, self.config_path)
+            return
+        except OSError as exc:
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+            if exc.errno not in (errno.EBUSY, errno.EXDEV, errno.EACCES, errno.EROFS):
+                raise
         except Exception:
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+            if tmp_path:
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
             raise
+        with open(self.config_path, "w", encoding="utf-8") as yaml_file:
+            yaml_file.write(rendered)
+            yaml_file.flush()
+            os.fsync(yaml_file.fileno())
 
     async def start(
         self,
@@ -556,10 +605,29 @@ class DownloadBot:
                 filters=pyrogram.filters.command(["sub"]) & user_filter,
             )
         )
+        downloadable_media_filter = (
+            pyrogram.filters.photo
+            | pyrogram.filters.video
+            | pyrogram.filters.document
+            | pyrogram.filters.audio
+            | pyrogram.filters.voice
+            | pyrogram.filters.video_note
+            | pyrogram.filters.animation
+            | pyrogram.filters.sticker
+        )
+        self.bot.add_handler(
+            MessageHandler(
+                _dispatch_wizard_input,
+                filters=pyrogram.filters.text & user_filter,
+            ),
+            group=-1,
+        )
         self.bot.add_handler(
             MessageHandler(
                 download_forward_media,
-                filters=pyrogram.filters.private & pyrogram.filters.media & user_filter,
+                filters=pyrogram.filters.private
+                & downloadable_media_filter
+                & user_filter,
             )
         )
         self.bot.add_handler(
@@ -567,13 +635,6 @@ class DownloadBot:
                 download_from_link,
                 filters=pyrogram.filters.regex(r"^https://t\.me(/|$)") & user_filter,
             )
-        )
-        self.bot.add_handler(
-            MessageHandler(
-                handle_wizard_input,
-                filters=pyrogram.filters.text & user_filter,
-            ),
-            group=1,
         )
         self.bot.add_handler(
             CallbackQueryHandler(on_query_handler, filters=user_filter)
@@ -605,6 +666,7 @@ async def stop_download_bot():
     if getattr(_bot, "_config_loaded", False):
         _bot.update_config()
     _bot.is_running = False
+    bot_sync.dm_intake.cancel_pending()
     if _bot.reply_task:
         _bot.reply_task.cancel()
     _bot.stop_task("all")
@@ -921,7 +983,11 @@ async def download_forward_media(
     client: pyrogram.Client, message: pyrogram.types.Message
 ):
     """Queue media forwarded directly in a private chat (with album aggregation)."""
-    if message.media and getattr(message, message.media.value):
+    media_type = getattr(getattr(message, "media", None), "value", None)
+    if (
+        media_type in _DOWNLOADABLE_MEDIA_TYPES
+        and getattr(message, media_type, None) is not None
+    ):
         await bot_sync.dm_intake.enqueue(_bot, client, message)
         return
     await client.send_message(
@@ -1577,6 +1643,15 @@ async def _resolve_latest_range(chat_id_or_link: str, count: int) -> Tuple[int, 
 async def handle_wizard_input(client: pyrogram.Client, message: pyrogram.types.Message):
     """Delegate wizard text input handling to module.bot_wizard."""
     return await bot_wizard.handle_wizard_input(_wizard_deps(), client, message)
+
+
+async def _dispatch_wizard_input(
+    client: pyrogram.Client, message: pyrogram.types.Message
+):
+    """Run wizard text handler in group -1 and stop propagation when consumed."""
+    consumed = await handle_wizard_input(client, message)
+    if consumed:
+        raise pyrogram.StopPropagation
 
 
 async def stop(client: pyrogram.Client, message: pyrogram.types.Message):

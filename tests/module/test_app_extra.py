@@ -223,7 +223,9 @@ class ApplicationConfigTestCase(unittest.TestCase):
         self.assertTrue(app.need_skip_message(cfg, 1))
         self.assertTrue(app.exec_filter(cfg, MetaData()))
         cfg.download_filter = "x == 1"
-        with mock.patch.object(app.download_filter, "exec", return_value=False):
+        with mock.patch.object(
+            app.download_filter, "eval_with_meta_data", return_value=False
+        ):
             self.assertFalse(app.exec_filter(cfg, MetaData()))
 
         app.filter_advertisement_list = ["spam"]
@@ -344,3 +346,24 @@ class ApplicationConfigTestCase(unittest.TestCase):
             self.assertEqual(speed_limiter.get_global_speed_limit_kbps(), 0)
         finally:
             speed_limiter.set_global_speed_limit_kbps(0)
+
+
+class WebCookieSecureConfigTestCase(unittest.TestCase):
+    def _config(self, value):
+        return {
+            "api_id": 1,
+            "api_hash": "hash",
+            "media_types": ["video"],
+            "file_formats": {"video": ["all"]},
+            "web_cookie_secure": value,
+        }
+
+    def test_web_cookie_secure_parsed_from_config(self):
+        app = Application("", "")
+        self.assertFalse(app.web_cookie_secure)
+        app.assign_config(self._config(True))
+        self.assertTrue(app.web_cookie_secure)
+        app.assign_config(self._config("false"))
+        self.assertFalse(app.web_cookie_secure)
+        app.assign_config(self._config("yes"))
+        self.assertTrue(app.web_cookie_secure)

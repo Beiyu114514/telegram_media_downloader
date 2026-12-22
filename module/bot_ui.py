@@ -407,6 +407,17 @@ def build_listen_payload(rules: List[dict]) -> Tuple[str, InlineKeyboardMarkup]:
     return "\n".join(lines), InlineKeyboardMarkup(buttons)
 
 
+def _truncate_html_card(lines: List[str], limit: int = 4000) -> str:
+    """Join card lines and trim whole trailing lines under Telegram's UTF-16 cap."""
+    text = "\n".join(lines)
+    if len(text.encode("utf-16-le")) // 2 <= limit:
+        return text
+    trimmed = list(lines)
+    while len(trimmed) > 3 and len("\n".join(trimmed).encode("utf-16-le")) // 2 > limit:
+        trimmed.pop()
+    return "\n".join(trimmed) + "\n…"
+
+
 def build_link_info_payload(
     *,
     entity: Any,
@@ -440,8 +451,10 @@ def build_link_info_payload(
         lines.append("")
         lines.append(f"📨 <b>{_t('Message')}</b> <code>#{message_id}</code>")
         for key, value in meta_items.items():
+            key_text = clip_label(str(key), 80)
+            value_text = clip_label(str(value or ""), 240)
             lines.append(
-                f"• <code>{html.escape(str(key))}</code>: {html.escape(str(value or None))}"
+                f"• <code>{html.escape(key_text)}</code>: {html.escape(value_text)}"
             )
 
     buttons: List[List[InlineKeyboardButton]] = []
@@ -462,7 +475,7 @@ def build_link_info_payload(
             InlineKeyboardButton(f"🏠 {_t('Main Menu')}", callback_data="menu:home"),
         ]
     )
-    return "\n".join(lines), InlineKeyboardMarkup(buttons)
+    return _truncate_html_card(lines), InlineKeyboardMarkup(buttons)
 
 
 def build_filter_payload(download_filter: str) -> Tuple[str, InlineKeyboardMarkup]:

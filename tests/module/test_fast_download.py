@@ -467,7 +467,9 @@ class FastDownloadTestCase(unittest.TestCase):
             ) as restart_mock:
                 await session.recv_worker()
                 self.assertTrue(waiter.event.is_set())
-                self.assertIsNotNone(session._restart_task)  # pylint: disable=protected-access
+                self.assertIsNotNone(
+                    session._restart_task
+                )  # pylint: disable=protected-access
                 await session._restart_task  # pylint: disable=protected-access
                 restart_mock.assert_awaited_once()
 
@@ -615,7 +617,9 @@ class FastDownloadTestCase(unittest.TestCase):
 
     def test_pool_upgrades_stock_primary_session_to_resilient(self):
         client = _FakeClient(max_concurrent_transmissions=2)
-        stock_primary = object.__new__(fd._STOCK_SESSION)  # pylint: disable=protected-access
+        stock_primary = object.__new__(
+            fd._STOCK_SESSION
+        )  # pylint: disable=protected-access
         stock_primary.auth_key = b"k" * 256
         stock_primary.test_mode = False
         stock_primary.connection = None
@@ -644,3 +648,107 @@ class FastDownloadTestCase(unittest.TestCase):
                 await pool.close()
 
         asyncio.run(_run())
+
+
+class Batch2TransportHardeningTestCase(unittest.TestCase):
+    def tearDown(self):
+        asyncio.run(fd.close_all_pools())
+
+    def test_adaptive_base_depth_hot_update_keeps_state_consistent(self):
+        ctrl = fd.AdaptivePipelineController(base_depth=4)
+        ctrl.set_base_depth(16)
+        self.assertEqual(ctrl.snapshot()["current_depth"], 16)
+        ctrl.on_flood_wait()
+        self.assertEqual(ctrl.snapshot()["current_depth"], 8)
+        ctrl.set_base_depth(32)
+        self.assertEqual(ctrl.snapshot()["current_depth"], 8)
+        ctrl.set_base_depth(2)
+        self.assertEqual(ctrl.snapshot()["current_depth"], 2)
+
+    def test_send_cancel_during_write_drops_result_entry(self):
+        async def _run():
+            client = SimpleNamespace(disconnect_handler=None)
+            session = fd.ResilientSession(client, 2, b"k" * 256, False, is_media=True)
+            session.connection = SimpleNamespace(
+                send=mock.AsyncMock(side_effect=asyncio.CancelledError())
+            )
+            with self.assertRaises(asyncio.CancelledError):
+                await session.send(raw.functions.Ping(ping_id=0))
+            self.assertEqual(session.results, {})
+
+        asyncio.run(_run())
+
+    def test_recv_disconnect_wakes_connection_error_before_restart(self):
+        async def _run():
+            client = SimpleNamespace(disconnect_handler=None)
+            session = fd.ResilientSession(client, 2, b"k" * 256, False, is_media=True)
+            session.connection = SimpleNamespace(
+                recv=mock.AsyncMock(return_value=None),
+                close=mock.AsyncMock(),
+            )
+            session.is_started.set()
+            result = SimpleNamespace(event=asyncio.Event(), value=None)
+            session.results[1] = result
+            with mock.patch.object(session, "restart", new=mock.AsyncMock()):
+                await session.recv_worker()
+                self.assertIsInstance(result.value, ConnectionError)
+                self.assertFalse(session.is_started.is_set())
+                await session._restart_task
+
+        asyncio.run(_run())
+
+    def test_cdn_pool_close_stops_primary_slot(self):
+        async def _run():
+            session = _FakeSession()
+            pool = fd._DCSessionPool(  # pylint: disable=protected-access
+                SimpleNamespace(), 2, 1, is_cdn=True
+            )
+            pool._slots.append(  # pylint: disable=protected-access
+                fd._SessionSlot(
+                    session, is_primary=True
+                )  # pylint: disable=protected-access
+            )
+            await pool.close()
+            self.assertTrue(session.stopped)
+
+        asyncio.run(_run())
+
+    def test_import_dc_authorization_stops_session_on_error(self):
+        async def _run():
+            client = SimpleNamespace(invoke=mock.AsyncMock(side_effect=OSError("boom")))
+            pool = fd._DCSessionPool(client, 3, 1)  # pylint: disable=protected-access
+            session = SimpleNamespace(stop=mock.AsyncMock())
+            with self.assertRaises(OSError):
+                await pool._import_dc_authorization(
+                    session
+                )  # pylint: disable=protected-access
+            session.stop.assert_awaited_once()
+
+        asyncio.run(_run())
+
+    def test_unordered_empty_high_chunk_does_not_truncate_lower_chunks(self):
+        client = _FakeClient(max_concurrent_transmissions=2)
+
+        async def _fake_fetch(_cli, _loc, _dc, offset, *_a, **_kw):
+            idx = offset // fd.CHUNK_SIZE
+            if idx == 1:
+                return b""
+            await asyncio.sleep(0.05)
+            return b"A" * fd.CHUNK_SIZE
+
+        async def _run():
+            out: list[int] = []
+            with mock.patch.object(
+                fd, "_fetch_chunk_with_failover", side_effect=_fake_fetch
+            ):
+                async for idx, _chunk in fd.iter_file_chunks_unordered(
+                    client,
+                    _doc_file_id(dc_id=2),
+                    expected_size=2 * fd.CHUNK_SIZE,
+                    chunk_indices=[0, 1],
+                    pipeline_depth=2,
+                ):
+                    out.append(idx)
+            return out
+
+        self.assertEqual(asyncio.run(_run()), [0])

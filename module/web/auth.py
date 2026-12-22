@@ -22,6 +22,8 @@ LOGIN_SECRET_KEY = "TMD_LOGIN_SECRET"
 WEB_HOST_KEY = "TMD_WEB_HOST"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
 MAX_PASSWORD_LENGTH = 1024
+CSRF_HEADER = "X-Requested-With"
+CSRF_HEADER_VALUE = "XMLHttpRequest"
 
 login_manager = LoginManager()
 _session_lock = threading.Lock()
@@ -133,19 +135,46 @@ def is_allowed_host() -> bool:
 
 
 def is_same_origin_request() -> bool:
-    """Reject cross-site state-changing browser requests."""
+    """Reject cross-site state-changing browser requests.
+
+    Browsers cannot attach a custom request header to a cross-site ``POST``
+    without a CORS preflight, so ``X-Requested-With`` acts as the CSRF token.
+    When Origin/Referer are present they must also match the request scheme and
+    host exactly.
+    """
+    if (
+        request.headers.get(CSRF_HEADER) or ""
+    ).strip().lower() != CSRF_HEADER_VALUE.lower():
+        return False
+
     sec_fetch_site = (request.headers.get("Sec-Fetch-Site") or "").strip().lower()
     if sec_fetch_site and sec_fetch_site not in ("same-origin", "none"):
         return False
+
+    def _matches(raw_value: str) -> bool:
+        try:
+            parsed = urlparse(raw_value)
+        except ValueError:
+            return False
+        if not parsed.netloc or parsed.username or parsed.password:
+            return False
+        return (
+            parsed.scheme.lower() == request.scheme.lower()
+            and parsed.netloc.lower() == (request.host or "").lower()
+        )
+
     origin = (request.headers.get("Origin") or "").strip()
-    if not origin:
-        return True
-    try:
-        parsed_origin = urlparse(origin)
-        origin_host = (parsed_origin.netloc or "").lower()
-    except ValueError:
-        return False
-    return bool(origin_host) and origin_host == (request.host or "").lower()
+    if origin:
+        return False if origin == "null" else _matches(origin)
+
+    referer = (request.headers.get("Referer") or "").strip()
+    if referer:
+        return _matches(referer)
+
+    # Non-browser clients (or older browsers) that already supplied the custom
+    # header are considered same-origin; a forged header is not sendable by a
+    # cross-site simple request.
+    return True
 
 
 def read_authorized() -> bool:

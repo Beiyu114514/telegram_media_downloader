@@ -205,4 +205,29 @@ describe('ConfigPanel filter fixes', () => {
     await flushPromises()
     expect(speedInput.attributes('aria-invalid')).toBe('true')
   })
+
+  it('accepts pipeline_depth up to 32 matching backend MAX_PIPELINE_DEPTH', async () => {
+    const cfg32 = JSON.parse(JSON.stringify(mockConfigResponse))
+    cfg32.values.pipeline_depth = 32
+    config.value = cfg32
+    mockedApi.getConfig.mockResolvedValue(JSON.parse(JSON.stringify(cfg32)))
+
+    const wrapper = mount(ConfigPanel)
+    await flushPromises()
+
+    const transportTab = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('429'))!
+    await transportTab.trigger('click')
+    await flushPromises()
+
+    const pipeInput = wrapper.find('#config-pipeline-depth')
+    expect(pipeInput.exists()).toBe(true)
+    expect(pipeInput.attributes('max')).toBe('32')
+    expect(pipeInput.attributes('aria-invalid')).toBeUndefined()
+
+    await pipeInput.setValue('33')
+    await flushPromises()
+    expect(pipeInput.attributes('aria-invalid')).toBe('true')
+  })
 })

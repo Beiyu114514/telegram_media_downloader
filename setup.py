@@ -1,6 +1,21 @@
+from pathlib import Path
+
 from setuptools import find_packages, setup
 
 from utils import __version__
+
+_REQUIREMENTS = []
+for _line in (
+    (Path(__file__).parent / "requirements.txt")
+    .read_text(encoding="utf-8")
+    .splitlines()
+):
+    _line = _line.strip()
+    if not _line or _line.startswith("#"):
+        continue
+    if _line.startswith(("http://", "https://")):
+        _line = f"pyrogram @ {_line}"
+    _REQUIREMENTS.append(_line)
 
 setup(
     name="telegram-media-downloader",
@@ -12,6 +27,15 @@ setup(
     download_url="https://github.com/tangyoha/telegram_media_downloader/releases/latest",
     py_modules=["media_downloader"],
     packages=find_packages(exclude=("tests*", "web-ui*")),
+    package_data={
+        "module": [
+            "static/ui/*",
+            "static/ui/assets/*",
+        ]
+    },
+    include_package_data=True,
+    install_requires=_REQUIREMENTS,
+    license_files=("LICENSE",),
     classifiers=[
         "Development Status :: 5 - Production/Stable",
         "Environment :: Console",
@@ -23,10 +47,9 @@ setup(
         "Natural Language :: English",
         "Programming Language :: Python",
         "Programming Language :: Python :: 3",
-        "Programming Language :: Python :: 3.9",
-        "Programming Language :: Python :: 3.10",
         "Programming Language :: Python :: 3.11",
         "Programming Language :: Python :: 3.12",
+        "Programming Language :: Python :: 3.13",
         "Topic :: Internet",
         "Topic :: Communications",
         "Topic :: Communications :: Chat",
@@ -38,5 +61,5 @@ setup(
         "Community": "https://t.me/TeegramMediaDownload",
         "Source": "https://github.com/tangyoha/telegram_media_downloader",
     },
-    python_requires=">=3.9",
+    python_requires=">=3.11",
 )

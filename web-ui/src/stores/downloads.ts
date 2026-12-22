@@ -185,7 +185,7 @@ function startPolling(): void {
       if (connection.value !== 'connected') {
         connection.value = 'polling'
       }
-      const sig = `${nextSummary.paused_count ?? 0}:${nextSummary.completed_count}:${nextSummary.failed_count}:${nextSummary.skipped_count}`
+      const sig = `${nextSummary.paused_count ?? 0}:${nextSummary.queued_count ?? 0}:${nextSummary.completed_count}:${nextSummary.failed_count}:${nextSummary.skipped_count}`
       if (
         lastDoneSignature &&
         sig !== lastDoneSignature &&
@@ -207,13 +207,14 @@ function startPolling(): void {
 
 function handleSnapshot(snapshot: LiveSnapshot): void {
   receivedSnapshot = true
+  stopPolling()
   summary.value = snapshot.summary
   activeTasks.value = snapshot.tasks
   syncSpeedHistory(snapshot.summary)
   syncSelectedTask()
   connection.value = 'connected'
 
-  const signature = `${snapshot.summary.paused_count ?? 0}:${snapshot.summary.completed_count}:${snapshot.summary.failed_count}:${snapshot.summary.skipped_count}`
+  const signature = `${snapshot.summary.paused_count ?? 0}:${snapshot.summary.queued_count ?? 0}:${snapshot.summary.completed_count}:${snapshot.summary.failed_count}:${snapshot.summary.skipped_count}`
   if (
     lastDoneSignature &&
     signature !== lastDoneSignature &&
@@ -385,6 +386,8 @@ export async function login(password: string): Promise<boolean> {
     if (err instanceof ApiError) {
       if (err.status === 401 || err.status === 400) {
         loginError.value = 'login.wrong'
+      } else if (err.status === 429) {
+        loginError.value = 'login.rate_limited'
       } else {
         loginError.value = 'login.network'
       }
@@ -694,6 +697,9 @@ export async function clearDone(): Promise<boolean> {
   const currentSession = sessionVersion
   clearingDone.value = true
   error.value = ''
+  abortDoneRequest()
+  doneRequestId++
+  done.loading = false
   try {
     const result = await api.clearDoneDownloads()
     if (currentSession !== sessionVersion) return false

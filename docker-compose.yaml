@@ -1,10 +1,19 @@
 services:
   telegram_media_downloader:
-    image: tangyoha/telegram_media_downloader:latest
-    build: .
+    image: ghcr.io/beiyu114514/telegram_media_downloader:latest
+    build:
+      context: .
+      # Match the host user when bind-mounted files are not writable.
+      args:
+        APP_UID: "${TDL_UID:-1000}"
+        APP_GID: "${TDL_GID:-1000}"
+        # Set INSTALL_RCLONE=0 to omit the ~61 MB rclone binary.
+        INSTALL_RCLONE: "${INSTALL_RCLONE:-1}"
+    init: true
     ports:
-      # Here is what you need to edit
-      - "5000:5000"
+      # Bound to loopback by default; switch to "5000:5000" only after setting
+      # web_host: 0.0.0.0 and a strong web_login_secret in config.yaml.
+      - "127.0.0.1:5000:5000"
     #environment:
     #  - http_proxy=http://192.168.101.30:10811
     #  - https_proxy=http://192.168.101.30:10811
@@ -15,7 +24,8 @@ services:
       # Rclone
       - "$HOME/.config/rclone/:/home/tdl/.config/rclone/"
 
-      # The following is what you don't need to edit
+      # Config & runtime state (single-file bind mounts fall back safely to
+      # in-place writes if os.replace returns EBUSY).
       - "./config.yaml:/app/config.yaml"
       - "./data.yaml:/app/data.yaml"
       - "./log/:/app/log/"
