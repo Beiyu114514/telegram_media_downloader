@@ -76,6 +76,11 @@ export interface Summary {
   failed_count: number
   skipped_count: number
   total_downloaded_bytes: number
+  completed_downloaded_bytes?: number
+  downloading_total_bytes?: number
+  downloading_downloaded_bytes?: number
+  paused_total_bytes?: number
+  paused_downloaded_bytes?: number
   active_total_bytes: number
   active_downloaded_bytes: number
   live_tasks_truncated?: boolean

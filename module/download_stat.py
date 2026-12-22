@@ -26,6 +26,14 @@ TERMINAL_STATUSES = (
 MAX_COMPLETED_TASKS = 1000
 MAX_SPEED_HISTORY = 60
 MAX_CANCELLED_TASKS = 1024
+SPEED_WINDOW_SECONDS = 5.0
+SPEED_STALE_SECONDS = 12.0
+_INTERNAL_STAT_KEYS = (
+    "_speed_samples",
+    "_last_delta_mono",
+    "_window_start_mono",
+    "_last_chunk_gap",
+)
 
 
 class DownloadState(Enum):
@@ -38,6 +46,10 @@ class DownloadState(Enum):
 _download_result: dict = {}
 _completed_order: OrderedDict = OrderedDict()
 _speed_history: Deque[Dict[str, float]] = deque(maxlen=MAX_SPEED_HISTORY)
+_global_speed_samples: Deque[Tuple[float, int]] = deque()
+_last_global_delta_mono: float = 0.0
+_global_window_start_mono: float = 0.0
+_global_last_chunk_gap: float = 0.0
 _cancelled_tasks: OrderedDict = OrderedDict()
 _paused_tasks: Dict[Tuple[str, str], str] = {}
 _last_history_ts: float = 0.0
@@ -46,6 +58,73 @@ _total_download_size: int = 0
 _last_download_time: float = time.monotonic()
 _download_state: DownloadState = DownloadState.Downloading
 _lock = threading.RLock()
+
+
+def _prune_and_compute_speed(
+    samples: Deque[Tuple[float, int]],
+    now_mono: float,
+    last_delta_mono: float,
+    window_start_mono: float,
+    last_chunk_gap: float,
+) -> int:
+    """Compute smoothed bytes/sec over a sliding monotonic window with stale decay."""
+    if last_delta_mono <= 0 or now_mono - last_delta_mono >= SPEED_STALE_SECONDS:
+        samples.clear()
+        return 0
+    cutoff = now_mono - SPEED_STALE_SECONDS
+    while samples and samples[0][0] < cutoff:
+        samples.popleft()
+    if not samples:
+        return 0
+    recent_cutoff = now_mono - SPEED_WINDOW_SECONDS
+    recent_bytes = sum(delta for ts, delta in samples if ts >= recent_cutoff)
+    if recent_bytes > 0:
+        span_base = max(now_mono - window_start_mono, 1.0)
+        window = max(SPEED_WINDOW_SECONDS, min(last_chunk_gap, SPEED_STALE_SECONDS))
+        return max(int(recent_bytes / min(span_base, window)), 0)
+    # Slow chunk cadence (5-12s gap): avoid flickering to 0 before stale cutoff.
+    last_ts, last_bytes = samples[-1]
+    span = max(last_chunk_gap, now_mono - last_ts, SPEED_WINDOW_SECONDS)
+    return max(int(last_bytes / span), 0)
+
+
+def _effective_global_speed_locked(now_mono: Optional[float] = None) -> int:
+    """Return live decayed global download speed using monotonic timestamps."""
+    global _total_download_speed  # pylint: disable=global-statement
+    if _download_state is DownloadState.StopDownload:
+        return 0
+    now = time.monotonic() if now_mono is None else now_mono
+    if _global_speed_samples or _last_global_delta_mono > 0:
+        _total_download_speed = _prune_and_compute_speed(
+            _global_speed_samples,
+            now,
+            _last_global_delta_mono,
+            _global_window_start_mono,
+            _global_last_chunk_gap,
+        )
+        return _total_download_speed
+    return 0
+
+
+def _copy_stat_locked(stat: dict, now_mono: float) -> dict:
+    """Copy one stat dict without internal fields and with live speed decay."""
+    copied = {k: v for k, v in stat.items() if k not in _INTERNAL_STAT_KEYS}
+    if copied.get("status") != TASK_STATUS_DOWNLOADING:
+        copied["download_speed"] = 0
+        return copied
+    if _download_state is DownloadState.StopDownload:
+        copied["download_speed"] = 0
+        return copied
+    samples = stat.get("_speed_samples")
+    if isinstance(samples, deque):
+        copied["download_speed"] = _prune_and_compute_speed(
+            samples,
+            now_mono,
+            float(stat.get("_last_delta_mono") or 0.0),
+            float(stat.get("_window_start_mono") or 0.0),
+            float(stat.get("_last_chunk_gap") or 0.0),
+        )
+    return copied
 
 
 def _record_speed_sample_locked(speed_bps: int, now: Optional[float] = None) -> None:
@@ -62,11 +141,7 @@ def record_speed_sample(speed_bps: Optional[int] = None) -> None:
     """Actively record a throughput sample outside read-only getters."""
     with _lock:
         if speed_bps is None:
-            bps = (
-                0
-                if _download_state is DownloadState.StopDownload
-                else max(int(_total_download_speed), 0)
-            )
+            bps = _effective_global_speed_locked()
         else:
             bps = max(int(speed_bps), 0)
         _record_speed_sample_locked(bps)
@@ -249,7 +324,11 @@ def mark_download_paused(
 
 def clear_finished_downloads() -> int:
     """Remove all terminal (completed/failed/skipped) tasks from memory."""
+    # pylint: disable=global-statement
+    global _total_download_speed, _total_download_size
+    global _last_global_delta_mono, _global_window_start_mono, _global_last_chunk_gap
     removed = 0
+    has_active = False
     with _lock:
         for chat_id in list(_download_result.keys()):
             messages = _download_result[chat_id]
@@ -258,17 +337,30 @@ def clear_finished_downloads() -> int:
                     del messages[message_id]
                     _completed_order.pop((chat_id, message_id), None)
                     removed += 1
+                elif messages[message_id].get("status") == TASK_STATUS_DOWNLOADING:
+                    has_active = True
             if not messages:
                 _download_result.pop(chat_id, None)
         _completed_order.clear()
+        if not has_active:
+            _global_speed_samples.clear()
+            _total_download_speed = 0
+            _total_download_size = 0
+            _last_global_delta_mono = 0.0
+            _global_window_start_mono = 0.0
+            _global_last_chunk_gap = 0.0
     return removed
 
 
 def get_download_result() -> dict:
     """get a snapshot of the global download result"""
     with _lock:
+        now_mono = time.monotonic()
         return {
-            chat_id: {message_id: dict(stat) for message_id, stat in messages.items()}
+            chat_id: {
+                message_id: _copy_stat_locked(stat, now_mono)
+                for message_id, stat in messages.items()
+            }
             for chat_id, messages in _download_result.items()
         }
 
@@ -276,17 +368,21 @@ def get_download_result() -> dict:
 def get_download_snapshot() -> Tuple[dict, DownloadState, int]:
     """Return (results_copy, state, total_speed) atomically under one lock."""
     with _lock:
+        now_mono = time.monotonic()
         copied = {
-            chat_id: {message_id: dict(stat) for message_id, stat in messages.items()}
+            chat_id: {
+                message_id: _copy_stat_locked(stat, now_mono)
+                for message_id, stat in messages.items()
+            }
             for chat_id, messages in _download_result.items()
         }
-        return copied, _download_state, _total_download_speed
+        return copied, _download_state, _effective_global_speed_locked(now_mono)
 
 
 def get_total_download_speed() -> int:
     """get total download speed"""
     with _lock:
-        return _total_download_speed
+        return _effective_global_speed_locked()
 
 
 def get_download_state() -> DownloadState:
@@ -442,8 +538,10 @@ async def update_download_status(
     node: TaskNode,
     client: Client,
     file_path: Optional[str] = None,
+    *,
+    is_baseline: bool = False,
 ):
-    """update_download_status"""
+    """Update per-task and global throughput using a unified monotonic window."""
     cur_time = time.time()
     cur_mono = time.monotonic()
 
@@ -468,6 +566,9 @@ async def update_download_status(
         global _total_download_speed
         global _total_download_size
         global _last_download_time
+        global _last_global_delta_mono
+        global _global_window_start_mono
+        global _global_last_chunk_gap
 
         if not _download_result.get(chat_id):
             _download_result[chat_id] = {}
@@ -482,27 +583,54 @@ async def update_download_status(
                 existing.pop("paused_by", None)
                 existing.pop("error", None)
                 existing.pop("skip_reason", None)
+                existing["_window_start_mono"] = cur_mono
+                existing["_last_delta_mono"] = cur_mono
+                existing["_speed_samples"] = deque()
 
-            last_download_byte = existing["down_byte"]
-            last_time = existing["end_time"]
-            download_speed = existing["download_speed"]
-            each_second_total_download = existing["each_second_total_download"]
-            end_time = existing["end_time"]
+            last_download_byte = int(existing["down_byte"] or 0)
+            samples = existing.get("_speed_samples")
+            if not isinstance(samples, deque):
+                samples = deque()
+                existing["_speed_samples"] = samples
+            if not existing.get("_window_start_mono"):
+                existing["_window_start_mono"] = cur_mono
 
-            delta = down_byte - last_download_byte
-            if delta > 0:
-                _total_download_size += delta
-                each_second_total_download += delta
+            if is_baseline:
+                existing["down_byte"] = max(int(down_byte), last_download_byte)
+                existing["_window_start_mono"] = cur_mono
+                existing["_last_delta_mono"] = cur_mono
+                existing["_last_chunk_gap"] = 0.0
+                samples.clear()
+                existing["download_speed"] = 0
+                if not _global_speed_samples:
+                    _global_window_start_mono = cur_mono
+                    _last_global_delta_mono = cur_mono
+            else:
+                delta = max(int(down_byte) - last_download_byte, 0)
+                if delta > 0:
+                    prev_mono = float(existing.get("_last_delta_mono") or cur_mono)
+                    gap = max(cur_mono - prev_mono, 0.0)
+                    existing["_last_chunk_gap"] = gap
+                    existing["_last_delta_mono"] = cur_mono
+                    samples.append((cur_mono, delta))
+                    if _global_window_start_mono <= 0:
+                        _global_window_start_mono = cur_mono
+                    if _last_global_delta_mono > 0:
+                        _global_last_chunk_gap = max(
+                            cur_mono - _last_global_delta_mono, 0.0
+                        )
+                    _last_global_delta_mono = cur_mono
+                    _global_speed_samples.append((cur_mono, delta))
+                    _total_download_size += delta
+                existing["down_byte"] = down_byte
+                existing["download_speed"] = _prune_and_compute_speed(
+                    samples,
+                    cur_mono,
+                    float(existing.get("_last_delta_mono") or 0.0),
+                    float(existing.get("_window_start_mono") or cur_mono),
+                    float(existing.get("_last_chunk_gap") or 0.0),
+                )
 
-            elapsed = cur_time - last_time
-            if elapsed >= 1.0:
-                download_speed = int(each_second_total_download / elapsed)
-                end_time = cur_time
-                each_second_total_download = 0
-
-            download_speed = max(download_speed, 0)
-
-            existing["down_byte"] = down_byte
             if total_size:
                 existing["total_size"] = total_size
             if file_name and not existing.get("file_name"):
@@ -511,22 +639,36 @@ async def update_download_status(
                 existing["file_path"] = file_path or file_name
             if existing.get("task_id") is None and node.task_id is not None:
                 existing["task_id"] = node.task_id
-            existing["end_time"] = end_time
+            existing["end_time"] = cur_time
             existing["updated_at"] = cur_time
-            existing["download_speed"] = download_speed
-            existing["each_second_total_download"] = each_second_total_download
 
             if 0 < total_size <= down_byte:
                 _mark_task_completed_locked(chat_id, message_id)
         else:
-            each_second_total_download = max(down_byte, 0)
             is_completed = 0 < total_size <= down_byte
-            duration = cur_time - start_time
-            initial_speed = (
-                0 if is_completed or duration <= 0 else max(down_byte / duration, 0)
-            )
+            task_samples: Deque[Tuple[float, int]] = deque()
+            initial_speed = 0
+            last_delta_mono = cur_mono
+            if not is_baseline and down_byte > 0:
+                task_samples.append((cur_mono, int(down_byte)))
+                if _global_window_start_mono <= 0:
+                    _global_window_start_mono = cur_mono
+                if _last_global_delta_mono > 0:
+                    _global_last_chunk_gap = max(
+                        cur_mono - _last_global_delta_mono, 0.0
+                    )
+                _last_global_delta_mono = cur_mono
+                _global_speed_samples.append((cur_mono, int(down_byte)))
+                _total_download_size += int(down_byte)
+                if not is_completed:
+                    initial_speed = _prune_and_compute_speed(
+                        task_samples, cur_mono, cur_mono, cur_mono, 0.0
+                    )
+            elif is_baseline and not _global_speed_samples:
+                _global_window_start_mono = cur_mono
+                _last_global_delta_mono = cur_mono
             _download_result[chat_id][message_id] = {
-                "down_byte": down_byte,
+                "down_byte": max(int(down_byte), 0),
                 "total_size": total_size,
                 "file_name": file_name,
                 "file_path": file_path or file_name,
@@ -535,23 +677,21 @@ async def update_download_status(
                 "end_time": cur_time,
                 "updated_at": cur_time,
                 "download_speed": initial_speed,
-                "each_second_total_download": each_second_total_download,
+                "each_second_total_download": 0,
                 "task_id": node.task_id,
                 "status": (
                     TASK_STATUS_COMPLETED if is_completed else TASK_STATUS_DOWNLOADING
                 ),
+                "_speed_samples": task_samples,
+                "_last_delta_mono": last_delta_mono,
+                "_window_start_mono": cur_mono,
+                "_last_chunk_gap": 0.0,
             }
             if is_completed:
                 _track_finished_locked(chat_id, message_id)
-            if down_byte > 0:
-                _total_download_size += down_byte
 
-        # Fallback gracefully if tests manually set _last_download_time using wall clock.
-        if _last_download_time > cur_mono + 60:
-            _last_download_time = cur_mono - 1.0
-        global_elapsed = cur_mono - _last_download_time
-        if global_elapsed >= 1.0:
-            _total_download_speed = max(int(_total_download_size / global_elapsed), 0)
+        _total_download_speed = _effective_global_speed_locked(cur_mono)
+        if cur_mono - _last_download_time >= 1.0:
             _total_download_size = 0
             _last_download_time = cur_mono
             _record_speed_sample_locked(_total_download_speed, cur_time)

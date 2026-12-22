@@ -25,13 +25,30 @@ const { summary, speedSamples } = useDownloadStore()
 
 const paused = computed(() => summary.value?.state === 'paused')
 
-const activeProgress = computed(() => {
+const downloadingDownloaded = computed(() => {
   const current = summary.value
-  if (!current || current.active_total_bytes <= 0) return 0
-  return Math.min(
-    100,
-    (current.active_downloaded_bytes / current.active_total_bytes) * 100,
-  )
+  if (!current) return 0
+  return current.downloading_downloaded_bytes ?? current.active_downloaded_bytes
+})
+
+const downloadingTotal = computed(() => {
+  const current = summary.value
+  if (!current) return 0
+  return current.downloading_total_bytes ?? current.active_total_bytes
+})
+
+const pausedTotal = computed(() => summary.value?.paused_total_bytes ?? 0)
+const pausedDownloaded = computed(() => summary.value?.paused_downloaded_bytes ?? 0)
+
+const completedDownloaded = computed(() => {
+  const current = summary.value
+  if (!current) return 0
+  return current.completed_downloaded_bytes ?? current.total_downloaded_bytes
+})
+
+const activeProgress = computed(() => {
+  if (downloadingTotal.value <= 0) return 0
+  return Math.min(100, (downloadingDownloaded.value / downloadingTotal.value) * 100)
 })
 
 const failedSkipped = computed(() => {
@@ -78,11 +95,22 @@ const botReady = computed(() => Boolean(summary.value?.bot_counts?.ready))
               {{ summary ? formatPercent(activeProgress) : '—' }}
             </span>
             <span class="font-mono">
-              {{ formatBytes(summary?.active_downloaded_bytes ?? 0) }} /
-              {{ formatBytes(summary?.active_total_bytes ?? 0) }}
+              {{ formatBytes(downloadingDownloaded) }} /
+              {{ formatBytes(downloadingTotal) }}
             </span>
           </div>
           <Progress :model-value="activeProgress" class="h-1.5" />
+          <div
+            v-if="pausedTotal > 0"
+            class="text-right font-mono text-[11px] text-muted-foreground tabular-nums"
+          >
+            {{
+              t('summary.paused_bytes_note', {
+                down: formatBytes(pausedDownloaded),
+                total: formatBytes(pausedTotal),
+              })
+            }}
+          </div>
         </div>
       </CardContent>
     </Card>
@@ -116,7 +144,7 @@ const botReady = computed(() => Boolean(summary.value?.bot_counts?.ready))
           </CardTitle>
         </CardHeader>
         <CardContent class="px-4 py-0 text-xs text-muted-foreground tabular-nums">
-          {{ formatBytes(summary?.total_downloaded_bytes ?? 0) }}
+          {{ formatBytes(completedDownloaded) }}
         </CardContent>
       </Card>
 

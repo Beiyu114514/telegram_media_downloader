@@ -343,3 +343,18 @@ class TaskStoreExtraTestCase(unittest.TestCase):
         self.assertEqual(task_store.reindex_config_keys({"50#1": "50"}), 1)
         self.assertEqual(str(task_store.get_task(50, 2)["config_key"]), "50")
         self.assertIsNotNone(task_store.get_task(50, 3))
+
+    def test_mark_finished_skipped_clears_stale_downloaded_bytes(self):
+        db_path = os.path.join(self.tmp.name, "skip_bytes.db")
+        task_store.configure_sqlite(db_path)
+        task_store.mark_downloading(60, 1)
+        task_store.update_resume_progress(
+            60, 1, "/tmp/skip.mp4.resume.part", 4096, total_bytes=8192
+        )
+        task_store.mark_finished(
+            60, 1, task_store.TASK_STATUS_SKIPPED, skip_reason="cancelled"
+        )
+        rec = task_store.get_task(60, 1)
+        self.assertEqual(rec["downloaded_bytes"], 0)
+        self.assertEqual(rec["resume_bytes"], 0)
+        self.assertEqual(rec["resume_path"], "")

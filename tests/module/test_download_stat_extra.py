@@ -182,3 +182,57 @@ class DownloadStatExtraTestCase(unittest.TestCase):
         self.assertTrue(ds.request_task_cancel(23, 9))
         self.assertFalse(ds.is_task_paused(23, 9))
         self.assertEqual(ds.get_download_result()[23][9]["status"], TASK_STATUS_SKIPPED)
+
+    def test_baseline_does_not_spike_speed_and_stale_speed_decays_to_zero(self):
+        with ds._lock:  # pylint: disable=protected-access
+            ds._global_speed_samples.clear()
+            ds._last_global_delta_mono = 0.0
+            ds._global_window_start_mono = 0.0
+            ds._global_last_chunk_gap = 0.0
+
+        node = _Node(30, task_id=9)
+        client = _Client()
+        # Resumed 500 MB offset with is_baseline=True must report 0 B/s.
+        with mock.patch.object(ds.time, "monotonic", return_value=100.0):
+            asyncio.run(
+                update_download_status(
+                    500 * 1024 * 1024,
+                    600 * 1024 * 1024,
+                    1,
+                    "big.mp4",
+                    90.0,
+                    node,
+                    client,
+                    is_baseline=True,
+                )
+            )
+            snap, _, total_speed = ds.get_download_snapshot()
+        self.assertEqual(total_speed, 0)
+        self.assertEqual(snap[30][1]["download_speed"], 0)
+        self.assertEqual(snap[30][1]["down_byte"], 500 * 1024 * 1024)
+        self.assertNotIn("_speed_samples", snap[30][1])
+
+        # Downloading +1 MiB over 2s reports ~512 KB/s, matching global and task.
+        with mock.patch.object(ds.time, "monotonic", return_value=102.0):
+            asyncio.run(
+                update_download_status(
+                    501 * 1024 * 1024,
+                    600 * 1024 * 1024,
+                    1,
+                    "big.mp4",
+                    90.0,
+                    node,
+                    client,
+                )
+            )
+            snap2, _, total_speed2 = ds.get_download_snapshot()
+        self.assertEqual(total_speed2, 512 * 1024)
+        self.assertEqual(snap2[30][1]["download_speed"], 512 * 1024)
+
+        # After SPEED_STALE_SECONDS with no new chunks, both decay cleanly to 0.
+        with mock.patch.object(
+            ds.time, "monotonic", return_value=102.0 + ds.SPEED_STALE_SECONDS
+        ):
+            snap3, _, total_speed3 = ds.get_download_snapshot()
+        self.assertEqual(total_speed3, 0)
+        self.assertEqual(snap3[30][1]["download_speed"], 0)

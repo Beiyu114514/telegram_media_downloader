@@ -369,6 +369,11 @@ class TaskHubTestCase(unittest.TestCase):
         self.assertEqual(counts["completed_count"], 1)
         self.assertEqual(counts["failed_count"], 1)
         self.assertEqual(counts["total_downloaded_bytes"], 160)
+        self.assertEqual(counts["completed_downloaded_bytes"], 100)
+        self.assertEqual(counts["paused_downloaded_bytes"], 60)
+        self.assertEqual(counts["paused_total_bytes"], 200)
+        self.assertEqual(counts["downloading_downloaded_bytes"], 0)
+        self.assertEqual(counts["downloading_total_bytes"], 0)
 
     def test_queue_dedup_and_worker_stop_finalization_and_per_msg_errors(self):
         import media_downloader

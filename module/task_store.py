@@ -893,6 +893,8 @@ def mark_finished(
             record["downloaded_bytes"] = max(int(downloaded_bytes or 0), 0)
         elif status == TASK_STATUS_COMPLETED and record.get("total_bytes"):
             record["downloaded_bytes"] = record["total_bytes"]
+        elif status == TASK_STATUS_SKIPPED:
+            record["downloaded_bytes"] = 0
         if error is not None:
             record["error"] = str(error)
         if skip_reason is not None:

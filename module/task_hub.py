@@ -828,6 +828,11 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
         "failed_count": 0,
         "skipped_count": 0,
         "total_downloaded_bytes": 0,
+        "completed_downloaded_bytes": 0,
+        "downloading_total_bytes": 0,
+        "downloading_downloaded_bytes": 0,
+        "paused_total_bytes": 0,
+        "paused_downloaded_bytes": 0,
         "in_progress_total_bytes": 0,
         "in_progress_downloaded_bytes": 0,
         "updated_at": 0.0,
@@ -847,21 +852,30 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
         if st == "downloading":
             if global_paused:
                 counts["paused_count"] += cnt
+                counts["paused_downloaded_bytes"] += down_b
+                counts["paused_total_bytes"] += tot_b
             else:
                 counts["active_count"] += cnt
+                counts["downloading_downloaded_bytes"] += down_b
+                counts["downloading_total_bytes"] += tot_b
             counts["in_progress_downloaded_bytes"] += down_b
             counts["in_progress_total_bytes"] += tot_b
         elif st == "pending":
             if global_paused:
                 counts["paused_count"] += cnt
+                counts["paused_downloaded_bytes"] += down_b
+                counts["paused_total_bytes"] += tot_b
             else:
                 counts["queued_count"] += cnt
         elif st == "paused":
             counts["paused_count"] += cnt
+            counts["paused_downloaded_bytes"] += down_b
+            counts["paused_total_bytes"] += tot_b
             counts["in_progress_downloaded_bytes"] += down_b
             counts["in_progress_total_bytes"] += tot_b
         elif st == "completed":
             counts["completed_count"] += cnt
+            counts["completed_downloaded_bytes"] += down_b
         elif st == "failed":
             counts["failed_count"] += cnt
         elif st == "skipped":
@@ -879,16 +893,21 @@ def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-ma
         if st == "downloading":
             counts["active_count"] += 1
             downloading_tasks.append(item)
+            counts["downloading_total_bytes"] += tot_b
+            counts["downloading_downloaded_bytes"] += down_b
             counts["in_progress_total_bytes"] += tot_b
             counts["in_progress_downloaded_bytes"] += down_b
         elif st == "pending":
             counts["queued_count"] += 1
         elif st == "paused":
             counts["paused_count"] += 1
+            counts["paused_total_bytes"] += tot_b
+            counts["paused_downloaded_bytes"] += down_b
             counts["in_progress_total_bytes"] += tot_b
             counts["in_progress_downloaded_bytes"] += down_b
         elif st == "completed":
             counts["completed_count"] += 1
+            counts["completed_downloaded_bytes"] += down_b
         elif st == "failed":
             counts["failed_count"] += 1
         elif st == "skipped":

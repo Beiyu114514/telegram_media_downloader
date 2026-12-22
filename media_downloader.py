@@ -1044,6 +1044,20 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
             break
         try:
             if use_resumable:
+                seen_initial_progress = False
+
+                async def _resumable_progress(
+                    down_byte: int,
+                    total_size: int,
+                    *p_args: Any,
+                ) -> None:
+                    nonlocal seen_initial_progress
+                    is_baseline = not seen_initial_progress
+                    seen_initial_progress = True
+                    await update_download_status(
+                        down_byte, total_size, *p_args, is_baseline=is_baseline
+                    )
+
                 outcome = await resumable_download.download_media_resumable(
                     client,
                     _media,
@@ -1053,7 +1067,7 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                     stored_unique_id=stored_unique_id,
                     should_pause=_should_pause_now,
                     should_cancel=_should_cancel_now,
-                    progress_cb=update_download_status,
+                    progress_cb=_resumable_progress,
                     progress_args=(
                         message_id,
                         ui_file_name,

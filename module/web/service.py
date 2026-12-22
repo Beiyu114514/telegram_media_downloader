@@ -327,6 +327,23 @@ def build_summary(
         "failed_count": sum(1 for task in tasks if task["status"] == STATUS_FAILED),
         "skipped_count": sum(1 for task in tasks if task["status"] == STATUS_SKIPPED),
         "total_downloaded_bytes": sum(task["downloaded_bytes"] for task in tasks),
+        "completed_downloaded_bytes": sum(
+            task["downloaded_bytes"]
+            for task in tasks
+            if task["status"] == STATUS_COMPLETED
+        ),
+        "downloading_total_bytes": sum(task["total_bytes"] for task in active_tasks),
+        "downloading_downloaded_bytes": sum(
+            task["downloaded_bytes"] for task in active_tasks
+        ),
+        "paused_total_bytes": sum(
+            task["total_bytes"] for task in tasks if task["status"] == STATUS_PAUSED
+        ),
+        "paused_downloaded_bytes": sum(
+            task["downloaded_bytes"]
+            for task in tasks
+            if task["status"] == STATUS_PAUSED
+        ),
         "active_total_bytes": sum(task["total_bytes"] for task in in_progress_tasks),
         "active_downloaded_bytes": sum(
             task["downloaded_bytes"] for task in in_progress_tasks
@@ -508,6 +525,11 @@ def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
         "failed_count": int(counts["failed_count"]),
         "skipped_count": int(counts["skipped_count"]),
         "total_downloaded_bytes": int(counts["total_downloaded_bytes"]),
+        "completed_downloaded_bytes": int(counts["completed_downloaded_bytes"]),
+        "downloading_total_bytes": int(counts["downloading_total_bytes"]),
+        "downloading_downloaded_bytes": int(counts["downloading_downloaded_bytes"]),
+        "paused_total_bytes": int(counts["paused_total_bytes"]),
+        "paused_downloaded_bytes": int(counts["paused_downloaded_bytes"]),
         "active_total_bytes": int(counts["in_progress_total_bytes"]),
         "active_downloaded_bytes": int(counts["in_progress_downloaded_bytes"]),
         "live_tasks_truncated": bool(counts["live_tasks_truncated"]),
