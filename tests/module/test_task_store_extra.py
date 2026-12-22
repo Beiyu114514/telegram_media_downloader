@@ -385,3 +385,26 @@ class TaskStoreExtraTestCase(unittest.TestCase):
         self.assertIsNone(task_store.get_task(71, 1))
         self.assertIsNotNone(task_store.get_task(71, 2))
         self.assertIsNotNone(task_store.get_task(71, 3))
+
+    def test_mark_downloading_prefills_file_name_and_total_bytes(self):
+        db_path = os.path.join(self.tmp.name, "prefill_dl.db")
+        task_store.configure_sqlite(db_path)
+        task_store.mark_pending(80, 1)
+        rec = task_store.mark_downloading(
+            80, 1, file_name="movie.mp4", total_bytes=12345
+        )
+        self.assertEqual(rec["file_name"], "movie.mp4")
+        self.assertEqual(rec["total_bytes"], 12345)
+        # Non-destructive: existing non-empty file_name and larger total_bytes stay intact.
+        rec2 = task_store.mark_downloading(
+            80, 1, file_name="other.mp4", total_bytes=100
+        )
+        self.assertEqual(rec2["file_name"], "movie.mp4")
+        self.assertEqual(rec2["total_bytes"], 12345)
+
+        task_store.configure(self.path)
+        rec_json = task_store.mark_downloading(
+            81, 1, file_name="doc.pdf", total_bytes=4096
+        )
+        self.assertEqual(rec_json["file_name"], "doc.pdf")
+        self.assertEqual(rec_json["total_bytes"], 4096)

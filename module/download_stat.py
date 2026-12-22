@@ -47,6 +47,7 @@ _download_result: dict = {}
 _completed_order: OrderedDict = OrderedDict()
 _speed_history: Deque[Dict[str, float]] = deque(maxlen=MAX_SPEED_HISTORY)
 _global_speed_samples: Deque[Tuple[float, int]] = deque()
+_finished_rate_samples: Deque[Tuple[float, int, float]] = deque(maxlen=256)
 _last_global_delta_mono: float = 0.0
 _global_window_start_mono: float = 0.0
 _global_last_chunk_gap: float = 0.0
@@ -60,50 +61,98 @@ _download_state: DownloadState = DownloadState.Downloading
 _lock = threading.RLock()
 
 
+def _normalize_speed_sample(sample: tuple) -> Tuple[float, int, float]:
+    """Normalize legacy 2-tuples and 3-tuples to ``(end_ts, delta, span)``."""
+    if len(sample) >= 3:
+        ts, delta, span = sample[0], sample[1], sample[2]
+        return float(ts), max(int(delta), 0), max(float(span), 1.0)
+    ts, delta = sample[0], sample[1]
+    return float(ts), max(int(delta), 0), SPEED_WINDOW_SECONDS
+
+
 def _prune_and_compute_speed(
-    samples: Deque[Tuple[float, int]],
+    samples: Deque,
     now_mono: float,
     last_delta_mono: float,
     window_start_mono: float,
     last_chunk_gap: float,
 ) -> int:
-    """Compute smoothed bytes/sec over a sliding monotonic window with stale decay."""
+    """Compute smoothed bytes/sec from actual transfer durations with overdue decay."""
+    del window_start_mono
     if last_delta_mono <= 0 or now_mono - last_delta_mono >= SPEED_STALE_SECONDS:
         samples.clear()
         return 0
     cutoff = now_mono - SPEED_STALE_SECONDS
-    while samples and samples[0][0] < cutoff:
+    while samples and float(samples[0][0]) < cutoff:
         samples.popleft()
     if not samples:
         return 0
+
+    norm_samples = [_normalize_speed_sample(item) for item in samples]
     recent_cutoff = now_mono - SPEED_WINDOW_SECONDS
-    recent_bytes = sum(delta for ts, delta in samples if ts >= recent_cutoff)
-    if recent_bytes > 0:
-        span_base = max(now_mono - window_start_mono, 1.0)
-        window = max(SPEED_WINDOW_SECONDS, min(last_chunk_gap, SPEED_STALE_SECONDS))
-        return max(int(recent_bytes / min(span_base, window)), 0)
-    # Slow chunk cadence (5-12s gap): avoid flickering to 0 before stale cutoff.
-    last_ts, last_bytes = samples[-1]
-    span = max(last_chunk_gap, now_mono - last_ts, SPEED_WINDOW_SECONDS)
-    return max(int(last_bytes / span), 0)
+    recent = [item for item in norm_samples if item[0] >= recent_cutoff]
+    if not recent:
+        # Slow chunk cadence (5-12s gap): hold the last chunk's true rate until
+        # it becomes overdue, then fade smoothly down to 0 at SPEED_STALE_SECONDS.
+        recent = [norm_samples[-1]]
+
+    total_bytes = sum(delta for _, delta, _ in recent)
+    total_span = max(sum(span for _, _, span in recent), 1.0)
+    base_rate = total_bytes / total_span
+
+    age = max(now_mono - last_delta_mono, 0.0)
+    hold_until = min(
+        max(last_chunk_gap, SPEED_WINDOW_SECONDS),
+        max(SPEED_STALE_SECONDS - 1.0, SPEED_WINDOW_SECONDS),
+    )
+    if age <= hold_until:
+        return max(int(base_rate), 0)
+    fade_span = max(SPEED_STALE_SECONDS - hold_until, 1.0)
+    factor = max(0.0, (SPEED_STALE_SECONDS - age) / fade_span)
+    return max(int(base_rate * factor), 0)
+
+
+def _compute_finished_overlap_speed_locked(now_mono: float) -> int:
+    """Compute window-averaged bytes/sec contributed by recently completed tasks."""
+    win_start = now_mono - SPEED_WINDOW_SECONDS
+    while _finished_rate_samples and _finished_rate_samples[0][0] <= win_start:
+        _finished_rate_samples.popleft()
+    if not _finished_rate_samples:
+        return 0
+    overlap_bytes = 0.0
+    for end_ts, delta, span in _finished_rate_samples:
+        safe_span = max(float(span), 1.0)
+        seg_start = end_ts - safe_span
+        ov_start = max(seg_start, win_start)
+        ov_end = min(end_ts, now_mono)
+        if ov_end > ov_start:
+            overlap_bytes += float(delta) * ((ov_end - ov_start) / safe_span)
+    return max(int(overlap_bytes / SPEED_WINDOW_SECONDS), 0)
 
 
 def _effective_global_speed_locked(now_mono: Optional[float] = None) -> int:
-    """Return live decayed global download speed using monotonic timestamps."""
+    """Sum smoothed active per-task rates plus overlap from recently finished tasks."""
     global _total_download_speed  # pylint: disable=global-statement
     if _download_state is DownloadState.StopDownload:
         return 0
     now = time.monotonic() if now_mono is None else now_mono
-    if _global_speed_samples or _last_global_delta_mono > 0:
-        _total_download_speed = _prune_and_compute_speed(
-            _global_speed_samples,
-            now,
-            _last_global_delta_mono,
-            _global_window_start_mono,
-            _global_last_chunk_gap,
-        )
-        return _total_download_speed
-    return 0
+    active_total = 0
+    for messages in _download_result.values():
+        for stat in messages.values():
+            if stat.get("status") != TASK_STATUS_DOWNLOADING:
+                continue
+            samples = stat.get("_speed_samples")
+            if isinstance(samples, deque):
+                active_total += _prune_and_compute_speed(
+                    samples,
+                    now,
+                    float(stat.get("_last_delta_mono") or 0.0),
+                    float(stat.get("_window_start_mono") or 0.0),
+                    float(stat.get("_last_chunk_gap") or 0.0),
+                )
+    finished_total = _compute_finished_overlap_speed_locked(now)
+    _total_download_speed = max(active_total + finished_total, 0)
+    return _total_download_speed
 
 
 def _copy_stat_locked(stat: dict, now_mono: float) -> dict:
@@ -344,6 +393,7 @@ def clear_finished_downloads() -> int:
         _completed_order.clear()
         if not has_active:
             _global_speed_samples.clear()
+            _finished_rate_samples.clear()
             _total_download_speed = 0
             _total_download_size = 0
             _last_global_delta_mono = 0.0
@@ -466,6 +516,11 @@ def _mark_task_completed_locked(chat_id, message_id):
     stat["download_speed"] = 0
     stat["end_time"] = now
     stat["updated_at"] = now
+    samples = stat.get("_speed_samples")
+    if isinstance(samples, deque):
+        for item in samples:
+            _finished_rate_samples.append(_normalize_speed_sample(item))
+        samples.clear()
     if stat.get("total_size", 0) and stat.get("down_byte", 0) < stat["total_size"]:
         stat["down_byte"] = stat["total_size"]
     _track_finished_locked(chat_id, message_id)
@@ -567,8 +622,6 @@ async def update_download_status(
         global _total_download_size
         global _last_download_time
         global _last_global_delta_mono
-        global _global_window_start_mono
-        global _global_last_chunk_gap
 
         if not _download_result.get(chat_id):
             _download_result[chat_id] = {}
@@ -602,25 +655,19 @@ async def update_download_status(
                 existing["_last_chunk_gap"] = 0.0
                 samples.clear()
                 existing["download_speed"] = 0
-                if not _global_speed_samples:
-                    _global_window_start_mono = cur_mono
-                    _last_global_delta_mono = cur_mono
             else:
                 delta = max(int(down_byte) - last_download_byte, 0)
                 if delta > 0:
-                    prev_mono = float(existing.get("_last_delta_mono") or cur_mono)
-                    gap = max(cur_mono - prev_mono, 0.0)
+                    prev_mono = float(existing.get("_last_delta_mono") or 0.0)
+                    if prev_mono > 0:
+                        raw_gap = max(cur_mono - prev_mono, 0.0)
+                        gap = min(max(raw_gap, 1.0), SPEED_STALE_SECONDS)
+                    else:
+                        gap = SPEED_WINDOW_SECONDS
                     existing["_last_chunk_gap"] = gap
                     existing["_last_delta_mono"] = cur_mono
-                    samples.append((cur_mono, delta))
-                    if _global_window_start_mono <= 0:
-                        _global_window_start_mono = cur_mono
-                    if _last_global_delta_mono > 0:
-                        _global_last_chunk_gap = max(
-                            cur_mono - _last_global_delta_mono, 0.0
-                        )
+                    samples.append((cur_mono, delta, gap))
                     _last_global_delta_mono = cur_mono
-                    _global_speed_samples.append((cur_mono, delta))
                     _total_download_size += delta
                 existing["down_byte"] = down_byte
                 existing["download_speed"] = _prune_and_compute_speed(
@@ -646,27 +693,27 @@ async def update_download_status(
                 _mark_task_completed_locked(chat_id, message_id)
         else:
             is_completed = 0 < total_size <= down_byte
-            task_samples: Deque[Tuple[float, int]] = deque()
+            task_samples: Deque[Tuple[float, int, float]] = deque()
             initial_speed = 0
             last_delta_mono = cur_mono
+            initial_gap = 0.0
             if not is_baseline and down_byte > 0:
-                task_samples.append((cur_mono, int(down_byte)))
-                if _global_window_start_mono <= 0:
-                    _global_window_start_mono = cur_mono
-                if _last_global_delta_mono > 0:
-                    _global_last_chunk_gap = max(
-                        cur_mono - _last_global_delta_mono, 0.0
+                if 0 < start_time <= cur_time:
+                    initial_gap = min(
+                        max(cur_time - start_time, 1.0), SPEED_STALE_SECONDS
                     )
+                else:
+                    initial_gap = SPEED_WINDOW_SECONDS
+                sample = (cur_mono, int(down_byte), initial_gap)
+                task_samples.append(sample)
                 _last_global_delta_mono = cur_mono
-                _global_speed_samples.append((cur_mono, int(down_byte)))
                 _total_download_size += int(down_byte)
-                if not is_completed:
+                if is_completed:
+                    _finished_rate_samples.append(sample)
+                else:
                     initial_speed = _prune_and_compute_speed(
-                        task_samples, cur_mono, cur_mono, cur_mono, 0.0
+                        task_samples, cur_mono, cur_mono, cur_mono, initial_gap
                     )
-            elif is_baseline and not _global_speed_samples:
-                _global_window_start_mono = cur_mono
-                _last_global_delta_mono = cur_mono
             _download_result[chat_id][message_id] = {
                 "down_byte": max(int(down_byte), 0),
                 "total_size": total_size,
@@ -685,7 +732,7 @@ async def update_download_status(
                 "_speed_samples": task_samples,
                 "_last_delta_mono": last_delta_mono,
                 "_window_start_mono": cur_mono,
-                "_last_chunk_gap": 0.0,
+                "_last_chunk_gap": initial_gap,
             }
             if is_completed:
                 _track_finished_locked(chat_id, message_id)

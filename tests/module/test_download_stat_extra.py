@@ -35,6 +35,8 @@ class DownloadStatExtraTestCase(unittest.TestCase):
         with ds._lock:  # pylint: disable=protected-access
             ds._download_result.clear()  # pylint: disable=protected-access
             ds._completed_order.clear()  # pylint: disable=protected-access
+            ds._finished_rate_samples.clear()  # pylint: disable=protected-access
+            ds._global_speed_samples.clear()  # pylint: disable=protected-access
             ds._total_download_speed = 0  # pylint: disable=protected-access
             ds._total_download_size = 0  # pylint: disable=protected-access
             ds._last_download_time = (
@@ -236,3 +238,144 @@ class DownloadStatExtraTestCase(unittest.TestCase):
             snap3, _, total_speed3 = ds.get_download_snapshot()
         self.assertEqual(total_speed3, 0)
         self.assertEqual(snap3[30][1]["download_speed"], 0)
+
+    def test_other_task_baseline_does_not_spike_or_drop_slow_chunk_speed(self):
+        node_a = _Node(40, task_id=1)
+        node_b = _Node(40, task_id=2)
+        client = _Client()
+
+        with mock.patch.object(ds.time, "monotonic", return_value=100.0):
+            asyncio.run(
+                update_download_status(
+                    0,
+                    10 * 1024 * 1024,
+                    1,
+                    "a.mp4",
+                    100.0,
+                    node_a,
+                    client,
+                    is_baseline=True,
+                )
+            )
+        # Task B enters baseline while global samples are still empty.
+        with mock.patch.object(ds.time, "monotonic", return_value=107.7):
+            asyncio.run(
+                update_download_status(
+                    0,
+                    10 * 1024 * 1024,
+                    2,
+                    "b.mp4",
+                    107.7,
+                    node_b,
+                    client,
+                    is_baseline=True,
+                )
+            )
+        # Task A completes its 1 MiB chunk after a real 8.0s interval.
+        with mock.patch.object(ds.time, "monotonic", return_value=108.0):
+            asyncio.run(
+                update_download_status(
+                    1024 * 1024,
+                    10 * 1024 * 1024,
+                    1,
+                    "a.mp4",
+                    100.0,
+                    node_a,
+                    client,
+                )
+            )
+            snap, _, total_speed = ds.get_download_snapshot()
+        expected = 128 * 1024
+        self.assertEqual(snap[40][1]["download_speed"], expected)
+        self.assertEqual(total_speed, expected)
+
+        # Holds steady while waiting for next 8s chunk, fades smoothly once overdue, then hits 0.
+        with mock.patch.object(ds.time, "monotonic", return_value=114.0):
+            snap_hold, _, speed_hold = ds.get_download_snapshot()
+        self.assertEqual(snap_hold[40][1]["download_speed"], expected)
+        self.assertEqual(speed_hold, expected)
+
+        with mock.patch.object(ds.time, "monotonic", return_value=118.0):
+            snap_fade, _, speed_fade = ds.get_download_snapshot()
+        self.assertGreater(speed_fade, 0)
+        self.assertLess(speed_fade, expected)
+        self.assertEqual(snap_fade[40][1]["download_speed"], speed_fade)
+
+        with mock.patch.object(ds.time, "monotonic", return_value=120.0):
+            snap_zero, _, speed_zero = ds.get_download_snapshot()
+        self.assertEqual(speed_zero, 0)
+        self.assertEqual(snap_zero[40][1]["download_speed"], 0)
+
+    def test_concurrent_chunks_and_sequential_finished_files_do_not_spike(self):
+        client = _Client()
+        node_a = _Node(41, task_id=1)
+        node_b = _Node(41, task_id=2)
+        with mock.patch.object(ds.time, "monotonic", return_value=200.0):
+            asyncio.run(
+                update_download_status(
+                    0,
+                    20 * 1024 * 1024,
+                    1,
+                    "a.mp4",
+                    200.0,
+                    node_a,
+                    client,
+                    is_baseline=True,
+                )
+            )
+        with mock.patch.object(ds.time, "monotonic", return_value=202.0):
+            asyncio.run(
+                update_download_status(
+                    0,
+                    20 * 1024 * 1024,
+                    2,
+                    "b.mp4",
+                    202.0,
+                    node_b,
+                    client,
+                    is_baseline=True,
+                )
+            )
+        # Chunks arrive only 0.3s apart, but their true transfer intervals are 8s and 6.3s.
+        with mock.patch.object(ds.time, "monotonic", return_value=208.0):
+            asyncio.run(
+                update_download_status(
+                    1024 * 1024, 20 * 1024 * 1024, 1, "a.mp4", 200.0, node_a, client
+                )
+            )
+        with mock.patch.object(ds.time, "monotonic", return_value=208.3):
+            asyncio.run(
+                update_download_status(
+                    600 * 1024, 20 * 1024 * 1024, 2, "b.mp4", 202.0, node_b, client
+                )
+            )
+            _, _, total_speed = ds.get_download_snapshot()
+        expected_a = int((1024 * 1024) / 8.0)
+        expected_b = int((600 * 1024) / 6.3)
+        self.assertEqual(total_speed, expected_a + expected_b)
+
+        # Sequential small files finishing in 2s each average across the 5s window (not summed 3x).
+        with ds._lock:  # pylint: disable=protected-access
+            ds._download_result.clear()
+            ds._completed_order.clear()
+            ds._finished_rate_samples.clear()
+        for idx, (st_wall, end_mono) in enumerate(
+            [(100.0, 302.0), (102.0, 304.0), (104.0, 306.0)], start=1
+        ):
+            with mock.patch.object(
+                ds.time, "time", return_value=st_wall + 2.0
+            ), mock.patch.object(ds.time, "monotonic", return_value=end_mono):
+                asyncio.run(
+                    update_download_status(
+                        500 * 1024,
+                        500 * 1024,
+                        idx,
+                        f"s{idx}.jpg",
+                        st_wall,
+                        _Node(42, task_id=idx),
+                        client,
+                    )
+                )
+        with mock.patch.object(ds.time, "monotonic", return_value=306.0):
+            _, _, small_speed = ds.get_download_snapshot()
+        self.assertEqual(small_speed, 250 * 1024)

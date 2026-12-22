@@ -209,12 +209,6 @@ async def download_media_resumable(
                 out_file.write(chunk)
                 bytes_written += len(chunk)
                 out_file.flush()
-                await _invoke_callback(
-                    progress_cb,
-                    min(bytes_written, expected_size),
-                    expected_size,
-                    *progress_args,
-                )
                 now = time.monotonic()
                 if callable(on_chunk_flushed) and (
                     now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
@@ -222,20 +216,6 @@ async def download_media_resumable(
                 ):
                     last_flush_notify = now
                     await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
-                if callable(should_cancel) and should_cancel():
-                    out_file.close()
-                    remove_resume_part(part_path)
-                    return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
-                if callable(should_pause) and should_pause():
-                    if callable(on_chunk_flushed):
-                        await _invoke_callback(
-                            on_chunk_flushed, part_path, bytes_written
-                        )
-                    return ResumeOutcome(
-                        status=ResumableDownloadResult.PAUSED,
-                        path=part_path,
-                        bytes_written=bytes_written,
-                    )
                 if speed_limiter is not None:
                     acquired = await speed_limiter.acquire(
                         len(chunk),
@@ -260,6 +240,26 @@ async def download_media_resumable(
                             path=part_path,
                             bytes_written=bytes_written,
                         )
+                await _invoke_callback(
+                    progress_cb,
+                    min(bytes_written, expected_size),
+                    expected_size,
+                    *progress_args,
+                )
+                if callable(should_cancel) and should_cancel():
+                    out_file.close()
+                    remove_resume_part(part_path)
+                    return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+                if callable(should_pause) and should_pause():
+                    if callable(on_chunk_flushed):
+                        await _invoke_callback(
+                            on_chunk_flushed, part_path, bytes_written
+                        )
+                    return ResumeOutcome(
+                        status=ResumableDownloadResult.PAUSED,
+                        path=part_path,
+                        bytes_written=bytes_written,
+                    )
     except pyrogram.StopTransmission:
         if callable(should_cancel) and should_cancel():
             remove_resume_part(part_path)

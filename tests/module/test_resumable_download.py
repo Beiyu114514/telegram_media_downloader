@@ -249,3 +249,59 @@ class ResumableDownloadTestCase(unittest.TestCase):
                     task_store.configure_sqlite(prev_file)
                 else:
                     task_store.configure(prev_file)
+
+    def test_speed_limiter_acquires_before_chunk_progress_callback(self):
+        events: list[str] = []
+        media = SimpleNamespace(file_id="FID4")
+
+        class _SingleChunkClient:
+            async def get_file(self, *_args, **_kwargs):
+                events.append("chunk_received")
+                yield b"Z" * 1024
+
+        class _StubLimiter:
+            async def acquire(self, _amount, should_abort=None):
+                del should_abort
+                events.append("limiter_acquire")
+                return True
+
+        async def progress_cb(current: int, _total: int):
+            events.append(f"progress:{current}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "paced.bin")
+            with mock.patch.object(rd, "FileId", _FakeFileId):
+                outcome = asyncio.run(
+                    rd.download_media_resumable(
+                        _SingleChunkClient(),
+                        media,
+                        target,
+                        expected_size=1024,
+                        progress_cb=progress_cb,
+                        speed_limiter=_StubLimiter(),
+                    )
+                )
+        self.assertEqual(outcome.status, rd.ResumableDownloadResult.COMPLETED)
+        self.assertEqual(
+            events,
+            ["progress:0", "chunk_received", "limiter_acquire", "progress:1024"],
+        )
+
+    def test_extract_message_media_meta(self):
+        import media_downloader
+
+        msg = SimpleNamespace(
+            photo=None,
+            video=SimpleNamespace(file_size=4096, file_name="clip.mp4"),
+        )
+        self.assertEqual(
+            media_downloader._extract_message_media_meta(msg, ["photo", "video"]),
+            ("clip.mp4", 4096),
+        )
+        bad_msg = SimpleNamespace(
+            video=SimpleNamespace(file_size=True, file_name=mock.Mock())
+        )
+        self.assertEqual(
+            media_downloader._extract_message_media_meta(bad_msg, ["video"]),
+            (None, None),
+        )

@@ -770,6 +770,8 @@ def mark_downloading(
     source: Optional[str] = None,
     task_id: Any = None,
     config_key: Any = None,
+    file_name: Optional[str] = None,
+    total_bytes: Optional[int] = None,
 ) -> dict:
     """Mark a task as actively downloading."""
     now = time.time()
@@ -811,6 +813,12 @@ def mark_downloading(
             record["updated_at"] = now
             if not record.get("started_at"):
                 record["started_at"] = now
+        if file_name and not record.get("file_name"):
+            record["file_name"] = str(file_name)
+        if total_bytes is not None and int(total_bytes) > 0:
+            record["total_bytes"] = max(
+                int(record.get("total_bytes") or 0), int(total_bytes)
+            )
         if _use_sqlite():
             _write_sqlite_record_locked(record)
         else:

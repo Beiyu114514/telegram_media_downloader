@@ -670,12 +670,41 @@ async def save_msg_to_file(
     return DownloadStatus.SuccessDownload, file_name
 
 
+def _extract_message_media_meta(
+    message: Any, media_types: list[str]
+) -> Tuple[Optional[str], Optional[int]]:
+    """Best-effort extract ``(file_name, total_bytes)`` before download starts."""
+    for media_type in media_types:
+        media_obj = getattr(message, media_type, None)
+        if media_obj is None:
+            continue
+        raw_size = getattr(media_obj, "file_size", None)
+        total_bytes = (
+            raw_size
+            if isinstance(raw_size, int)
+            and not isinstance(raw_size, bool)
+            and raw_size > 0
+            else None
+        )
+        raw_name = getattr(media_obj, "file_name", None)
+        file_name = raw_name if isinstance(raw_name, str) and raw_name else None
+        return file_name, total_bytes
+    return None, None
+
+
 async def download_task(  # pylint: disable=too-many-statements
     client: pyrogram.Client, message: pyrogram.types.Message, node: TaskNode
 ):
     """Download and Forward media"""
 
-    task_store.mark_downloading(node.chat_id, message.id, node=node)
+    pref_name, pref_size = _extract_message_media_meta(message, app.media_types)
+    task_store.mark_downloading(
+        node.chat_id,
+        message.id,
+        node=node,
+        file_name=None if app.hide_file_name else pref_name,
+        total_bytes=pref_size,
+    )
 
     download_status, file_name = await download_media(
         client, message, app.media_types, app.file_formats, node
@@ -1168,7 +1197,6 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                     nonlocal last_seen_bytes
                     delta = max(0, int(down_byte) - last_seen_bytes)
                     last_seen_bytes = max(last_seen_bytes, int(down_byte))
-                    await update_download_status(down_byte, total_size, *p_args)
                     if delta > 0:
                         allowed = await speed_limiter.global_speed_limiter.acquire(
                             delta,
@@ -1177,6 +1205,8 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                         )
                         if not allowed:
                             client.stop_transmission()
+                            return
+                    await update_download_status(down_byte, total_size, *p_args)
 
                 temp_download_path = cast(
                     Optional[str],
