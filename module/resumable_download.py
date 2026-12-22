@@ -10,7 +10,9 @@ Key Pyrogram 2.1.22 invariants respected here:
 from __future__ import annotations
 
 import asyncio
+import json
 import os
+import threading
 import time
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Optional
@@ -28,6 +30,7 @@ from module import disk_reservations, fast_download
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB — matches Pyrogram get_file chunk_size
 RESUME_SUFFIX = ".resume.part"
+BITMAP_SUFFIX = ".bitmap"
 _EXPECTED_STREAM_ERRORS = (
     OSError,
     TimeoutError,
@@ -67,6 +70,136 @@ def resume_part_path(temp_target_path: str) -> str:
     return f"{temp_target_path}{RESUME_SUFFIX}"
 
 
+def resume_bitmap_path(part_path: str) -> str:
+    """Return the sidecar chunk-completion bitmap path for ``part_path``."""
+    if part_path.endswith(BITMAP_SUFFIX):
+        return part_path
+    return f"{part_path}{BITMAP_SUFFIX}"
+
+
+class ChunkBitmap:
+    """Compact bitmask tracking completed 1 MiB chunks for positional writes."""
+
+    def __init__(self, expected_size: int, bits: Optional[bytearray] = None) -> None:
+        self.expected_size = max(0, int(expected_size))
+        self.total_chunks = (
+            (self.expected_size + CHUNK_SIZE - 1) // CHUNK_SIZE
+            if self.expected_size > 0
+            else 0
+        )
+        byte_len = (self.total_chunks + 7) // 8
+        if bits is not None and len(bits) == byte_len:
+            self._bits = bytearray(bits)
+        else:
+            self._bits = bytearray(byte_len)
+
+    def has(self, index: int) -> bool:
+        """Return True when chunk ``index`` has been persisted to disk."""
+        if index < 0 or index >= self.total_chunks:
+            return False
+        return bool(self._bits[index >> 3] & (1 << (index & 7)))
+
+    def mark(self, index: int) -> None:
+        """Mark chunk ``index`` as persisted to disk."""
+        if 0 <= index < self.total_chunks:
+            self._bits[index >> 3] |= 1 << (index & 7)
+
+    def mark_prefix(self, count: int) -> None:
+        """Mark chunks ``0 .. count - 1`` as complete."""
+        for idx in range(min(max(0, int(count)), self.total_chunks)):
+            self.mark(idx)
+
+    def chunk_size_at(self, index: int) -> int:
+        """Return the expected byte length of chunk ``index``."""
+        if index < 0 or index >= self.total_chunks:
+            return 0
+        start = index * CHUNK_SIZE
+        return min(CHUNK_SIZE, max(0, self.expected_size - start))
+
+    def missing_indices(self) -> list[int]:
+        """Return chunk indices not yet persisted."""
+        return [idx for idx in range(self.total_chunks) if not self.has(idx)]
+
+    def contiguous_prefix(self) -> int:
+        """Return the count of consecutive completed chunks starting at 0."""
+        idx = 0
+        while idx < self.total_chunks and self.has(idx):
+            idx += 1
+        return idx
+
+    def total_done_bytes(self) -> int:
+        """Return exact count of bytes completed across all marked chunks."""
+        return sum(
+            self.chunk_size_at(idx) for idx in range(self.total_chunks) if self.has(idx)
+        )
+
+    def is_complete(self) -> bool:
+        """Return True when every chunk in the file is marked complete."""
+        return all(self.has(idx) for idx in range(self.total_chunks))
+
+    def save(self, path: str) -> None:
+        """Atomically persist the bitmap sidecar to disk."""
+        payload = json.dumps(
+            {
+                "expected_size": self.expected_size,
+                "chunk_size": CHUNK_SIZE,
+                "total_chunks": self.total_chunks,
+                "bits": self._bits.hex(),
+            },
+            separators=(",", ":"),
+        )
+        tmp_path = f"{path}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            fh.write(payload)
+            fh.flush()
+        os.replace(tmp_path, path)
+
+    @classmethod
+    def load(cls, path: str, expected_size: int) -> Optional["ChunkBitmap"]:
+        """Load and validate a bitmap sidecar; return None on mismatch/corruption."""
+        if not os.path.exists(path):
+            return None
+        try:
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+            if (
+                int(data.get("expected_size", -1)) != int(expected_size)
+                or int(data.get("chunk_size", -1)) != CHUNK_SIZE
+            ):
+                return None
+            bm = cls(expected_size)
+            if int(data.get("total_chunks", -1)) != bm.total_chunks:
+                return None
+            raw_bits = bytes.fromhex(str(data.get("bits") or ""))
+            if len(raw_bits) != len(bm._bits):
+                return None
+            bm._bits = bytearray(raw_bits)
+            return bm
+        except (OSError, ValueError, TypeError):
+            return None
+
+
+def _pwrite_all(fd: int, data: bytes, offset: int, lock: threading.Lock) -> None:
+    """Write ``data`` at byte ``offset`` cross-platform (``os.pwrite`` on POSIX)."""
+    view = memoryview(data)
+    written = 0
+    total = len(view)
+    if hasattr(os, "pwrite"):
+        while written < total:
+            count = os.pwrite(fd, view[written:], offset + written)
+            if count <= 0:
+                raise OSError("short pwrite")
+            written += count
+        return
+    with lock:
+        os.lseek(fd, offset, os.SEEK_SET)
+        while written < total:
+            count = os.write(fd, view[written:])
+            if count <= 0:
+                raise OSError("short write")
+            written += count
+
+
 def align_resume_file(
     part_path: str,
     expected_size: int,
@@ -103,14 +236,15 @@ def align_resume_file(
 
 
 def remove_resume_part(part_path: str) -> None:
-    """Best-effort removal of a ``.resume.part`` file."""
+    """Best-effort removal of a ``.resume.part`` file and its ``.bitmap`` sidecar."""
     if not part_path:
         return
-    try:
-        if os.path.exists(part_path):
-            os.remove(part_path)
-    except OSError as exc:
-        logger.debug(f"Failed removing resume part {part_path}: {exc}")
+    for target in (part_path, resume_bitmap_path(part_path)):
+        try:
+            if os.path.exists(target):
+                os.remove(target)
+        except OSError as exc:
+            logger.debug(f"Failed removing resume artifact {target}: {exc}")
 
 
 def _can_use_resumable(media_obj: Any, expected_size: int) -> bool:
@@ -170,13 +304,44 @@ async def download_media_resumable(
         remove_resume_part(part_path)
         allow_resume = False
 
-    start_chunk, bytes_written = align_resume_file(
-        part_path, expected_size, allow_resume=allow_resume
+    bmap_path = resume_bitmap_path(part_path)
+    bitmap: Optional[ChunkBitmap] = (
+        ChunkBitmap.load(bmap_path, expected_size)
+        if allow_resume and os.path.exists(part_path)
+        else None
     )
+    if bitmap is not None:
+        try:
+            part_size = os.path.getsize(part_path)
+        except OSError:
+            bitmap = None
+        else:
+            if part_size > expected_size:
+                remove_resume_part(part_path)
+                bitmap = None
+            else:
+                # Drop any marked chunk whose bytes fall beyond current file size.
+                for idx in range(bitmap.total_chunks):
+                    if (
+                        bitmap.has(idx)
+                        and (idx * CHUNK_SIZE + bitmap.chunk_size_at(idx)) > part_size
+                    ):
+                        bitmap = None
+                        break
+    if bitmap is not None:
+        start_chunk = bitmap.contiguous_prefix()
+        bytes_written = bitmap.total_done_bytes()
+    else:
+        start_chunk, bytes_written = align_resume_file(
+            part_path, expected_size, allow_resume=allow_resume
+        )
+        bitmap = ChunkBitmap(expected_size)
+        bitmap.mark_prefix(start_chunk)
 
     # Already fully buffered on disk from a previous run.
-    if 0 < expected_size == bytes_written:
+    if 0 < expected_size == bytes_written and bitmap.is_complete():
         os.replace(part_path, temp_target_path)
+        remove_resume_part(bmap_path)
         return ResumeOutcome(
             status=ResumableDownloadResult.COMPLETED,
             path=temp_target_path,
@@ -210,7 +375,7 @@ async def download_media_resumable(
         )
 
     file_id_obj = FileId.decode(str(media_obj.file_id))
-    mode = "r+b" if bytes_written > 0 and os.path.exists(part_path) else "wb"
+    mode = "r+b" if os.path.exists(part_path) and bytes_written > 0 else "wb"
     last_flush_notify = time.monotonic()
 
     if callable(on_chunk_flushed):
@@ -230,11 +395,18 @@ async def download_media_resumable(
         else bool(use_fast_pool)
     )
     stream_error = ""
+    fd_lock = threading.Lock()
+
+    async def _persist_bitmap() -> None:
+        assert bitmap is not None
+        await loop.run_in_executor(None, bitmap.save, bmap_path)
 
     async def _consume_chunks(
         chunk_iter: AsyncIterator[bytes], out_file: Any
     ) -> Optional[ResumeOutcome]:
         nonlocal bytes_written, last_flush_notify
+        assert bitmap is not None
+        next_idx = start_chunk
         async for chunk in chunk_iter:
             if callable(should_cancel) and should_cancel():
                 out_file.flush()
@@ -253,7 +425,9 @@ async def download_media_resumable(
             if not chunk:
                 continue
             await loop.run_in_executor(None, _write_chunk_sync, out_file, chunk)
-            bytes_written += len(chunk)
+            bitmap.mark(next_idx)
+            next_idx += 1
+            bytes_written = bitmap.total_done_bytes()
             disk_reservations.global_disk_reservations.commit(
                 res_id, max(0, expected_size - bytes_written)
             )
@@ -306,6 +480,85 @@ async def download_media_resumable(
                 )
         return None
 
+    async def _consume_unordered(
+        chunk_iter: AsyncIterator[tuple[int, bytes]], raw_fd: int
+    ) -> Optional[ResumeOutcome]:
+        nonlocal bytes_written, last_flush_notify
+        assert bitmap is not None
+        async for idx, chunk in chunk_iter:
+            if callable(should_cancel) and should_cancel():
+                remove_resume_part(part_path)
+                return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+            if callable(should_pause) and should_pause():
+                await _persist_bitmap()
+                if callable(on_chunk_flushed):
+                    await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
+                return ResumeOutcome(
+                    status=ResumableDownloadResult.PAUSED,
+                    path=part_path,
+                    bytes_written=bytes_written,
+                )
+            if not chunk:
+                continue
+            await loop.run_in_executor(
+                None, _pwrite_all, raw_fd, chunk, idx * CHUNK_SIZE, fd_lock
+            )
+            bitmap.mark(idx)
+            bytes_written = bitmap.total_done_bytes()
+            disk_reservations.global_disk_reservations.commit(
+                res_id, max(0, expected_size - bytes_written)
+            )
+            now = time.monotonic()
+            if (
+                now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
+                or bitmap.is_complete()
+            ):
+                last_flush_notify = now
+                await _persist_bitmap()
+                if callable(on_chunk_flushed):
+                    await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
+            if speed_limiter is not None:
+                acquired = await speed_limiter.acquire(
+                    len(chunk),
+                    should_abort=lambda: bool(
+                        (callable(should_cancel) and should_cancel())
+                        or (callable(should_pause) and should_pause())
+                    ),
+                )
+                if not acquired:
+                    if callable(should_cancel) and should_cancel():
+                        remove_resume_part(part_path)
+                        return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+                    await _persist_bitmap()
+                    if callable(on_chunk_flushed):
+                        await _invoke_callback(
+                            on_chunk_flushed, part_path, bytes_written
+                        )
+                    return ResumeOutcome(
+                        status=ResumableDownloadResult.PAUSED,
+                        path=part_path,
+                        bytes_written=bytes_written,
+                    )
+            await _invoke_callback(
+                progress_cb,
+                min(bytes_written, expected_size),
+                expected_size,
+                *progress_args,
+            )
+            if callable(should_cancel) and should_cancel():
+                remove_resume_part(part_path)
+                return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+            if callable(should_pause) and should_pause():
+                await _persist_bitmap()
+                if callable(on_chunk_flushed):
+                    await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
+                return ResumeOutcome(
+                    status=ResumableDownloadResult.PAUSED,
+                    path=part_path,
+                    bytes_written=bytes_written,
+                )
+        return None
+
     async def _close_gen(gen_obj: Any) -> None:
         aclose = getattr(gen_obj, "aclose", None)
         if callable(aclose):
@@ -315,34 +568,47 @@ async def download_media_resumable(
                 pass
 
     try:
-        with open(part_path, mode) as out_file:
-            if bytes_written > 0:
-                out_file.seek(bytes_written)
-            fallback_needed = not enable_fast_pool
-            if enable_fast_pool:
-                fast_gen = fast_download.iter_file_chunks_pipelined(
-                    client,
-                    file_id_obj,
-                    expected_size=expected_size,
-                    start_chunk=start_chunk,
-                )
+        fallback_needed = not enable_fast_pool
+        if enable_fast_pool:
+            flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
+            raw_fd = os.open(part_path, flags, 0o644)
+            fast_gen = fast_download.iter_file_chunks_unordered(
+                client,
+                file_id_obj,
+                expected_size=expected_size,
+                chunk_indices=bitmap.missing_indices(),
+            )
+            try:
+                early = await _consume_unordered(fast_gen, raw_fd)
+                if early is not None:
+                    return early
+            except fast_download.CdnRedirectError:
+                fallback_needed = True
+            except _EXPECTED_STREAM_ERRORS as exc:
+                stream_error = str(exc) or exc.__class__.__name__
+                await _persist_bitmap()
+            finally:
+                await _close_gen(fast_gen)
                 try:
-                    early = await _consume_chunks(fast_gen, out_file)
-                    if early is not None:
-                        return early
-                except fast_download.CdnRedirectError:
-                    fallback_needed = True
-                except _EXPECTED_STREAM_ERRORS as exc:
-                    stream_error = str(exc) or exc.__class__.__name__
-                finally:
-                    await _close_gen(fast_gen)
-            if fallback_needed and bytes_written < expected_size:
-                resume_chunk = bytes_written // CHUNK_SIZE
-                aligned_bytes = resume_chunk * CHUNK_SIZE
-                if aligned_bytes != bytes_written:
+                    os.fsync(raw_fd)
+                except OSError:
+                    pass
+                os.close(raw_fd)
+                if callable(should_cancel) and should_cancel():
+                    remove_resume_part(part_path)
+
+        if fallback_needed and not bitmap.is_complete():
+            resume_chunk = bitmap.contiguous_prefix()
+            start_chunk = resume_chunk
+            aligned_bytes = resume_chunk * CHUNK_SIZE
+            mode = "r+b" if os.path.exists(part_path) and aligned_bytes > 0 else "wb"
+            with open(part_path, mode) as out_file:
+                if aligned_bytes > 0:
                     out_file.seek(aligned_bytes)
                     out_file.truncate(aligned_bytes)
-                    bytes_written = aligned_bytes
+                bitmap = ChunkBitmap(expected_size)
+                bitmap.mark_prefix(resume_chunk)
+                bytes_written = aligned_bytes
                 gen = client.get_file(
                     file_id_obj, file_size=expected_size, offset=resume_chunk
                 )
@@ -356,6 +622,7 @@ async def download_media_resumable(
         if callable(should_cancel) and should_cancel():
             remove_resume_part(part_path)
             return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+        await _persist_bitmap()
         if callable(on_chunk_flushed):
             await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
         return ResumeOutcome(
@@ -366,8 +633,23 @@ async def download_media_resumable(
     finally:
         disk_reservations.global_disk_reservations.release(res_id)
 
-    if bytes_written < expected_size:
-        # Align down cleanly because Pyrogram get_file swallows non-Flood/Stop errors.
+    if not bitmap.is_complete():
+        if os.path.exists(bmap_path):
+            # Preserve out-of-order completed chunks for the next retry.
+            bytes_written = bitmap.total_done_bytes()
+            if callable(on_chunk_flushed):
+                await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
+            detail = f": {stream_error}" if stream_error else ""
+            return ResumeOutcome(
+                status=ResumableDownloadResult.TRUNCATED,
+                path=part_path,
+                bytes_written=bytes_written,
+                error=(
+                    f"stream ended early ({bytes_written}/{expected_size} bytes)"
+                    f"{detail}; file reference may have expired"
+                ),
+            )
+        # Legacy sequential fallback path: align down to 1 MiB.
         _, aligned = align_resume_file(part_path, expected_size, allow_resume=True)
         if callable(on_chunk_flushed):
             await _invoke_callback(on_chunk_flushed, part_path, aligned)
@@ -382,16 +664,22 @@ async def download_media_resumable(
             ),
         )
 
-    if bytes_written > expected_size:
+    final_size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+    if final_size != expected_size:
         remove_resume_part(part_path)
         return ResumeOutcome(
             status=ResumableDownloadResult.TRUNCATED,
-            error=f"size mismatch ({bytes_written} > {expected_size} bytes)",
+            error=f"size mismatch ({final_size} != {expected_size} bytes)",
         )
 
     os.replace(part_path, temp_target_path)
+    if os.path.exists(bmap_path):
+        try:
+            os.remove(bmap_path)
+        except OSError:
+            pass
     return ResumeOutcome(
         status=ResumableDownloadResult.COMPLETED,
         path=temp_target_path,
-        bytes_written=bytes_written,
+        bytes_written=final_size,
     )

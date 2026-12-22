@@ -305,3 +305,80 @@ class ResumableDownloadTestCase(unittest.TestCase):
             media_downloader._extract_message_media_meta(bad_msg, ["video"]),
             (None, None),
         )
+
+    def test_chunk_bitmap_out_of_order_pwrite_and_no_space(self):
+        from module import disk_reservations as dr
+        from module import fast_download as fd
+
+        total = 3 * rd.CHUNK_SIZE + 128
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "ooo.bin")
+            part = rd.resume_part_path(target)
+            bmap_path = rd.resume_bitmap_path(part)
+            bm = rd.ChunkBitmap(total)
+            bm.mark(2)
+            self.assertFalse(bm.has(0))
+            self.assertTrue(bm.has(2))
+            self.assertEqual(bm.missing_indices(), [0, 1, 3])
+            bm.save(bmap_path)
+            loaded = rd.ChunkBitmap.load(bmap_path, total)
+            self.assertIsNotNone(loaded)
+            self.assertEqual(loaded.missing_indices(), [0, 1, 3])
+            self.assertIsNone(rd.ChunkBitmap.load(bmap_path, total + 1))
+
+            # Out-of-order fast pool chunks write directly to offsets and complete cleanly.
+            payload = (
+                b"A" * rd.CHUNK_SIZE
+                + b"B" * rd.CHUNK_SIZE
+                + b"C" * rd.CHUNK_SIZE
+                + b"D" * 128
+            )
+
+            async def unordered_gen(*_args, **kwargs):
+                indices = kwargs["chunk_indices"]
+                for idx in reversed(indices):
+                    start = idx * rd.CHUNK_SIZE
+                    end = min(start + rd.CHUNK_SIZE, total)
+                    yield idx, payload[start:end]
+
+            media = SimpleNamespace(file_id="FID_OOO")
+            with mock.patch.object(rd, "FileId", _FakeFileId), mock.patch.object(
+                fd, "iter_file_chunks_unordered", side_effect=unordered_gen
+            ):
+                outcome = asyncio.run(
+                    rd.download_media_resumable(
+                        SimpleNamespace(),
+                        media,
+                        target,
+                        expected_size=total,
+                        use_fast_pool=True,
+                    )
+                )
+            self.assertEqual(outcome.status, rd.ResumableDownloadResult.COMPLETED)
+            self.assertFalse(os.path.exists(bmap_path))
+            with open(target, "rb") as fh:
+                self.assertEqual(fh.read(), payload)
+
+            # Insufficient disk space returns NO_SPACE without creating a partial file.
+            target2 = os.path.join(tmp, "nospace.bin")
+            denied = dr.ReservationResult(
+                ok=False,
+                available_bytes=10,
+                other_reserved_bytes=0,
+                required_bytes=total,
+                device=1,
+            )
+            with mock.patch.object(rd, "FileId", _FakeFileId), mock.patch.object(
+                dr.global_disk_reservations, "reserve", return_value=denied
+            ):
+                outcome2 = asyncio.run(
+                    rd.download_media_resumable(
+                        SimpleNamespace(),
+                        media,
+                        target2,
+                        expected_size=total,
+                        use_fast_pool=True,
+                    )
+                )
+            self.assertEqual(outcome2.status, rd.ResumableDownloadResult.NO_SPACE)
+            self.assertFalse(os.path.exists(target2))

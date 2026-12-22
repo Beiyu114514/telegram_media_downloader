@@ -230,9 +230,12 @@ def cleanup_stale_temp_files() -> int:
         for name in files:
             path = os.path.join(root, name)
             try:
-                if os.path.abspath(path) in protected_resume:
+                abs_path = os.path.abspath(path)
+                if abs_path in protected_resume or (
+                    abs_path.endswith(".bitmap") and abs_path[:-7] in protected_resume
+                ):
                     continue
-                is_stale_name = name.endswith((".temp", ".part", ".tmp"))
+                is_stale_name = name.endswith((".temp", ".part", ".tmp", ".bitmap"))
                 is_empty = os.path.getsize(path) == 0
                 if is_stale_name or is_empty:
                     os.remove(path)

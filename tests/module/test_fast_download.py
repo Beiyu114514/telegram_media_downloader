@@ -337,13 +337,13 @@ class FastDownloadTestCase(unittest.TestCase):
         media = SimpleNamespace(file_id="FID")
 
         async def cdn_gen(*_args, **_kwargs):
-            yield b"X" * rd.CHUNK_SIZE
+            yield 0, b"X" * rd.CHUNK_SIZE
             raise fd.CdnRedirectError("redirect")
 
         with tempfile.TemporaryDirectory() as tmp:
             target = os.path.join(tmp, "cdn.bin")
             with mock.patch.object(rd, "FileId", _FakeFileIdWrapper), mock.patch.object(
-                fd, "iter_file_chunks_pipelined", side_effect=cdn_gen
+                fd, "iter_file_chunks_unordered", side_effect=cdn_gen
             ):
                 outcome = asyncio.run(
                     rd.download_media_resumable(
@@ -360,13 +360,13 @@ class FastDownloadTestCase(unittest.TestCase):
                 self.assertEqual(fh.read(), payload)
 
         async def expired_gen(*_args, **_kwargs):
-            yield b"X" * rd.CHUNK_SIZE
+            yield 0, b"X" * rd.CHUNK_SIZE
             raise FileReferenceExpired()
 
         with tempfile.TemporaryDirectory() as tmp:
             target2 = os.path.join(tmp, "expired.bin")
             with mock.patch.object(rd, "FileId", _FakeFileIdWrapper), mock.patch.object(
-                fd, "iter_file_chunks_pipelined", side_effect=expired_gen
+                fd, "iter_file_chunks_unordered", side_effect=expired_gen
             ):
                 outcome2 = asyncio.run(
                     rd.download_media_resumable(
@@ -395,3 +395,44 @@ class FastDownloadTestCase(unittest.TestCase):
         ctrl.on_chunk_success()
         self.assertEqual(ctrl.snapshot()["current_depth"], 1)
         self.assertEqual(ctrl.on_chunk_success(), 2)
+
+    def test_iter_file_chunks_unordered_yields_as_completed(self):
+        client = _FakeClient(max_concurrent_transmissions=4)
+        delays = {0: 0.08, 1: 0.04, 2: 0.01}
+
+        async def handler(_session, offset, _limit):
+            idx = offset // fd.CHUNK_SIZE
+            await asyncio.sleep(delays.get(idx, 0.01))
+            size = fd.CHUNK_SIZE if idx < 2 else 256
+            return raw.types.upload.File(
+                type=raw.types.storage.FileUnknown(),
+                mtime=0,
+                bytes=bytes([65 + idx]) * size,
+            )
+
+        primary = _FakeSession(handler=handler)
+
+        async def fake_get_session(cli, dc_id):
+            cli.media_sessions[dc_id] = primary
+            return primary
+
+        async def _run():
+            with mock.patch.object(
+                fd, "get_session", side_effect=fake_get_session
+            ), mock.patch.object(
+                fd, "Session", side_effect=lambda *_a, **_kw: _FakeSession(handler)
+            ):
+                return [
+                    (idx, len(chunk))
+                    async for idx, chunk in fd.iter_file_chunks_unordered(
+                        client,
+                        _doc_file_id(dc_id=2),
+                        expected_size=2 * fd.CHUNK_SIZE + 256,
+                        chunk_indices=[0, 1, 2],
+                        pipeline_depth=3,
+                    )
+                ]
+
+        out = asyncio.run(_run())
+        self.assertEqual([idx for idx, _ in out], [2, 1, 0])
+        self.assertEqual(dict(out)[2], 256)

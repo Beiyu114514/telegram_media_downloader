@@ -642,3 +642,74 @@ async def iter_file_chunks_pipelined(
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
+
+async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
+    client: Any,
+    file_id: FileId,
+    *,
+    expected_size: int,
+    chunk_indices: list[int],
+    pipeline_depth: int = DEFAULT_PIPELINE_DEPTH,
+    chunk_timeout: float = CHUNK_TIMEOUT_SECONDS,
+    max_retries: int = MAX_CHUNK_RETRIES,
+) -> AsyncGenerator[tuple[int, bytes], None]:
+    """Yield ``(chunk_idx, data)`` as soon as each chunk finishes (zero head-of-line RAM).
+
+    Designed to pair with ``os.pwrite`` positional disk writes and a chunk
+    completion bitmap so large files can safely pipeline 8-16 chunks without
+    buffering out-of-order payloads in memory.
+    """
+    if expected_size <= 0 or not chunk_indices:
+        return
+    location = build_input_file_location(file_id)
+    max_trans = int(
+        getattr(client, "max_concurrent_transmissions", DEFAULT_DC_POOL_SIZE)
+        or DEFAULT_DC_POOL_SIZE
+    )
+    aimd = get_aimd_controller(client, base_depth=int(pipeline_depth))
+    dc_state = {"dc_id": int(file_id.dc_id)}
+    queue_indices = list(chunk_indices)
+    cursor = 0
+    pending: dict[asyncio.Task[bytes], int] = {}
+
+    def _fill_window() -> None:
+        nonlocal cursor
+        remaining_now = len(queue_indices) - cursor + len(pending)
+        target_depth = aimd.effective_depth(remaining_now, max_trans)
+        while cursor < len(queue_indices) and len(pending) < target_depth:
+            idx = queue_indices[cursor]
+            cursor += 1
+            task = asyncio.create_task(
+                _fetch_chunk_with_failover(
+                    client,
+                    location,
+                    dc_state,
+                    idx * CHUNK_SIZE,
+                    max_trans,
+                    chunk_timeout,
+                    max_retries,
+                    aimd=aimd,
+                )
+            )
+            pending[task] = idx
+
+    try:
+        _fill_window()
+        while pending:
+            done_tasks, _ = await asyncio.wait(
+                pending.keys(), return_when=asyncio.FIRST_COMPLETED
+            )
+            for done_task in done_tasks:
+                idx = pending.pop(done_task)
+                chunk = await done_task
+                if not chunk:
+                    return
+                yield idx, chunk
+            _fill_window()
+    finally:
+        if pending:
+            tasks = list(pending.keys())
+            pending.clear()
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
