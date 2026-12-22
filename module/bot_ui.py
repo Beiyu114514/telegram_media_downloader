@@ -282,10 +282,11 @@ def build_help_payload() -> Tuple[str, InlineKeyboardMarkup]:
             [
                 InlineKeyboardButton(
                     "GitHub",
-                    url="https://github.com/tangyoha/telegram_media_downloader/releases",
+                    url="https://github.com/Beiyu114514/telegram_media_downloader",
                 ),
                 InlineKeyboardButton(
-                    "Join us", url="https://t.me/TeegramMediaDownload"
+                    "Issues",
+                    url="https://github.com/Beiyu114514/telegram_media_downloader/issues",
                 ),
             ],
         ]

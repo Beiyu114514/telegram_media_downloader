@@ -72,7 +72,7 @@ def get_latest_release(proxy_config: Optional[dict] = None) -> dict:
     proxies = _build_proxies(proxy_config)
     try:
         response = requests.get(
-            url="https://api.github.com/repos/tangyoha/telegram_media_downloader/releases/latest",
+            url="https://api.github.com/repos/Beiyu114514/telegram_media_downloader/releases/latest",
             headers=headers,
             proxies=proxies,
             timeout=10,

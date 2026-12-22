@@ -39,8 +39,7 @@ jobs:
       - name: Add license and readme
         shell: bash
         run: |
-          mv README_CN.md README.md ./${{ env.DISTPATH }}
-          cp LICENSE ./${{ env.DISTPATH }}
+          cp README.md README_EN.md LICENSE ./${{ env.DISTPATH }}
       - name: Archive artifact
         uses: actions/upload-artifact@v4
         with:

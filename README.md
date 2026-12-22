@@ -1,253 +1,201 @@
-
 <h1 align="center">Telegram Media Downloader</h1>
 
 <p align="center">
-<a href="https://deepwiki.com/tangyoha/telegram_media_downloader"><img alt="DeepWiki" src="https://img.shields.io/badge/DeepWiki-Documentation-blue"></a>
-<a href="https://github.com/tangyoha/telegram_media_downloader/actions"><img alt="Unittest" src="https://github.com/tangyoha/telegram_media_downloader/workflows/Unittest/badge.svg"></a>
-<a href="https://codecov.io/gh/tangyoha/telegram_media_downloader"><img alt="Coverage Status" src="https://codecov.io/gh/tangyoha/telegram_media_downloader/branch/master/graph/badge.svg"></a>
-<a href="https://github.com/tangyoha/telegram_media_downloader/blob/master/LICENSE"><img alt="License: MIT" src="https://black.readthedocs.io/en/stable/_static/license.svg"></a>
-<a href="https://github.com/python/black"><img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg"></a>
-<a href="https://github.com/tangyoha/telegram_media_downloader/releases">
-<img alt="Code style: black" src="https://img.shields.io/github/v/release/tangyoha/telegram_media_downloader?display_name=tag"></a>
+  <a href="./README_EN.md">English</a>
+  <span> · </span>
+  <a href="https://github.com/Beiyu114514/telegram_media_downloader/issues">问题反馈</a>
+  <span> · </span>
+  <a href="https://github.com/Beiyu114514/telegram_media_downloader/releases">发布版本</a>
 </p>
 
-<h3 align="center">
-  <a href="./README_CN.md">中文</a><span> · </span>
-  <a href="https://github.com/tangyoha/telegram_media_downloader/discussions/categories/ideas">Feature request</a>
-  <span> · </span>
-  <a href="https://github.com/tangyoha/telegram_media_downloader/issues">Report a bug</a>
-  <span> · </span>
-  Support: <a href="https://github.com/tangyoha/telegram_media_downloader/discussions">Discussions</a>
-  <span> & </span>
-  <a href="https://t.me/TeegramMediaDownload">Telegram Community</a>
-</h3>
+<p align="center">
+  <a href="https://github.com/Beiyu114514/telegram_media_downloader/actions/workflows/unittest.yml">
+    <img alt="Unittest" src="https://github.com/Beiyu114514/telegram_media_downloader/actions/workflows/unittest.yml/badge.svg">
+  </a>
+  <a href="https://codecov.io/gh/Beiyu114514/telegram_media_downloader">
+    <img alt="Coverage" src="https://codecov.io/gh/Beiyu114514/telegram_media_downloader/branch/master/graph/badge.svg">
+  </a>
+  <a href="https://github.com/Beiyu114514/telegram_media_downloader/blob/master/LICENSE">
+    <img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue.svg">
+  </a>
+  <a href="https://github.com/python/black">
+    <img alt="Code style: black" src="https://img.shields.io/badge/code%20style-black-000000.svg">
+  </a>
+  <a href="https://github.com/Beiyu114514/telegram_media_downloader/releases">
+    <img alt="Release" src="https://img.shields.io/github/v/release/Beiyu114514/telegram_media_downloader?display_name=tag">
+  </a>
+</p>
 
-<br />
+Telegram Media Downloader 是一个跨平台的 Telegram 媒体下载与管理工具：既可以通过 Web 界面实时查看任务，也可以通过 Bot 指令下载、转发媒体，适合个人长期运行或 Docker 自部署。
+
+## 功能特性
+
+- **Web 管理界面**：Vue 3 + Vite 构建，支持浅色 / 深色主题与中英文切换，适配桌面与移动端窄屏，启动后访问 `http://localhost:5000`。
+- **实时进度**：通过 SSE 推送下载汇总、实时速度、进度、剩余时间与任务列表。
+- **任务管理**：活动 / 排队 / 已暂停 / 失败 / 已完成分类，支持搜索、来源筛选、排序、分页，以及批量暂停、恢复、重试、取消和删除。
+- **Bot 指令**：支持通过 Telegram Bot 下发下载 / 转发指令，并在 Web 的 Bot 控制台查看状态。
+- **可靠下载**：任务持久化与崩溃恢复、断点续传、失败重试、FloodWait 冷却、优雅退出时保存进度。
+- **灵活存储**：自定义目录与文件名规则、媒体类型 / 格式过滤、隐藏文件名、下载过滤器、TXT 记录等。
+- **云端上传**：下载后可通过 `rclone` 或 `aligo` 上传到网盘，也可转发到指定 Telegram 会话。
+- **网络代理**：支持 SOCKS4 / SOCKS5 / HTTP 代理。
+- **Docker 部署**：提供 GHCR 镜像与 `docker-compose.yaml`，开箱即用。
+
+## 界面截图
+
+![Web UI 浅色主题](./screenshot/web_ui.png)
+
+![Web UI 深色主题](./screenshot/web_ui_dark.png)
+
+### 移动端
+
+Web 界面针对手机窄屏提供底部导航与移动端任务卡片布局。
 
 <table>
   <tr>
-    <td align="center" valign="middle" width="220">
-      <a href="https://www.swiftproxy.net/?ref=tangyoha" target="_blank">
-        <img src="./screenshot/swiftproxy_logo.png" alt="Swiftproxy" width="185" />
-      </a>
-    </td>
-    <td valign="middle">
-      <sub>Sponsored by</sub><br />
-      <a href="https://www.swiftproxy.net/?ref=tangyoha" target="_blank"><strong>Swiftproxy</strong></a> offers 90M+ clean residential IPs across 220+ locations, with rotating and static proxies for cross-region Telegram access and media downloads. Non-expiring residential proxy traffic. Free testing available, with 10% off using code <code>PROXY90</code>.
-    </td>
+    <td width="50%"><img src="./screenshot/web_ui_mobile.png" alt="移动端总览"></td>
+    <td width="50%"><img src="./screenshot/web_ui_mobile_tasks.png" alt="移动端任务列表"></td>
   </tr>
 </table>
 
-## Overview
-> Support two default running
+## 安装
 
-* The robot is running, and the command `download` or `forward` is issued from the robot
+要求 **Python 3.11 及以上**。
 
-* Download as a one-time download tool
-
-### UI
-
-#### Web UI
-
-> After startup, open `http://localhost:5000` in a browser. For Docker or remote access, set `web_host: 0.0.0.0` and configure `web_login_secret`; when no password is configured, only local requests may change settings or control downloads.
-
-- Live summary and per-task progress over Server-Sent Events (SSE)
-- Pause/resume download controls
-- Active and completed task lists with search, sorting and pagination
-- Settings panel for whitelisted download options; API keys, bot token and login secret are always masked
-- Password login with `web_login_secret`, light/dark theme, and English/Chinese UI
-
-The Web UI source is a Vue 3 + Vite + TypeScript app in `web-ui/`; built assets are served from `module/static/ui/`.
-
-<img alt="Code style: black" style="width:100%; high:60%;" src="./screenshot/web_ui.gif"/>
-
-### Robot
-
-> Need to configure bot_token, please refer to [Documentation](https://github.com/tangyoha/telegram_media_downloader/wiki/How-to-Download-Using-Robots)
-
-<img alt="Code style: black" style="width:60%; high:30%; " src="./screenshot/bot.gif"/>
-
-### Support
-
-| Category             | Support                                          |
-| -------------------- | ------------------------------------------------ |
-| Language             | `Python 3.11` and above                           |
-| Download media types | audio, document, photo, video, video_note, voice, animation, sticker, new_chat_photo |
-
-### Version release plan
-
-* [v2.2.0](https://github.com/tangyoha/telegram_media_downloader/issues/2)
-
-## Installation
-
-For *nix os distributions with `make` availability
+### Linux / macOS
 
 ```sh
-git clone https://github.com/tangyoha/telegram_media_downloader.git
+git clone https://github.com/Beiyu114514/telegram_media_downloader.git
 cd telegram_media_downloader
 make install
 ```
 
-For Windows which doesn't have `make` inbuilt
+### Windows
 
 ```sh
-git clone https://github.com/tangyoha/telegram_media_downloader.git
+git clone https://github.com/Beiyu114514/telegram_media_downloader.git
 cd telegram_media_downloader
 pip3 install -r requirements.txt
 ```
 
-## Development and testing
+安装完成后编辑 `config.yaml` 并运行：
 
 ```sh
-make dev_install   # install Python dependencies and test tools
-make test          # pytest + coverage for media_downloader, utils and module
-make ui_install    # install Web UI dependencies
-make ui_test       # run Web UI unit tests (Vitest)
-make ui_build      # build Web UI assets into module/static/ui
+python3 media_downloader.py
 ```
 
-Python tests cover the downloader, bot, Pyrogram extensions, task persistence/recovery, and the Web API/config service (99% statement coverage). Web UI tests use Vitest and `@vue/test-utils`.
+## Docker 部署
 
-## Docker
-> For more detailed installation tutorial, please check the wiki
+镜像由 GitHub Actions 自动构建并发布到 GHCR：
 
-Make sure you have **docker** and **docker-compose** installed
 ```sh
-docker pull tangyoha/telegram_media_downloader:latest
+docker pull ghcr.io/beiyu114514/telegram_media_downloader:latest
 mkdir -p ~/app && mkdir -p ~/app/log/ && cd ~/app
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/master/docker-compose.yaml -O docker-compose.yaml
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/master/config.yaml -O config.yaml
-wget https://raw.githubusercontent.com/tangyoha/telegram_media_downloader/master/data.yaml -O data.yaml
-# vi config.yaml and docker-compose.yaml
+wget https://raw.githubusercontent.com/Beiyu114514/telegram_media_downloader/master/docker-compose.yaml -O docker-compose.yaml
+wget https://raw.githubusercontent.com/Beiyu114514/telegram_media_downloader/master/config.yaml -O config.yaml
+wget https://raw.githubusercontent.com/Beiyu114514/telegram_media_downloader/master/data.yaml -O data.yaml
+
+# 编辑配置与挂载路径
 vi config.yaml
+vi docker-compose.yaml
 
-# The first time you need to start the foreground
-# enter your phone number and code, then exit(ctrl + c)
-docker-compose run --rm telegram_media_downloader
+# 首次运行需要在前台登录 Telegram 账号，完成后按 Ctrl+C 退出
+docker compose run --rm telegram_media_downloader
 
-# After performing the above operations, all subsequent startups will start in the background
-docker-compose up -d
+# 后续后台运行
+docker compose up -d
+```
 
-# Upgrade
-docker pull tangyoha/telegram_media_downloader:latest
+也可以直接在仓库目录使用本地构建：
+
+```sh
+docker compose up -d --build
+```
+
+升级时执行：
+
+```sh
+docker pull ghcr.io/beiyu114514/telegram_media_downloader:latest
 cd ~/app
-docker-compose down
-docker-compose up -d
+docker compose down
+docker compose up -d
 ```
 
-Local image slimming options:
-```sh
-# Omit the bundled rclone binary (~61 MB); only for download-only deployments.
-docker build --build-arg INSTALL_RCLONE=0 -t tmd:slim .
-# Match host UID/GID for writable bind mounts.
-docker build --build-arg APP_UID="$(id -u)" --build-arg APP_GID="$(id -g)" -t tmd .
-```
-`docker-compose build` exposes the same knobs via `INSTALL_RCLONE`, `TDL_UID`, and `TDL_GID` environment variables.
+> 不需要云端上传功能时，可在 `docker-compose.yaml` 中将 `INSTALL_RCLONE` 设为 `0`，镜像会省略约 61 MB 的 rclone 二进制。
 
-## Upgrade installation
+## 配置说明
 
-```sh
-cd telegram_media_downloader
-pip3 install -r requirements.txt
-```
+所有配置都通过 `config.yaml` 传入。Web 界面设置面板可修改白名单内的常用配置；修改 `max_download_task` 或 `max_concurrent_chats` 后需要重启。
 
-## Configuration
+### 获取 API 密钥
 
-All the configurations are  passed to the Telegram Media Downloader via `config.yaml` file.
+1. 访问 [https://my.telegram.org/apps](https://my.telegram.org/apps) 并登录 Telegram 账号。
+2. 创建应用，获取 `api_id` 与 `api_hash`。
+3. 填入 `config.yaml`。
 
-**Getting your API Keys:**
-The very first step requires you to obtain a valid Telegram API key (API id/hash pair):
+### 获取聊天 ID
 
-1. Visit  [https://my.telegram.org/apps](https://my.telegram.org/apps)  and log in with your Telegram Account.
-2. Fill out the form to register a new Telegram application.
-3. Done! The API key consists of two parts:  **api_id**  and  **api_hash**.
+- **网页版 Telegram**：打开会话链接，从类似 `https://web.telegram.org/...?p=...` 的参数中提取 ID；频道/群组通常需要在提取值前加 `-100`。
+- **Bot 查询**：可以通过 `@username_to_id_bot` 等工具获取用户、群组或频道 ID。
+- 下载收藏夹（Saved Messages）时填写 `me`。
 
-**Getting chat id:**
-
-**1. Using web telegram:**
-
-1. Open <https://web.telegram.org/?legacy=1#/im>
-
-2. Now go to the chat/channel and you will see the URL as something like
-   - `https://web.telegram.org/?legacy=1#/im?p=u853521067_2449618633394` here `853521067` is the chat id.
-   - `https://web.telegram.org/?legacy=1#/im?p=@somename` here `somename` is the chat id.
-   - `https://web.telegram.org/?legacy=1#/im?p=s1301254321_6925449697188775560` here take `1301254321` and add `-100` to the start of the id => `-1001301254321`.
-   - `https://web.telegram.org/?legacy=1#/im?p=c1301254321_6925449697188775560` here take `1301254321` and add `-100` to the start of the id => `-1001301254321`.
-
-**2. Using bot:**
-
-1. Use [@username_to_id_bot](https://t.me/username_to_id_bot) to get the chat_id of
-    - almost any telegram user: send username to the bot or just forward their message to the bot
-    - any chat: send chat username or copy and send its joinchat link to the bot
-    - public or private channel: same as chats, just copy and send to the bot
-    - id of any telegram bot
-
-### config.yaml
+### 示例配置
 
 ```yaml
 api_hash: your_api_hash
 api_id: your_api_id
 bot_token: your_bot_token
 chat:
-- chat_id: telegram_chat_id
-  last_read_message_id: 0
-  download_filter: message_date >= 2022-12-01 00:00:00 and message_date <= 2023-01-17 00:00:00
-- chat_id: telegram_chat_id_2
-  last_read_message_id: 0
-# note we remove ids_to_retry to data.yaml
+  - chat_id: telegram_chat_id
+    last_read_message_id: 0
+    download_filter: message_date >= 2022-12-01 00:00:00 and message_date <= 2023-01-17 00:00:00
+  - chat_id: telegram_chat_id_2
+    last_read_message_id: 0
 ids_to_retry: []
 media_types:
-- audio
-- document
-- photo
-- video
-- voice
-- animation #gif
+  - audio
+  - document
+  - photo
+  - video
+  - voice
+  - animation
 file_formats:
   audio:
-  - all
+    - all
   document:
-  - pdf
-  - epub
+    - pdf
+    - epub
   video:
-  - mp4
-save_path: D:\telegram_media_downloader
-temp_save_path: D:\telegram_media_downloader\temp
+    - mp4
+save_path: /downloads
+temp_save_path: /downloads/temp
 file_path_prefix:
-- chat_title
-- media_datetime
+  - chat_title
+  - media_datetime
 upload_drive:
-  # required
-  enable_upload_file: true
-  # required
+  enable_upload_file: false
   remote_dir: drive:/telegram
-  # required
   upload_adapter: rclone
-  # option,when config upload_adapter rclone then this config are required
-  rclone_path: D:\rclone\rclone.exe
-  # option
-  before_upload_file_zip: True
-  # option
-  after_upload_file_delete: True
+  rclone_path: /usr/bin/rclone
+  before_upload_file_zip: false
+  after_upload_file_delete: false
 after_upload_telegram_delete: true
-hide_file_name: true
+hide_file_name: false
 file_name_prefix:
-- message_id
-- file_name
+  - message_id
+  - file_name
 file_name_prefix_split: ' - '
 max_download_task: 5
 max_concurrent_chats: 5
 max_concurrent_transmissions: 25
 web_host: 127.0.0.1
 web_port: 5000
-web_login_secret: 123
-web_cookie_secure: false
+web_login_secret: ''
 debug_web: false
 log_level: INFO
 start_timeout: 60
-language: EN
+language: ZH
 allowed_user_ids:
-- 'me'
+  - 'me'
 date_format: '%Y_%m'
 forward_limit: 33
 enable_download_txt: false
@@ -256,114 +204,102 @@ replace_advertisement_list: []
 group_add_advertisement: {}
 ```
 
-- **api_hash**  - The api_hash you got from telegram apps
-- **api_id** - The api_id you got from telegram apps
-- **bot_token** - Your bot token
-- **chat** - Chat list
-  - `chat_id` -  The id of the chat/channel you want to download media. Which you get from the above-mentioned steps.
-  - `download_filter` - Download filter, see [How to use Filter](https://github.com/tangyoha/telegram_media_downloader/wiki/How-to-use-Filter)
-  - `last_read_message_id` - If it is the first time you are going to read the channel let it be `0` or if you have already used this script to download media it will have some numbers which are auto-updated after the scripts successful execution. Don't change it.
-  - `topic_title` - Optional forum topic folder name. When set (or auto-detected from a `topic_id == N` / `message_thread_id == N` download filter), files are saved under `chat_title/topic_title/...`. Duplicate `chat_id` entries are supported (for example one per topic filter).
-  - `ids_to_retry` - `Leave it as it is.` This is used by the downloader script to keep track of all skipped downloads so that it can be downloaded during the next execution of the script.
-- **media_types** - Type of media to download, you can update which type of media you want to download it can be one or any of the available types.
-- **file_formats** - File types to download for supported media types which are `audio`, `document` and `video`. Default format is `all`, downloads all files.
-- **save_path** - The root directory where you want to store downloaded files.
-- **temp_save_path** - Optional temporary download directory. Defaults to `<save_path>/temp` so finalizing a download is an atomic rename on the same filesystem.
-- **file_path_prefix** - Store file subfolders, the order of the list is not fixed, can be randomly combined.
-  - `chat_title`      - Channel or group title, it will be chat id if not exist title.
-  - `media_datetime`  - Media date.
-  - `media_type`      - Media type, also see `media_types`.
-- **upload_drive** - You can upload file to cloud drive.
-  - `enable_upload_file` - Enable upload file, default `false`.
-  - `remote_dir` - Where you upload, like `drive_id/drive_name`.
-  - `upload_adapter` - Upload file adapter, which can be `rclone`, `aligo`. If it is `rclone`, it supports all `rclone` servers that support uploading. If it is `aligo`, it supports uploading `Ali cloud disk`.
-  - `rclone_path` - RClone exe path, see [How to use rclone](https://github.com/tangyoha/telegram_media_downloader/wiki/Rclone)
-  - `before_upload_file_zip` - Zip file before upload, default `false`.
-  - `after_upload_file_delete` - Delete file after upload success, default `false`.
-- **after_upload_telegram_delete** - Delete the local file after uploading it to the target Telegram chat, default `true`.
-- **file_name_prefix** - Custom file name, use the same as **file_path_prefix**
-  - `message_id` - Message id
-  - `file_name` - File name (may be empty)
-  - `caption` - The title of the message (may be empty)
-- **file_name_prefix_split** - Custom file name prefix symbol, the default is `-`
-- **max_download_task** - The maximum number of task download tasks, the default is 5.
-- **max_concurrent_chats** - The maximum number of chats/channels downloaded concurrently. The default is `0` (unlimited); set a positive integer to limit concurrency.
-- **max_concurrent_transmissions** - Maximum concurrent file transmissions per client. Defaults to `max_download_task * 5`.
-- **hide_file_name** - Whether to hide the web interface file name, default `false`
-- **web_host** - Web host
-- **web_port** - Web port
-- **debug_web** - Run the Flask web server in debug mode, default `false`
-- **language** - Application language, the default is English (`EN`), optional `ZH`(Chinese),`RU`,`UA`
-- **web_login_secret** - Web page login password. If not configured, the page is accessible locally without login, and only loopback requests may change configuration or pause/resume downloads; configure it before exposing the web UI remotely.
-- **web_cookie_secure** - Set the session cookie `Secure` flag, default `false`. Enable it when the web UI is served over HTTPS.
-- **Web API CSRF** - Mutation requests must include `X-Requested-With: XMLHttpRequest`; browsers additionally validate Origin/Referer scheme and host.
-- **log_level** - see `logging._nameToLevel`, default `INFO`.
-- **start_timeout** - Telegram client startup timeout in seconds, default `60`.
-- **forward_limit** - Limit the number of forwards per minute, the default is 33, please do not modify this parameter by default.
-- **allowed_user_ids** - Who is allowed to use the robot? The default login account can be used. Please add single quotes to the name with @.
-- **date_format** Support custom configuration of media_datetime format in file_path_prefix.see [python-datetime](https://docs.python.org/3/library/datetime.html)
-- **enable_download_txt** Enable download txt file, default `false`
-- **filter_advertisement_list** - List of substrings; messages whose caption contains any entry are skipped.
-- **replace_advertisement_list** - List of substrings removed from captions before uploading.
-- **group_add_advertisement** - Map of destination chat id to advertisement text appended to uploaded captions, e.g. `{-1001234567890: "@channel"}`.
+### 主要配置项
 
-The Web UI settings panel can edit a whitelisted subset of these options (`save_path`, `media_types`, prefix settings, `date_format`, concurrency limits and advertisement lists). Changes to `max_download_task` or `max_concurrent_chats` require a restart.
+- **`api_hash` / `api_id`**：Telegram API 凭证。
+- **`bot_token`**：Telegram Bot Token，使用 Bot 功能时必填。
+- **`chat`**：要扫描的会话列表。
+  - `chat_id`：会话 ID 或 `me`。
+  - `download_filter`：下载过滤表达式，例如 `message_date >= 2022-12-01 00:00:00 and message_date <= 2023-01-17 00:00:00`。
+  - `last_read_message_id`：从该消息 ID 之后开始扫描；首次使用填 `0`，脚本运行后会自动更新。
+  - `topic_title`：可选的论坛话题子目录名；配置该项或过滤器包含 `topic_id == N` 时，文件会保存到 `chat_title/topic_title/...`。
+- **`media_types`**：需要下载的媒体类型，例如 `audio`、`document`、`photo`、`video`、`voice`、`animation`、`video_note`。
+- **`file_formats`**：按媒体类型限制文件后缀，`all` 表示不过滤。
+- **`save_path`**：下载根目录。
+- **`temp_save_path`**：临时目录，默认 `<save_path>/temp`，保证下载完成后可原子移动。
+- **`file_path_prefix`**：保存路径子目录规则，可组合 `chat_title`、`media_datetime`、`media_type`。
+- **`file_name_prefix` / `file_name_prefix_split`**：文件名规则及分隔符，可使用 `message_id`、`file_name`、`caption`。
+- **`upload_drive`**：云端上传配置。
+  - `enable_upload_file`：是否启用上传，默认 `false`。
+  - `remote_dir`：上传目标目录。
+  - `upload_adapter`：`rclone` 或 `aligo`。
+  - `rclone_path`：`rclone` 可执行文件路径。
+  - `before_upload_file_zip` / `after_upload_file_delete`：上传前压缩与上传后删除本地文件。
+- **`after_upload_telegram_delete`**：转发到目标 Telegram 会话后删除本地文件，默认 `true`。
+- **`hide_file_name`**：在 Web 界面和进度中隐藏真实文件名，仅保留扩展名。
+- **`max_download_task`**：最大同时下载任务数，默认 `5`。
+- **`max_concurrent_chats`**：同时下载的会话数，`0` 表示不限制。
+- **`max_concurrent_transmissions`**：每个客户端的最大并发传输数，默认 `max_download_task * 5`。
+- **`web_host` / `web_port`**：Web 服务监听地址与端口，默认 `127.0.0.1:5000`。
+- **`web_login_secret`**：网页登录密码。未配置时仅允许本机无登录访问和修改配置；远程访问前请务必配置强密码。
+- **`language`**：应用语言，默认 `ZH`，可选 `EN`、`ZH`、`RU`、`UA`。
+- **`log_level`**：日志等级，默认 `INFO`。
+- **`start_timeout`**：Telegram 客户端启动超时时间（秒）。
+- **`allowed_user_ids`**：允许使用 Bot 的用户，`me` 表示登录账号自身。
+- **`date_format`**：`media_datetime` 的日期格式，遵循 Python 时间格式。
+- **`forward_limit`**：每分钟转发次数限制。
+- **`enable_download_txt`**：是否同时下载消息中的 TXT 文件。
+- **`filter_advertisement_list`**：消息标题命中任一子串时跳过下载。
+- **`replace_advertisement_list`**：上传前从标题中移除的推广子串。
+- **`group_add_advertisement`**：目标会话 ID 到附加文案的映射，例如 `{-1001234567890: "@channel"}`。
 
-### Reliability
-
-- Download tasks are persisted in `log/tasks.json`; unfinished tasks are re-queued and recovered on the next start after a crash or container restart.
-- `SIGTERM` triggers a graceful shutdown that flushes download progress, `config.yaml` and `data.yaml` before exit.
-- FloodWait uses an interruptible global cooldown instead of blocking the queue, with tiered retry backoff (10/60/300s for normal errors, 60/120/300s for timeout/network errors) and a 600s per-file FloodWait cap.
-- Failed downloads clean up `.temp` files, and an existing file with a mismatched size is backed up to `.bak` before re-downloading and restored if the retry fails.
-
-## Execution
+## 运行与目录结构
 
 ```sh
 python3 media_downloader.py
 ```
 
-All downloaded media will be stored at the root of `save_path`.
-The specific location reference is as follows:
+默认保存路径由 `file_path_prefix` 决定，例如：
 
-The complete directory of video download is: `save_path`/`chat_title`/`media_datetime`/`media_type`.
-The order of the list is not fixed and can be randomly combined.
-If the configuration is empty, all files are saved under `save_path`.
+```yaml
+file_path_prefix:
+  - chat_title
+  - media_datetime
+  - media_type
+```
 
-## Proxy
+最终路径形如 `save_path/chat_title/media_datetime/media_type`。`file_path_prefix` 为空时所有文件直接保存在 `save_path` 下。
 
-`socks4, socks5, http` proxies are supported in this project currently. To use it, add the following to the bottom of your `config.yaml` file
+## 可靠性与恢复
+
+- 下载任务持久化到 SQLite / 任务存储，程序崩溃或容器重启后未完成任务会自动恢复。
+- 收到 `SIGTERM` 时优雅退出，退出前保存下载进度、`config.yaml` 与 `data.yaml`。
+- FloodWait 使用可中断的全局冷却，不会阻塞整个队列；单个文件累计 FloodWait 超过阈值会跳过。
+- 下载失败会清理临时文件；目标文件已存在但大小不符时先备份，重试失败后恢复原文件。
+- Web 端批量操作支持取消选择、排除任务与异步重试/恢复，避免大任务阻塞请求。
+
+## 代理
+
+在 `config.yaml` 中添加：
 
 ```yaml
 proxy:
   scheme: socks5
   hostname: 127.0.0.1
   port: 1234
-  username: your_username(delete the line if none)
-  password: your_password(delete the line if none)
+  username: your_username
+  password: your_password
 ```
 
-If your proxy doesn’t require authorization you can omit username and password. Then the proxy will automatically be enabled.
+如果代理不需要认证，省略 `username` 与 `password` 即可。
 
-## Contributing
+## 开发与测试
 
-### Contributing Guidelines
+```sh
+make dev_install   # 安装 Python 依赖与测试工具
+make test          # pytest + coverage：media_downloader、utils、module
+make ui_install    # 安装 Web UI 依赖
+make ui_test       # 运行 Web UI 单元测试（Vitest）
+make ui_build      # 构建 Web UI 到 module/static/ui
+make style_check   # mypy + pylint
+```
 
-Read through our [contributing guidelines](https://github.com/tangyoha/telegram_media_downloader/blob/master/CONTRIBUTING.md) to learn about our submission process, coding rules and more.
+Web UI 源码位于 `web-ui/`（Vue 3 + Vite + TypeScript），构建产物由 Flask 从 `module/static/ui/` 提供。详情见 [web-ui/README.md](./web-ui/README.md)。
 
-### Want to Help?
+## 贡献
 
-Want to file a bug, contribute some code, or improve documentation? Excellent! Read up on our guidelines for [contributing](https://github.com/tangyoha/telegram_media_downloader/blob/master/CONTRIBUTING.md).
+欢迎提交 Issue 和 Pull Request。提交前请阅读 [CONTRIBUTING.md](./CONTRIBUTING.md) 并确保测试与代码检查通过；参与贡献即表示同意遵守 [CODE_OF_CONDUCT.md](./CODE_OF_CONDUCT.md)。
 
-### Code of Conduct
+## 许可证
 
-Help us keep Telegram Media Downloader open and inclusive. Please read and follow our [Code of Conduct](https://github.com/tangyoha/telegram_media_downloader/blob/master/CODE_OF_CONDUCT.md).
-
-
-### Sponsor
-
-[PayPal](https://paypal.me/tangyoha?country.x=C2&locale.x=zh_XC)
-
-
-## Star History
-
-[![Star History Chart](https://api.star-history.com/svg?repos=tangyoha/telegram_media_downloader&type=Date)](https://star-history.com/#tangyoha/telegram_media_downloader&Date)
+本项目采用 [MIT License](./LICENSE)。

@@ -20,11 +20,10 @@ for _line in (
 setup(
     name="telegram-media-downloader",
     version=__version__,
-    author="tangyoha",
-    author_email="tangyoha@outlook.com",
+    author="Beiyu114514",
     description="A simple script to download media from telegram",
-    url="https://github.com/tangyoha/telegram_media_downloader",
-    download_url="https://github.com/tangyoha/telegram_media_downloader/releases/latest",
+    url="https://github.com/Beiyu114514/telegram_media_downloader",
+    download_url="https://github.com/Beiyu114514/telegram_media_downloader/releases/latest",
     py_modules=["media_downloader"],
     packages=find_packages(exclude=("tests*", "web-ui*")),
     package_data={
@@ -57,9 +56,8 @@ setup(
         "Topic :: Software Development :: Libraries :: Python Modules",
     ],
     project_urls={
-        "Tracker": "https://github.com/tangyoha/telegram_media_downloader/issues",
-        "Community": "https://t.me/TeegramMediaDownload",
-        "Source": "https://github.com/tangyoha/telegram_media_downloader",
+        "Tracker": "https://github.com/Beiyu114514/telegram_media_downloader/issues",
+        "Source": "https://github.com/Beiyu114514/telegram_media_downloader",
     },
     python_requires=">=3.11",
 )
