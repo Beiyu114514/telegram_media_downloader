@@ -19,6 +19,9 @@ from loguru import logger
 from pyrogram.types import Audio, Document, Photo, Video, VideoNote, Voice
 from rich.logging import RichHandler
 
+from module import (
+    account_pool,
+)
 from module import db as state_db
 from module import (
     dedup,
@@ -2378,6 +2381,11 @@ def main():
         init_web(app)
 
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
+        account_pool.global_account_pool.register(
+            "primary",
+            client,
+            max_connections=max(app.max_concurrent_transmissions, 1),
+        )
         crypto_workers = fast_download.configure_pyrogram_crypto_executor()
         dc_pool_size = fast_download.effective_dc_pool_size(
             app.max_concurrent_transmissions
