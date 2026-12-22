@@ -145,6 +145,32 @@ class WebConfigExtraTestCase(unittest.TestCase):
         self.assertTrue(res2["restart_required"])
         self.assertEqual(app.max_concurrent_transmissions, 40)
 
+    def test_update_config_download_speed_limit_hot_reloads_and_rolls_back(self):
+        from module import speed_limiter
+
+        app = Application("", "")
+        app.download_speed_limit = 0
+        app.config = {"download_speed_limit": 0}
+        app.update_config = mock.Mock()
+        try:
+            with self.assertRaises(web_config.ConfigValidationError) as ctx:
+                web_config.update_config(app, {"download_speed_limit": -5})
+            self.assertIn("download_speed_limit", ctx.exception.fields)
+
+            res = web_config.update_config(app, {"download_speed_limit": 1024})
+            self.assertFalse(res["restart_required"])
+            self.assertEqual(app.download_speed_limit, 1024)
+            self.assertEqual(res["values"]["download_speed_limit"], 1024)
+            self.assertEqual(speed_limiter.get_global_speed_limit_kbps(), 1024)
+
+            app.update_config = mock.Mock(side_effect=RuntimeError("write fail"))
+            with self.assertRaises(RuntimeError):
+                web_config.update_config(app, {"download_speed_limit": 2048})
+            self.assertEqual(app.download_speed_limit, 1024)
+            self.assertEqual(speed_limiter.get_global_speed_limit_kbps(), 1024)
+        finally:
+            speed_limiter.set_global_speed_limit_kbps(0)
+
 
 class WebServiceExtraTestCase(unittest.TestCase):
     def test_value_helpers(self):

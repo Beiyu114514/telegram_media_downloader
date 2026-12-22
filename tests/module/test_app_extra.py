@@ -322,3 +322,25 @@ class ApplicationConfigTestCase(unittest.TestCase):
             )
         self.assertEqual(app.max_concurrent_transmissions, 20)
         warn_mock2.assert_called()
+
+    def test_assign_config_configures_global_speed_limit(self):
+        from module import speed_limiter
+
+        app = Application("", "")
+        try:
+            app.assign_config(self._base_config(download_speed_limit=512))
+            self.assertEqual(app.download_speed_limit, 512)
+            self.assertEqual(speed_limiter.get_global_speed_limit_kbps(), 512)
+
+            app.assign_config(self._base_config(download_speed_limit=99999999))
+            self.assertEqual(app.download_speed_limit, 1048576)
+
+            with mock.patch.object(app_module.logger, "warning") as warn_mock:
+                app.assign_config(self._base_config(download_speed_limit="bad"))
+            warn_mock.assert_called()
+            self.assertEqual(app.download_speed_limit, 1048576)
+
+            app.assign_config(self._base_config(download_speed_limit=0))
+            self.assertEqual(speed_limiter.get_global_speed_limit_kbps(), 0)
+        finally:
+            speed_limiter.set_global_speed_limit_kbps(0)

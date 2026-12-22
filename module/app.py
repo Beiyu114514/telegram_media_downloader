@@ -24,6 +24,7 @@ from module.cloud_drive import CloudDrive, CloudDriveConfig
 from module.filter import Filter
 from module.language import Language, set_language
 from module.media_filter import MediaFilterPolicy
+from module.speed_limiter import set_global_speed_limit_kbps
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -482,6 +483,7 @@ class Application:  # pylint: disable=too-many-public-methods
         self.caption_name_dict: dict = {}
         self.caption_entities_dict: dict = {}
         self.max_concurrent_transmissions: int = 1
+        self.download_speed_limit: int = 0
         self.web_host: str = "127.0.0.1"
         self.web_port: int = 5000
         self.max_download_task: int = 5
@@ -640,6 +642,18 @@ class Application:  # pylint: disable=too-many-public-methods
                     self.max_concurrent_transmissions = raw_transmissions
             else:
                 logger.warning("max_concurrent_transmissions is not a positive int")
+
+        if "download_speed_limit" in _config:
+            raw_speed_limit = _config.get("download_speed_limit")
+            if (
+                isinstance(raw_speed_limit, int)
+                and not isinstance(raw_speed_limit, bool)
+                and raw_speed_limit >= 0
+            ):
+                self.download_speed_limit = min(raw_speed_limit, 1048576)
+            else:
+                logger.warning("download_speed_limit is not a non-negative int")
+        set_global_speed_limit_kbps(self.download_speed_limit)
 
         language = _config.get("language", "EN")
         if isinstance(language, str):

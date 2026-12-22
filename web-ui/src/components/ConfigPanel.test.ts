@@ -30,6 +30,7 @@ const mockConfigResponse = {
     max_download_task: 5,
     max_concurrent_chats: 2,
     max_concurrent_transmissions: 25,
+    download_speed_limit: 0,
     filter_advertisement_list: ['legacy-ad'],
     replace_advertisement_list: [],
     ad_filter: {
@@ -189,5 +190,19 @@ describe('ConfigPanel filter fixes', () => {
     await transInput.setValue('2')
     await flushPromises()
     expect(transInput.attributes('aria-invalid')).toBe('true')
+
+    const speedInput = wrapper.find('#config-download-speed-limit')
+    expect(speedInput.exists()).toBe(true)
+    expect((speedInput.element as HTMLInputElement).value).toBe('0')
+
+    const preset1mb = wrapper.findAll('button').find((b) => b.text() === '1 MB/s')!
+    await preset1mb.trigger('click')
+    await flushPromises()
+    expect((speedInput.element as HTMLInputElement).value).toBe('1024')
+    expect(wrapper.text()).toContain('1 MB/s')
+
+    await speedInput.setValue('-1')
+    await flushPromises()
+    expect(speedInput.attributes('aria-invalid')).toBe('true')
   })
 })

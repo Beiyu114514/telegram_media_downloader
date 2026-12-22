@@ -24,6 +24,7 @@ from module import (
     dedup,
     download_stat,
     resumable_download,
+    speed_limiter,
     subscriptions,
     sync_engine,
     task_hub,
@@ -1062,6 +1063,7 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                         ui_file_name if app.hide_file_name else file_name,
                     ),
                     on_chunk_flushed=_on_chunk_flushed,
+                    speed_limiter=speed_limiter.global_speed_limiter,
                 )
                 if outcome.status == resumable_download.ResumableDownloadResult.PAUSED:
                     reason = (
@@ -1125,12 +1127,32 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                 else:
                     temp_download_path = None
             else:
+                last_seen_bytes = 0
+
+                async def _throttled_progress(
+                    down_byte: int,
+                    total_size: int,
+                    *p_args: Any,
+                ) -> None:
+                    nonlocal last_seen_bytes
+                    delta = max(0, int(down_byte) - last_seen_bytes)
+                    last_seen_bytes = max(last_seen_bytes, int(down_byte))
+                    await update_download_status(down_byte, total_size, *p_args)
+                    if delta > 0:
+                        allowed = await speed_limiter.global_speed_limiter.acquire(
+                            delta,
+                            should_abort=lambda: _should_cancel_now()
+                            or _should_pause_now(),
+                        )
+                        if not allowed:
+                            client.stop_transmission()
+
                 temp_download_path = cast(
                     Optional[str],
                     await client.download_media(
                         message,
                         file_name=temp_file_name,
-                        progress=update_download_status,
+                        progress=_throttled_progress,
                         progress_args=(
                             message_id,
                             ui_file_name,
@@ -2285,7 +2307,8 @@ def main():
         logger.info(
             f"Concurrency settings: max_download_task={app.max_download_task}, "
             f"max_concurrent_transmissions={app.max_concurrent_transmissions}, "
-            f"max_concurrent_chats={app.max_concurrent_chats}"
+            f"max_concurrent_chats={app.max_concurrent_chats}, "
+            f"download_speed_limit={app.download_speed_limit} KB/s"
         )
 
         app.loop.run_until_complete(start_server(client))

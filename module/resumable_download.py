@@ -128,6 +128,7 @@ async def download_media_resumable(
     progress_cb: Optional[Callable[..., Any]] = None,
     progress_args: tuple[Any, ...] = (),
     on_chunk_flushed: Optional[Callable[[str, int], Any]] = None,
+    speed_limiter: Optional[Any] = None,
 ) -> ResumeOutcome:
     """Download ``media_obj`` chunk-by-chunk with 1 MiB ``offset`` resume support."""
     if not _can_use_resumable(media_obj, expected_size):
@@ -235,6 +236,30 @@ async def download_media_resumable(
                         path=part_path,
                         bytes_written=bytes_written,
                     )
+                if speed_limiter is not None:
+                    acquired = await speed_limiter.acquire(
+                        len(chunk),
+                        should_abort=lambda: bool(
+                            (callable(should_cancel) and should_cancel())
+                            or (callable(should_pause) and should_pause())
+                        ),
+                    )
+                    if not acquired:
+                        if callable(should_cancel) and should_cancel():
+                            out_file.close()
+                            remove_resume_part(part_path)
+                            return ResumeOutcome(
+                                status=ResumableDownloadResult.CANCELLED
+                            )
+                        if callable(on_chunk_flushed):
+                            await _invoke_callback(
+                                on_chunk_flushed, part_path, bytes_written
+                            )
+                        return ResumeOutcome(
+                            status=ResumableDownloadResult.PAUSED,
+                            path=part_path,
+                            bytes_written=bytes_written,
+                        )
     except pyrogram.StopTransmission:
         if callable(should_cancel) and should_cancel():
             remove_resume_part(part_path)

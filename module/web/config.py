@@ -15,6 +15,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple, cast
 import utils
 from module.ad_filter import AdFilterPolicy, validate_ad_filter_policy
 from module.media_filter import MediaFilterPolicy, validate_media_filter_policy
+from module.speed_limiter import set_global_speed_limit_kbps
 
 MEDIA_TYPE_OPTIONS = [
     "audio",
@@ -42,6 +43,7 @@ WRITABLE_FIELDS = (
     "max_download_task",
     "max_concurrent_chats",
     "max_concurrent_transmissions",
+    "download_speed_limit",
     "filter_advertisement_list",
     "replace_advertisement_list",
     "ad_filter",
@@ -68,6 +70,7 @@ _FIELD_ATTRS = {
     "max_download_task": "max_download_task",
     "max_concurrent_chats": "max_concurrent_chats",
     "max_concurrent_transmissions": "max_concurrent_transmissions",
+    "download_speed_limit": "download_speed_limit",
     "filter_advertisement_list": "filter_advertisement_list",
     "replace_advertisement_list": "replace_advertisement_list",
     "ad_filter": "ad_filter",
@@ -143,6 +146,9 @@ def _build_config_unlocked(application) -> dict:
         "max_concurrent_transmissions": int(
             getattr(application, "max_concurrent_transmissions", 0)
             or max(int(getattr(application, "max_download_task", 1) or 1), 1) * 5
+        ),
+        "download_speed_limit": int(
+            getattr(application, "download_speed_limit", 0) or 0
         ),
         "filter_advertisement_list": _as_list(
             getattr(application, "filter_advertisement_list", None)
@@ -501,6 +507,17 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
         if max_trans_value is not None:
             normalized["max_concurrent_transmissions"] = max_trans_value
 
+    if "download_speed_limit" in values:
+        speed_limit_value = _validate_int(
+            "download_speed_limit",
+            values["download_speed_limit"],
+            errors,
+            minimum=0,
+            maximum=1048576,
+        )
+        if speed_limit_value is not None:
+            normalized["download_speed_limit"] = speed_limit_value
+
     for list_field in (
         "filter_advertisement_list",
         "replace_advertisement_list",
@@ -594,6 +611,8 @@ def _apply_normalized(application, normalized: dict) -> dict:
                 application.temp_save_path = os.path.join(
                     str(getattr(application, "save_path", "")), "temp"
                 )
+            if "download_speed_limit" in normalized:
+                set_global_speed_limit_kbps(normalized["download_speed_limit"])
             application.update_config(immediate=True)
         except Exception:
             for key in normalized:
@@ -605,6 +624,10 @@ def _apply_normalized(application, normalized: dict) -> dict:
                         config_dict.pop(key, None)
                     else:
                         config_dict[key] = old_entry
+            if "download_speed_limit" in normalized:
+                set_global_speed_limit_kbps(
+                    int(old_values.get("download_speed_limit") or 0)
+                )
             if old_temp_save_path is not None:
                 application.temp_save_path = old_temp_save_path
             raise

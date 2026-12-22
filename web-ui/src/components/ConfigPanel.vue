@@ -103,6 +103,7 @@ const form = reactive<ConfigValues>({
   max_download_task: 5,
   max_concurrent_chats: 0,
   max_concurrent_transmissions: 25,
+  download_speed_limit: 0,
   filter_advertisement_list: [],
   replace_advertisement_list: [],
   ad_filter: { ...defaultAdFilter },
@@ -206,6 +207,7 @@ function applyFromConfig(): void {
   form.max_concurrent_chats = values.max_concurrent_chats
   form.max_concurrent_transmissions =
     values.max_concurrent_transmissions ?? values.max_download_task * 5
+  form.download_speed_limit = values.download_speed_limit ?? 0
   form.filter_advertisement_list = [...values.filter_advertisement_list]
   form.replace_advertisement_list = [...values.replace_advertisement_list]
   filterText.value = values.filter_advertisement_list.join('\n')
@@ -411,6 +413,10 @@ const validationErrors = computed<Record<string, string>>(() => {
   ) {
     errors.max_concurrent_transmissions = t('config.err_max_concurrent_transmissions_min')
   }
+  const speedLimit = form.download_speed_limit ?? 0
+  if (!Number.isInteger(speedLimit) || speedLimit < 0 || speedLimit > 1048576) {
+    errors.download_speed_limit = t('config.err_download_speed_limit')
+  }
   return errors
 })
 
@@ -455,7 +461,8 @@ const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
       form.max_download_task !== base.max_download_task ||
       form.max_concurrent_chats !== base.max_concurrent_chats ||
       (form.max_concurrent_transmissions ?? form.max_download_task * 5) !==
-        (base.max_concurrent_transmissions ?? base.max_download_task * 5),
+        (base.max_concurrent_transmissions ?? base.max_download_task * 5) ||
+      (form.download_speed_limit ?? 0) !== (base.download_speed_limit ?? 0),
     readonly: false,
   }
 })
@@ -496,11 +503,32 @@ function updateList(
 }
 
 function updateNumber(
-  field: 'max_download_task' | 'max_concurrent_chats' | 'max_concurrent_transmissions',
+  field:
+    | 'max_download_task'
+    | 'max_concurrent_chats'
+    | 'max_concurrent_transmissions'
+    | 'download_speed_limit',
   value: string | number,
 ): void {
   form[field] = value === '' ? Number.NaN : Number(value)
   clearFieldError(field)
+}
+
+const speedLimitPresets = [
+  { value: 0, labelKey: 'config.speed_preset_unlimited' },
+  { value: 512, label: '512 KB/s' },
+  { value: 1024, label: '1 MB/s' },
+  { value: 5120, label: '5 MB/s' },
+  { value: 10240, label: '10 MB/s' },
+]
+
+function formatSpeedLimitPreview(kbps: number): string {
+  if (!Number.isFinite(kbps) || kbps <= 0) {
+    return t('config.download_speed_limit_unlimited')
+  }
+  const rate =
+    kbps >= 1024 ? `${(kbps / 1024).toFixed(kbps % 1024 === 0 ? 0 : 1)} MB/s` : `${kbps} KB/s`
+  return t('config.download_speed_limit_preview', { rate })
 }
 
 function numberValue(value: number): number | string {
@@ -1116,6 +1144,47 @@ async function submit(): Promise<void> {
             </p>
             <p v-else class="text-xs text-muted-foreground">
               {{ t('config.max_concurrent_transmissions_hint') }}
+            </p>
+          </div>
+
+          <div class="grid gap-2 md:col-span-2">
+            <Label for="config-download-speed-limit" class="flex-wrap">
+              {{ t('config.download_speed_limit') }}
+              <Badge variant="outline" class="h-5 text-[10px] font-normal">
+                {{ t('config.live_badge') }}
+              </Badge>
+            </Label>
+            <div class="flex flex-wrap items-center gap-2">
+              <Input
+                id="config-download-speed-limit"
+                :model-value="numberValue(form.download_speed_limit ?? 0)"
+                class="font-mono md:max-w-[180px]"
+                :aria-invalid="!!fieldError('download_speed_limit') || undefined"
+                type="number"
+                min="0"
+                max="1048576"
+                step="1"
+                @update:model-value="(value) => updateNumber('download_speed_limit', value)"
+              />
+              <div class="flex flex-wrap gap-1.5">
+                <Button
+                  v-for="preset in speedLimitPresets"
+                  :key="preset.value"
+                  type="button"
+                  size="xs"
+                  :variant="(form.download_speed_limit ?? 0) === preset.value ? 'default' : 'outline'"
+                  @click="updateNumber('download_speed_limit', preset.value)"
+                >
+                  {{ preset.labelKey ? t(preset.labelKey) : preset.label }}
+                </Button>
+              </div>
+            </div>
+            <p v-if="fieldError('download_speed_limit')" class="text-xs text-destructive">
+              {{ fieldError('download_speed_limit') }}
+            </p>
+            <p v-else class="text-xs text-muted-foreground">
+              {{ t('config.download_speed_limit_hint') }} ·
+              {{ formatSpeedLimitPreview(form.download_speed_limit ?? 0) }}
             </p>
           </div>
         </div>
