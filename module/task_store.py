@@ -1492,6 +1492,9 @@ def update_resume_progress(
     *,
     file_unique_id: str = "",
     ad_notice: Optional[dict] = None,
+    file_name: Optional[str] = None,
+    file_path: Optional[str] = None,
+    total_bytes: Optional[int] = None,
 ) -> None:
     """Persist resumable ``.resume.part`` metadata without rewriting full JSON."""
     now = time.time()
@@ -1519,6 +1522,19 @@ def update_resume_progress(
                 if isinstance(ad_notice, dict)
                 else ""
             )
+        if file_name:
+            assignments.append(
+                "file_name = CASE WHEN file_name = '' THEN ? ELSE file_name END"
+            )
+            params.append(str(file_name))
+        if file_path:
+            assignments.append(
+                "file_path = CASE WHEN file_path = '' THEN ? ELSE file_path END"
+            )
+            params.append(str(file_path))
+        if total_bytes is not None and int(total_bytes) > 0:
+            assignments.append("total_bytes = MAX(total_bytes, ?)")
+            params.append(int(total_bytes))
         params.append(key)
         sql = f"UPDATE tasks SET {', '.join(assignments)} WHERE key = ?"
         with _sqlite_db().transaction() as conn:
@@ -1538,6 +1554,14 @@ def update_resume_progress(
             record["file_unique_id"] = str(file_unique_id)
         if ad_notice is not None:
             record["ad_notice"] = ad_notice
+        if file_name and not record.get("file_name"):
+            record["file_name"] = str(file_name)
+        if file_path and not record.get("file_path"):
+            record["file_path"] = str(file_path)
+        if total_bytes is not None and int(total_bytes) > 0:
+            record["total_bytes"] = max(
+                int(record.get("total_bytes") or 0), int(total_bytes)
+            )
         record["updated_at"] = now
         _persist_locked()
 

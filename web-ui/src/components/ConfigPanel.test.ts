@@ -29,6 +29,7 @@ const mockConfigResponse = {
     date_format: '%Y_%m',
     max_download_task: 5,
     max_concurrent_chats: 2,
+    max_concurrent_transmissions: 25,
     filter_advertisement_list: ['legacy-ad'],
     replace_advertisement_list: [],
     ad_filter: {
@@ -76,7 +77,11 @@ const mockConfigResponse = {
     upload_drive_enabled: false,
     version: '3.0.0',
   },
-  restart_required_fields: ['max_download_task', 'max_concurrent_chats'],
+  restart_required_fields: [
+    'max_download_task',
+    'max_concurrent_chats',
+    'max_concurrent_transmissions',
+  ],
 }
 
 describe('ConfigPanel filter fixes', () => {
@@ -165,5 +170,24 @@ describe('ConfigPanel filter fixes', () => {
     await runTestBtn.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('unsafe pattern')
+  })
+
+  it('exposes max_concurrent_transmissions and validates floor >= max_download_task', async () => {
+    const wrapper = mount(ConfigPanel)
+    await flushPromises()
+
+    const perfTab = wrapper
+      .findAll('button')
+      .find((b) => b.text().toLowerCase().includes('performance') || b.text().includes('并发与性能'))!
+    await perfTab.trigger('click')
+    await flushPromises()
+
+    const transInput = wrapper.find('#config-max-concurrent-transmissions')
+    expect(transInput.exists()).toBe(true)
+    expect((transInput.element as HTMLInputElement).value).toBe('25')
+
+    await transInput.setValue('2')
+    await flushPromises()
+    expect(transInput.attributes('aria-invalid')).toBe('true')
   })
 })

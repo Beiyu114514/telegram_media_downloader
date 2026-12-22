@@ -1007,6 +1007,8 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
     async def _on_chunk_flushed(part_path: str, written: int) -> None:
         loop = asyncio.get_running_loop()
         ad_notice = getattr(node, "ad_notice", None)
+        display_name = os.path.basename(ui_file_name.replace("\\", "/"))
+        stored_path = ui_file_name if app.hide_file_name else file_name
         await loop.run_in_executor(
             None,
             lambda: task_store.update_resume_progress(
@@ -1016,6 +1018,9 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                 written,
                 file_unique_id=current_unique_id,
                 ad_notice=ad_notice,
+                file_name=display_name,
+                file_path=stored_path,
+                total_bytes=media_size,
             ),
         )
 
@@ -2277,6 +2282,11 @@ def main():
         init_web(app)
 
         set_max_concurrent_transmissions(client, app.max_concurrent_transmissions)
+        logger.info(
+            f"Concurrency settings: max_download_task={app.max_download_task}, "
+            f"max_concurrent_transmissions={app.max_concurrent_transmissions}, "
+            f"max_concurrent_chats={app.max_concurrent_chats}"
+        )
 
         app.loop.run_until_complete(start_server(client))
         logger.success(_t("Successfully started (Press Ctrl+C to stop)"))

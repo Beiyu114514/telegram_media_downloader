@@ -299,3 +299,26 @@ class ApplicationConfigTestCase(unittest.TestCase):
         app.set_download_id(node, 6, DownloadStatus.SuccessDownload)
         self.assertIn(6, node._counted_message_ids)
         self.assertEqual(app.chat_download_config[123].last_read_message_id, 6)
+
+    def test_assign_config_clamps_max_concurrent_transmissions_floor(self):
+        app = Application("", "")
+        with mock.patch.object(app_module.logger, "warning") as warn_mock:
+            app.assign_config(
+                self._base_config(max_download_task=10, max_concurrent_transmissions=1)
+            )
+        self.assertEqual(app.max_concurrent_transmissions, 10)
+        warn_mock.assert_called()
+
+        app.assign_config(
+            self._base_config(max_download_task=10, max_concurrent_transmissions=25)
+        )
+        self.assertEqual(app.max_concurrent_transmissions, 25)
+
+        with mock.patch.object(app_module.logger, "warning") as warn_mock2:
+            app.assign_config(
+                self._base_config(
+                    max_download_task=4, max_concurrent_transmissions="bad"
+                )
+            )
+        self.assertEqual(app.max_concurrent_transmissions, 20)
+        warn_mock2.assert_called()

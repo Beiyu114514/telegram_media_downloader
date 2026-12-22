@@ -195,3 +195,57 @@ class ResumableDownloadTestCase(unittest.TestCase):
             self.assertEqual(removed, 1)
             self.assertTrue(os.path.exists(kept))
             self.assertFalse(os.path.exists(stale))
+
+    def test_initial_progress_cb_fires_before_first_chunk_and_seeds_store_meta(self):
+        events: list[tuple] = []
+        media = SimpleNamespace(file_id="FID3")
+
+        class _SlowFirstChunkClient:
+            async def get_file(self, *_args, **_kwargs):
+                events.append(("get_file_entered",))
+                yield b"X" * 1024
+
+        async def progress_cb(current: int, total: int):
+            events.append(("progress", current, total))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = os.path.join(tmp, "slow.bin")
+            with mock.patch.object(rd, "FileId", _FakeFileId):
+                outcome = asyncio.run(
+                    rd.download_media_resumable(
+                        _SlowFirstChunkClient(),
+                        media,
+                        target,
+                        expected_size=1024,
+                        progress_cb=progress_cb,
+                    )
+                )
+            self.assertEqual(outcome.status, rd.ResumableDownloadResult.COMPLETED)
+            self.assertEqual(events[0], ("progress", 0, 1024))
+            self.assertEqual(events[1], ("get_file_entered",))
+            self.assertEqual(events[2], ("progress", 1024, 1024))
+
+            db_path = os.path.join(tmp, "meta.db")
+            prev_file = task_store.get_task_file()
+            prev_sqlite = task_store._use_sqlite()
+            try:
+                task_store.configure_sqlite(db_path)
+                task_store.mark_downloading(77, 1)
+                task_store.update_resume_progress(
+                    77,
+                    1,
+                    os.path.join(tmp, "slow.bin.resume.part"),
+                    0,
+                    file_name="slow.bin",
+                    file_path="/downloads/slow.bin",
+                    total_bytes=1024,
+                )
+                rec = task_store.get_task(77, 1)
+                self.assertEqual(rec["file_name"], "slow.bin")
+                self.assertEqual(rec["file_path"], "/downloads/slow.bin")
+                self.assertEqual(rec["total_bytes"], 1024)
+            finally:
+                if prev_sqlite:
+                    task_store.configure_sqlite(prev_file)
+                else:
+                    task_store.configure(prev_file)

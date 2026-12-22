@@ -622,15 +622,24 @@ class Application:  # pylint: disable=too-many-public-methods
 
         self.max_concurrent_transmissions = self.max_download_task * 5
 
-        raw_transmissions = _config.get(
-            "max_concurrent_transmissions", self.max_concurrent_transmissions
-        )
-        if (
-            isinstance(raw_transmissions, int)
-            and not isinstance(raw_transmissions, bool)
-            and raw_transmissions >= 1
-        ):
-            self.max_concurrent_transmissions = raw_transmissions
+        if "max_concurrent_transmissions" in _config:
+            raw_transmissions = _config.get("max_concurrent_transmissions")
+            if (
+                isinstance(raw_transmissions, int)
+                and not isinstance(raw_transmissions, bool)
+                and raw_transmissions >= 1
+            ):
+                if raw_transmissions < self.max_download_task:
+                    logger.warning(
+                        f"max_concurrent_transmissions ({raw_transmissions}) is lower "
+                        f"than max_download_task ({self.max_download_task}); raising "
+                        f"to {self.max_download_task} to avoid starving workers"
+                    )
+                    self.max_concurrent_transmissions = self.max_download_task
+                else:
+                    self.max_concurrent_transmissions = raw_transmissions
+            else:
+                logger.warning("max_concurrent_transmissions is not a positive int")
 
         language = _config.get("language", "EN")
         if isinstance(language, str):

@@ -123,6 +123,28 @@ class WebConfigExtraTestCase(unittest.TestCase):
         self.assertEqual(app.config["save_path"], "/old")
         self.assertNotIn("hide_file_name", app.config)
 
+    def test_update_config_max_concurrent_transmissions_and_floor(self):
+        app = Application("", "")
+        app.max_download_task = 5
+        app.max_concurrent_transmissions = 1
+        app.config = {"max_download_task": 5, "max_concurrent_transmissions": 1}
+        app.update_config = mock.Mock()
+
+        with self.assertRaises(web_config.ConfigValidationError) as ctx:
+            web_config.update_config(app, {"max_concurrent_transmissions": 0})
+        self.assertIn("max_concurrent_transmissions", ctx.exception.fields)
+
+        res = web_config.update_config(app, {"max_download_task": 10})
+        self.assertTrue(res["restart_required"])
+        self.assertEqual(app.max_download_task, 10)
+        self.assertEqual(app.max_concurrent_transmissions, 10)
+        self.assertEqual(res["values"]["max_concurrent_transmissions"], 10)
+        self.assertIn("max_concurrent_transmissions", web_config.RESTART_FIELDS)
+
+        res2 = web_config.update_config(app, {"max_concurrent_transmissions": 40})
+        self.assertTrue(res2["restart_required"])
+        self.assertEqual(app.max_concurrent_transmissions, 40)
+
 
 class WebServiceExtraTestCase(unittest.TestCase):
     def test_value_helpers(self):

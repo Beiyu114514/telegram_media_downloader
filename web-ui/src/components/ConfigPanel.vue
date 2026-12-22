@@ -102,6 +102,7 @@ const form = reactive<ConfigValues>({
   date_format: '%Y_%m',
   max_download_task: 5,
   max_concurrent_chats: 0,
+  max_concurrent_transmissions: 25,
   filter_advertisement_list: [],
   replace_advertisement_list: [],
   ad_filter: { ...defaultAdFilter },
@@ -203,6 +204,8 @@ function applyFromConfig(): void {
   form.date_format = values.date_format
   form.max_download_task = values.max_download_task
   form.max_concurrent_chats = values.max_concurrent_chats
+  form.max_concurrent_transmissions =
+    values.max_concurrent_transmissions ?? values.max_download_task * 5
   form.filter_advertisement_list = [...values.filter_advertisement_list]
   form.replace_advertisement_list = [...values.replace_advertisement_list]
   filterText.value = values.filter_advertisement_list.join('\n')
@@ -399,6 +402,15 @@ const validationErrors = computed<Record<string, string>>(() => {
   ) {
     errors.max_concurrent_chats = t('config.err_max_concurrent_chats')
   }
+  const maxTrans = form.max_concurrent_transmissions ?? Number.NaN
+  if (!Number.isInteger(maxTrans) || maxTrans < 1 || maxTrans > 500) {
+    errors.max_concurrent_transmissions = t('config.err_max_concurrent_transmissions')
+  } else if (
+    Number.isInteger(form.max_download_task) &&
+    maxTrans < form.max_download_task
+  ) {
+    errors.max_concurrent_transmissions = t('config.err_max_concurrent_transmissions_min')
+  }
   return errors
 })
 
@@ -441,7 +453,9 @@ const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
         Boolean(base.re_download_if_deleted ?? false),
     performance:
       form.max_download_task !== base.max_download_task ||
-      form.max_concurrent_chats !== base.max_concurrent_chats,
+      form.max_concurrent_chats !== base.max_concurrent_chats ||
+      (form.max_concurrent_transmissions ?? form.max_download_task * 5) !==
+        (base.max_concurrent_transmissions ?? base.max_download_task * 5),
     readonly: false,
   }
 })
@@ -482,7 +496,7 @@ function updateList(
 }
 
 function updateNumber(
-  field: 'max_download_task' | 'max_concurrent_chats',
+  field: 'max_download_task' | 'max_concurrent_chats' | 'max_concurrent_transmissions',
   value: string | number,
 ): void {
   form[field] = value === '' ? Number.NaN : Number(value)
@@ -1076,6 +1090,32 @@ async function submit(): Promise<void> {
             </p>
             <p v-else class="text-xs text-muted-foreground">
               {{ t('config.max_concurrent_chats_hint') }}
+            </p>
+          </div>
+
+          <div class="grid gap-2">
+            <Label for="config-max-concurrent-transmissions" class="flex-wrap">
+              {{ t('config.max_concurrent_transmissions') }}
+              <Badge variant="secondary" class="h-5 text-[10px] font-normal">
+                {{ t('config.restart_badge') }}
+              </Badge>
+            </Label>
+            <Input
+              id="config-max-concurrent-transmissions"
+              :model-value="numberValue(form.max_concurrent_transmissions ?? Number.NaN)"
+              class="font-mono md:max-w-[180px]"
+              :aria-invalid="!!fieldError('max_concurrent_transmissions') || undefined"
+              type="number"
+              min="1"
+              max="500"
+              step="1"
+              @update:model-value="(value) => updateNumber('max_concurrent_transmissions', value)"
+            />
+            <p v-if="fieldError('max_concurrent_transmissions')" class="text-xs text-destructive">
+              {{ fieldError('max_concurrent_transmissions') }}
+            </p>
+            <p v-else class="text-xs text-muted-foreground">
+              {{ t('config.max_concurrent_transmissions_hint') }}
             </p>
           </div>
         </div>

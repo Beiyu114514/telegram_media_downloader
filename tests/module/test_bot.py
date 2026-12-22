@@ -179,10 +179,12 @@ class DownloadBotCoreTestCase(_BotTestBase):
         app.session_file_path = "/tmp"
         app.proxy = {}
         app.allowed_user_ids = []
+        app.max_concurrent_transmissions = 25
         app.loop.create_task = _mock_create_task("task")
         client = mock.Mock()
         client.get_me = mock.AsyncMock(return_value=SimpleNamespace(id=99))
         fake_bot = mock.Mock()
+        fake_bot.max_concurrent_transmissions = 1
         fake_bot.start = mock.AsyncMock()
         fake_bot.get_me = mock.AsyncMock(return_value=SimpleNamespace(id=99))
         fake_bot.set_bot_commands = mock.AsyncMock()
@@ -197,6 +199,7 @@ class DownloadBotCoreTestCase(_BotTestBase):
                 new=mock.AsyncMock(side_effect=RuntimeError("bad")),
             ):
                 _run(bot.start(app, client, mock.AsyncMock(), mock.AsyncMock()))
+        self.assertEqual(fake_bot.max_concurrent_transmissions, 25)
 
 
 class BotCommandsTestCase(_BotTestBase):

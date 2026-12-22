@@ -44,6 +44,7 @@ from module.pyrogram_extension import (
     report_bot_status,
     resolve_chat,
     retry,
+    set_max_concurrent_transmissions,
     set_meta_data,
     upload_telegram_chat_message,
 )
@@ -407,6 +408,17 @@ class DownloadBot:
             bot_token=app.bot_token,
             workdir=app.session_file_path,
             proxy=app.proxy,
+        )
+        raw_bot_trans = getattr(app, "max_concurrent_transmissions", 1)
+        bot_transmissions = (
+            max(raw_bot_trans, 1)
+            if isinstance(raw_bot_trans, int) and not isinstance(raw_bot_trans, bool)
+            else 1
+        )
+        set_max_concurrent_transmissions(self.bot, bot_transmissions)
+        logger.info(
+            f"Bot concurrency configured: "
+            f"max_concurrent_transmissions={bot_transmissions}"
         )
 
         self.app = app

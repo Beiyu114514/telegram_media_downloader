@@ -173,6 +173,13 @@ async def download_media_resumable(
 
     if callable(on_chunk_flushed):
         await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
+    if callable(progress_cb):
+        await _invoke_callback(
+            progress_cb,
+            min(bytes_written, expected_size),
+            expected_size,
+            *progress_args,
+        )
 
     gen = client.get_file(file_id_obj, file_size=expected_size, offset=start_chunk)
     try:

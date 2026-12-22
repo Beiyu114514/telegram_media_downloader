@@ -41,6 +41,7 @@ WRITABLE_FIELDS = (
     "date_format",
     "max_download_task",
     "max_concurrent_chats",
+    "max_concurrent_transmissions",
     "filter_advertisement_list",
     "replace_advertisement_list",
     "ad_filter",
@@ -49,7 +50,11 @@ WRITABLE_FIELDS = (
     "re_download_if_deleted",
 )
 
-RESTART_FIELDS = {"max_download_task", "max_concurrent_chats"}
+RESTART_FIELDS = {
+    "max_download_task",
+    "max_concurrent_chats",
+    "max_concurrent_transmissions",
+}
 
 _FIELD_ATTRS = {
     "save_path": "save_path",
@@ -62,6 +67,7 @@ _FIELD_ATTRS = {
     "date_format": "date_format",
     "max_download_task": "max_download_task",
     "max_concurrent_chats": "max_concurrent_chats",
+    "max_concurrent_transmissions": "max_concurrent_transmissions",
     "filter_advertisement_list": "filter_advertisement_list",
     "replace_advertisement_list": "replace_advertisement_list",
     "ad_filter": "ad_filter",
@@ -133,6 +139,10 @@ def _build_config_unlocked(application) -> dict:
         "max_download_task": int(getattr(application, "max_download_task", 0) or 0),
         "max_concurrent_chats": int(
             getattr(application, "max_concurrent_chats", 0) or 0
+        ),
+        "max_concurrent_transmissions": int(
+            getattr(application, "max_concurrent_transmissions", 0)
+            or max(int(getattr(application, "max_download_task", 1) or 1), 1) * 5
         ),
         "filter_advertisement_list": _as_list(
             getattr(application, "filter_advertisement_list", None)
@@ -480,6 +490,17 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
         if max_chats_value is not None:
             normalized["max_concurrent_chats"] = max_chats_value
 
+    if "max_concurrent_transmissions" in values:
+        max_trans_value = _validate_int(
+            "max_concurrent_transmissions",
+            values["max_concurrent_transmissions"],
+            errors,
+            minimum=1,
+            maximum=500,
+        )
+        if max_trans_value is not None:
+            normalized["max_concurrent_transmissions"] = max_trans_value
+
     for list_field in (
         "filter_advertisement_list",
         "replace_advertisement_list",
@@ -531,7 +552,36 @@ def _apply_normalized(application, normalized: dict) -> dict:
                     copy.deepcopy(config_dict[key]) if key in config_dict else _MISSING
                 )
 
+        if (
+            "max_download_task" in normalized
+            or "max_concurrent_transmissions" in normalized
+        ):
+            effective_tasks = int(
+                normalized.get(
+                    "max_download_task",
+                    getattr(application, "max_download_task", 1) or 1,
+                )
+                or 1
+            )
+            current_trans = int(
+                getattr(application, "max_concurrent_transmissions", 0)
+                or effective_tasks * 5
+            )
+            effective_trans = int(
+                normalized.get("max_concurrent_transmissions", current_trans) or 1
+            )
+            if effective_trans < effective_tasks:
+                normalized["max_concurrent_transmissions"] = effective_tasks
         old_temp_save_path = getattr(application, "temp_save_path", None)
+        for key in normalized:
+            if key not in old_attributes:
+                old_attributes[key] = copy.deepcopy(
+                    getattr(application, _FIELD_ATTRS[key], None)
+                )
+            if isinstance(config_dict, dict) and key not in old_config_entries:
+                old_config_entries[key] = (
+                    copy.deepcopy(config_dict[key]) if key in config_dict else _MISSING
+                )
         try:
             for key, value in normalized.items():
                 attr = _FIELD_ATTRS[key]

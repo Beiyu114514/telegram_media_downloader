@@ -11,6 +11,7 @@ export interface ConfigValues {
   date_format: string
   max_download_task: number
   max_concurrent_chats: number
+  max_concurrent_transmissions?: number
   filter_advertisement_list: string[]
   replace_advertisement_list: string[]
   ad_filter?: AdFilterPolicy
