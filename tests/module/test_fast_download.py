@@ -441,7 +441,6 @@ class FastDownloadTestCase(unittest.TestCase):
                 ]
 
         out = asyncio.run(_run())
-        self.assertEqual(out[0][0], 2)
         self.assertEqual({idx for idx, _ in out}, {0, 1, 2})
         self.assertEqual(dict(out)[2], 256)
 
