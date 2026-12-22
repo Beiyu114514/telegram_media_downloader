@@ -48,9 +48,12 @@ CHUNK_SIZE = 1024 * 1024  # 1 MiB — matches Telegram max upload.GetFile limit
 DEFAULT_DC_POOL_SIZE = 4
 MAX_DC_POOL_SIZE = 8
 DEFAULT_PIPELINE_DEPTH = 4
+MAX_PIPELINE_DEPTH = 16
 CHUNK_TIMEOUT_SECONDS = 20.0
 MAX_CHUNK_RETRIES = 4
 RETRY_BACKOFF_SECONDS = (0.3, 0.8, 1.5, 3.0)
+AIMD_TIMEOUT_THRESHOLD = 2
+AIMD_RECOVERY_CHUNKS = 16
 
 _RETRIABLE_ERRORS = (
     OSError,
@@ -75,6 +78,130 @@ _client_sems: "weakref.WeakKeyDictionary[Any, tuple[int, asyncio.Semaphore]]" = 
 _client_loops: "weakref.WeakKeyDictionary[Any, asyncio.AbstractEventLoop]" = (
     weakref.WeakKeyDictionary()
 )
+_client_aimd: "weakref.WeakKeyDictionary[Any, AdaptivePipelineController]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+class AdaptivePipelineController:  # pylint: disable=too-many-instance-attributes
+    """AIMD concurrency controller inspired by tg-vault's fragmentLimit/recoveryReads.
+
+    Halves pipeline depth on FloodWait or consecutive transport timeouts, and
+    adds one slot back after ``recovery_chunks`` consecutive healthy reads.
+    """
+
+    def __init__(
+        self,
+        base_depth: int = DEFAULT_PIPELINE_DEPTH,
+        *,
+        min_depth: int = 1,
+        timeout_threshold: int = AIMD_TIMEOUT_THRESHOLD,
+        recovery_chunks: int = AIMD_RECOVERY_CHUNKS,
+    ) -> None:
+        self._lock = threading.RLock()
+        self.base_depth = max(1, min(int(base_depth), MAX_PIPELINE_DEPTH))
+        self.min_depth = max(1, min(int(min_depth), self.base_depth))
+        self._current_depth = self.base_depth
+        self._timeout_threshold = max(1, int(timeout_threshold))
+        self._recovery_chunks = max(1, int(recovery_chunks))
+        self._flood_episodes = 0
+        self._consecutive_timeouts = 0
+        self._recovery_reads = 0
+
+    def effective_depth(self, remaining_chunks: int, max_transmissions: int) -> int:
+        """Return bounded active pipeline depth for one file download."""
+        with self._lock:
+            cap = min(self._current_depth, self.base_depth)
+        return max(
+            1, min(cap, max(1, int(remaining_chunks)), max(int(max_transmissions), 2))
+        )
+
+    def on_flood_wait(self, seconds: float = 0.0) -> int:
+        """Immediately halve pipeline depth on an authoritative FloodWait."""
+        del seconds
+        with self._lock:
+            self._flood_episodes += 1
+            self._consecutive_timeouts = 0
+            self._recovery_reads = 0
+            next_depth = max(self.min_depth, self._current_depth // 2)
+            if next_depth < self._current_depth:
+                logger.warning(
+                    f"AIMD backoff (FloodWait): pipeline_depth "
+                    f"{self._current_depth} -> {next_depth}"
+                )
+            self._current_depth = next_depth
+            return self._current_depth
+
+    def on_timeout(self) -> int:
+        """Halve pipeline depth after repeated transport timeouts or disconnects."""
+        with self._lock:
+            self._consecutive_timeouts += 1
+            if self._consecutive_timeouts >= self._timeout_threshold:
+                self._consecutive_timeouts = 0
+                self._recovery_reads = 0
+                next_depth = max(self.min_depth, self._current_depth // 2)
+                if next_depth < self._current_depth:
+                    logger.warning(
+                        f"AIMD backoff (timeout): pipeline_depth "
+                        f"{self._current_depth} -> {next_depth}"
+                    )
+                self._current_depth = next_depth
+            return self._current_depth
+
+    def on_chunk_success(self) -> int:
+        """Record a healthy chunk read and gradually restore pipeline depth."""
+        with self._lock:
+            self._consecutive_timeouts = 0
+            if self._current_depth < self.base_depth:
+                self._recovery_reads += 1
+                if self._recovery_reads >= self._recovery_chunks:
+                    self._recovery_reads = 0
+                    self._current_depth = min(self.base_depth, self._current_depth + 1)
+                    logger.info(
+                        f"AIMD recovery: pipeline_depth -> {self._current_depth}"
+                    )
+            return self._current_depth
+
+    def snapshot(self) -> dict[str, int]:
+        """Return a thread-safe snapshot of controller metrics."""
+        with self._lock:
+            return {
+                "current_depth": self._current_depth,
+                "base_depth": self.base_depth,
+                "flood_episodes": self._flood_episodes,
+                "consecutive_timeouts": self._consecutive_timeouts,
+                "recovery_reads": self._recovery_reads,
+            }
+
+
+def get_aimd_controller(
+    client: Any, base_depth: int = DEFAULT_PIPELINE_DEPTH
+) -> AdaptivePipelineController:
+    """Return the per-client AIMD controller, updating base depth if higher."""
+    safe_base = max(1, min(int(base_depth), MAX_PIPELINE_DEPTH))
+    with _pool_registry_lock:
+        ctrl = _client_aimd.get(client)
+        if ctrl is None:
+            ctrl = AdaptivePipelineController(base_depth=safe_base)
+            _client_aimd[client] = ctrl
+        elif ctrl.base_depth != safe_base:
+            ctrl.base_depth = safe_base
+        return ctrl
+
+
+def get_adaptive_state(client: Any) -> dict[str, int]:
+    """Return AIMD snapshot for ``client`` without creating new resources."""
+    with _pool_registry_lock:
+        ctrl = _client_aimd.get(client)
+    if ctrl is None:
+        return {
+            "current_depth": DEFAULT_PIPELINE_DEPTH,
+            "base_depth": DEFAULT_PIPELINE_DEPTH,
+            "flood_episodes": 0,
+            "consecutive_timeouts": 0,
+            "recovery_reads": 0,
+        }
+    return ctrl.snapshot()
 
 
 class CdnRedirectError(Exception):
@@ -369,6 +496,7 @@ async def close_all_pools() -> None:
         _client_pools.clear()
         _client_sems.clear()
         _client_loops.clear()
+        _client_aimd.clear()
     for pool in pools:
         try:
             await pool.close()
@@ -384,6 +512,7 @@ async def _fetch_chunk_with_failover(
     max_transmissions: int,
     chunk_timeout: float,
     max_retries: int,
+    aimd: Optional[AdaptivePipelineController] = None,
 ) -> bytes:
     """Fetch one 1 MiB chunk using pooled sessions with rapid dead-socket failover."""
     last_error: Optional[BaseException] = None
@@ -407,14 +536,18 @@ async def _fetch_chunk_with_failover(
                 dc_state["dc_id"] = int(migrate_err.value)
                 last_error = migrate_err
                 continue
-            except _FLOOD_ERRORS:
+            except _FLOOD_ERRORS as flood_err:
                 await pool.release(slot)
+                if aimd is not None:
+                    aimd.on_flood_wait(float(getattr(flood_err, "value", 0) or 0))
                 raise
             except _FATAL_FILE_ERRORS:
                 await pool.release(slot)
                 raise
             except _RETRIABLE_ERRORS as exc:
                 await pool.invalidate(slot)
+                if aimd is not None:
+                    aimd.on_timeout()
                 last_error = exc
                 if attempt < max_retries:
                     delay = RETRY_BACKOFF_SECONDS[
@@ -428,6 +561,8 @@ async def _fetch_chunk_with_failover(
                 raise
             else:
                 await pool.release(slot)
+                if aimd is not None:
+                    aimd.on_chunk_success()
                 if isinstance(result, raw.types.upload.FileCdnRedirect):
                     raise CdnRedirectError("CDN redirect encountered")
                 if isinstance(result, raw.types.upload.File):
@@ -460,8 +595,7 @@ async def iter_file_chunks_pipelined(
         getattr(client, "max_concurrent_transmissions", DEFAULT_DC_POOL_SIZE)
         or DEFAULT_DC_POOL_SIZE
     )
-    remaining = total_chunks - start_chunk
-    depth = max(1, min(int(pipeline_depth), remaining, max(max_trans, 2)))
+    aimd = get_aimd_controller(client, base_depth=int(pipeline_depth))
     dc_state = {"dc_id": int(file_id.dc_id)}
 
     pending: dict[int, asyncio.Task[bytes]] = {}
@@ -470,7 +604,9 @@ async def iter_file_chunks_pipelined(
 
     def _fill_window() -> None:
         nonlocal next_schedule
-        while next_schedule < total_chunks and len(pending) < depth:
+        remaining_now = total_chunks - next_yield
+        target_depth = aimd.effective_depth(remaining_now, max_trans)
+        while next_schedule < total_chunks and len(pending) < target_depth:
             idx = next_schedule
             next_schedule += 1
             pending[idx] = asyncio.create_task(
@@ -482,6 +618,7 @@ async def iter_file_chunks_pipelined(
                     max_trans,
                     chunk_timeout,
                     max_retries,
+                    aimd=aimd,
                 )
             )
 
@@ -504,3 +641,4 @@ async def iter_file_chunks_pipelined(
             for task in tasks:
                 task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
+

@@ -379,3 +379,19 @@ class FastDownloadTestCase(unittest.TestCase):
                 )
             self.assertEqual(outcome2.status, rd.ResumableDownloadResult.TRUNCATED)
             self.assertEqual(outcome2.bytes_written, rd.CHUNK_SIZE)
+
+    def test_aimd_backoff_on_flood_and_timeouts_and_gradual_recovery(self):
+        ctrl = fd.AdaptivePipelineController(
+            base_depth=4, min_depth=1, timeout_threshold=2, recovery_chunks=3
+        )
+        self.assertEqual(ctrl.effective_depth(10, 8), 4)
+        # Single timeout does not back off yet; second consecutive timeout halves.
+        self.assertEqual(ctrl.on_timeout(), 4)
+        self.assertEqual(ctrl.on_timeout(), 2)
+        # FloodWait halves again down to 1.
+        self.assertEqual(ctrl.on_flood_wait(15), 1)
+        # 3 consecutive healthy chunks recover +1.
+        ctrl.on_chunk_success()
+        ctrl.on_chunk_success()
+        self.assertEqual(ctrl.snapshot()["current_depth"], 1)
+        self.assertEqual(ctrl.on_chunk_success(), 2)
