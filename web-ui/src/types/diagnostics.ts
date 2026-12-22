@@ -22,6 +22,40 @@ export interface TransportAimdState {
   recovery_reads: number
 }
 
+export interface DownloadBudgetBucket {
+  client_index: number
+  dc_id: number | string
+  small: boolean
+  used_bytes: number
+  limit_bytes: number
+  waiting: number
+  reservations: number
+  waits: number
+  releases: number
+}
+
+export interface DownloadBudgetStatus {
+  enabled: boolean
+  limit_bytes: number
+  small_bucket: boolean
+  total_waits: number
+  buckets: DownloadBudgetBucket[]
+}
+
+export interface TransportPacingState {
+  enabled: boolean
+  initial_ms: number
+  min_ms: number
+}
+
+export interface TransportSpeedState {
+  bitrate_bps: number
+  is_fast: boolean
+  fresh: boolean
+  samples: number
+  sample_age_seconds: number | null
+}
+
 export interface TransportStatusResponse {
   transport_flood: {
     total_events: number
@@ -34,11 +68,17 @@ export interface TransportStatusResponse {
     remaining_seconds: number
   }
   aimd: TransportAimdState
+  download_budget: DownloadBudgetStatus
+  pacing: TransportPacingState
+  speed: TransportSpeedState
   config: {
     dc_pool_size_cap: number
     pipeline_depth: number
     transport_flood_base_delay: number
     transport_flood_max_delay: number
+    download_byte_budget_mb: number
+    download_small_bucket: boolean
+    download_pacing_ms: number
   }
 }
 

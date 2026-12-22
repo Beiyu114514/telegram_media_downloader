@@ -12,6 +12,7 @@ import {
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -33,6 +34,9 @@ const props = defineProps<{
   pipelineDepth: number
   transportFloodBaseDelay: number
   transportFloodMaxDelay: number
+  downloadByteBudgetMb: number
+  downloadSmallBucket: boolean
+  downloadPacingMs: number
   errors: Record<string, string>
 }>()
 
@@ -42,8 +46,11 @@ const emit = defineEmits<{
       | 'dc_pool_size_cap'
       | 'pipeline_depth'
       | 'transport_flood_base_delay'
-      | 'transport_flood_max_delay',
-    value: string | number,
+      | 'transport_flood_max_delay'
+      | 'download_byte_budget_mb'
+      | 'download_small_bucket'
+      | 'download_pacing_ms',
+    value: string | number | boolean,
   ]
 }>()
 
@@ -144,6 +151,13 @@ function numberValue(value: number): number | string {
   return Number.isFinite(value) ? value : ''
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B'
+  if (bytes >= 1048576) return `${(bytes / 1048576).toFixed(1)} MB`
+  if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`
+  return `${Math.round(bytes)} B`
+}
+
 const activeCooldown = computed(
   () => status.value?.transport_flood.active_cooldown_seconds ?? 0,
 )
@@ -153,6 +167,19 @@ const rpcRemaining = computed(
 const isCooling = computed(
   () => activeCooldown.value > 0 || Boolean(status.value?.rpc_flood_wait.active),
 )
+const budgetUsedBytes = computed(() =>
+  (status.value?.download_budget.buckets ?? []).reduce(
+    (total, bucket) => total + bucket.used_bytes,
+    0,
+  ),
+)
+const budgetLimitLabel = computed(() =>
+  formatBytes(status.value?.download_budget.limit_bytes ?? props.downloadByteBudgetMb * 1048576),
+)
+const speedMbps = computed(() => {
+  const bps = status.value?.speed.bitrate_bps ?? 0
+  return bps > 0 ? (bps / 1_000_000).toFixed(2) : '0.00'
+})
 </script>
 
 <template>
@@ -271,6 +298,31 @@ const isCooling = computed(
           {{ status?.transport_flood.pools.length ?? 0 }}
         </p>
       </div>
+      <div class="rounded-lg border bg-muted/20 p-3.5">
+        <p class="text-xs text-muted-foreground">{{ t('transport.budget') }}</p>
+        <p class="mt-1 font-mono text-xl font-semibold tabular-nums">
+          {{ formatBytes(budgetUsedBytes) }}
+          <span class="text-sm font-normal text-muted-foreground">
+            / {{ budgetLimitLabel }}
+          </span>
+        </p>
+        <p class="mt-0.5 text-[11px] text-muted-foreground tabular-nums">
+          {{ t('transport.budget_waits', { waits: status?.download_budget.total_waits ?? 0 }) }}
+        </p>
+      </div>
+      <div class="rounded-lg border bg-muted/20 p-3.5">
+        <p class="text-xs text-muted-foreground">{{ t('transport.speed') }}</p>
+        <p class="mt-1 font-mono text-xl font-semibold tabular-nums">{{ speedMbps }} Mbps</p>
+        <p class="mt-0.5 text-[11px] text-muted-foreground">
+          {{ status?.speed.is_fast ? t('transport.speed_fast') : t('transport.speed_slow') }}
+        </p>
+      </div>
+      <div class="rounded-lg border bg-muted/20 p-3.5">
+        <p class="text-xs text-muted-foreground">{{ t('transport.pacing') }}</p>
+        <p class="mt-1 font-mono text-xl font-semibold tabular-nums">
+          {{ status?.pacing.enabled ? `${status.pacing.initial_ms} ms` : t('transport.pacing_off') }}
+        </p>
+      </div>
     </div>
 
     <!-- Live-editable policy settings -->
@@ -384,6 +436,75 @@ const isCooling = computed(
             {{ t('config.transport_flood_max_delay_hint') }}
           </p>
         </div>
+
+        <div class="grid gap-2">
+          <Label for="config-download-byte-budget-mb" class="flex-wrap">
+            {{ t('config.download_byte_budget_mb') }}
+            <Badge variant="outline" class="h-5 text-[10px] font-normal">
+              {{ t('config.live_badge') }}
+            </Badge>
+          </Label>
+          <Input
+            id="config-download-byte-budget-mb"
+            :model-value="numberValue(downloadByteBudgetMb)"
+            class="font-mono md:max-w-[180px]"
+            :aria-invalid="!!errors.download_byte_budget_mb || undefined"
+            type="number"
+            min="0"
+            max="64"
+            step="1"
+            @update:model-value="
+              (val) => emit('updateField', 'download_byte_budget_mb', val)
+            "
+          />
+          <p v-if="errors.download_byte_budget_mb" class="text-xs text-destructive">
+            {{ errors.download_byte_budget_mb }}
+          </p>
+          <p v-else class="text-xs text-muted-foreground">
+            {{ t('config.download_byte_budget_mb_hint') }}
+          </p>
+        </div>
+
+        <div class="grid gap-2">
+          <Label for="config-download-pacing-ms" class="flex-wrap">
+            {{ t('config.download_pacing_ms') }}
+            <Badge variant="outline" class="h-5 text-[10px] font-normal">
+              {{ t('config.live_badge') }}
+            </Badge>
+          </Label>
+          <Input
+            id="config-download-pacing-ms"
+            :model-value="numberValue(downloadPacingMs)"
+            class="font-mono md:max-w-[180px]"
+            :aria-invalid="!!errors.download_pacing_ms || undefined"
+            type="number"
+            min="0"
+            max="500"
+            step="1"
+            @update:model-value="
+              (val) => emit('updateField', 'download_pacing_ms', val)
+            "
+          />
+          <p v-if="errors.download_pacing_ms" class="text-xs text-destructive">
+            {{ errors.download_pacing_ms }}
+          </p>
+          <p v-else class="text-xs text-muted-foreground">
+            {{ t('config.download_pacing_ms_hint') }}
+          </p>
+        </div>
+
+        <div class="grid gap-2">
+          <Label class="flex-wrap">{{ t('config.download_small_bucket') }}</Label>
+          <label class="flex items-center gap-2 text-sm font-normal">
+            <Checkbox
+              :model-value="downloadSmallBucket"
+              @update:model-value="
+                (checked) => emit('updateField', 'download_small_bucket', checked === true)
+              "
+            />
+            <span>{{ t('config.download_small_bucket_hint') }}</span>
+          </label>
+        </div>
       </div>
     </div>
 
@@ -427,6 +548,46 @@ const isCooling = computed(
                   }}
                 </Badge>
               </TableCell>
+            </TableRow>
+          </TableBody>
+        </Table>
+      </div>
+    </div>
+
+    <!-- Per-DC byte budget buckets -->
+    <div class="space-y-2 border-t pt-5">
+      <h3 class="text-sm font-semibold">{{ t('transport.buckets_title') }}</h3>
+      <div
+        v-if="!status?.download_budget.buckets.length"
+        class="rounded-lg border border-dashed px-4 py-6 text-center text-xs text-muted-foreground"
+      >
+        {{ t('transport.buckets_empty') }}
+      </div>
+      <div v-else class="overflow-x-auto rounded-lg border">
+        <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>{{ t('transport.col_dc') }}</TableHead>
+              <TableHead>{{ t('transport.col_bucket') }}</TableHead>
+              <TableHead>{{ t('transport.col_used') }}</TableHead>
+              <TableHead>{{ t('transport.col_waiting') }}</TableHead>
+              <TableHead>{{ t('transport.col_waits') }}</TableHead>
+            </TableRow>
+          </TableHeader>
+          <TableBody>
+            <TableRow
+              v-for="bucket in status.download_budget.buckets"
+              :key="`${bucket.client_index}-${bucket.dc_id}-${bucket.small}`"
+            >
+              <TableCell class="font-mono text-xs">DC{{ bucket.dc_id }}</TableCell>
+              <TableCell class="font-mono text-xs">
+                {{ bucket.small ? t('transport.bucket_small') : t('transport.bucket_large') }}
+              </TableCell>
+              <TableCell class="font-mono text-xs tabular-nums">
+                {{ formatBytes(bucket.used_bytes) }} / {{ formatBytes(bucket.limit_bytes) }}
+              </TableCell>
+              <TableCell class="font-mono text-xs tabular-nums">{{ bucket.waiting }}</TableCell>
+              <TableCell class="font-mono text-xs tabular-nums">{{ bucket.waits }}</TableCell>
             </TableRow>
           </TableBody>
         </Table>

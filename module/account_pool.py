@@ -62,6 +62,7 @@ class AccountCandidate:  # pylint: disable=too-many-instance-attributes
     priority: int = 0
     active_connections: int = 0
     max_connections: int = 5
+    is_premium: bool = False
     source_access_state: str = ACCESS_UNKNOWN
     last_selected: float = 0.0
 
@@ -121,6 +122,7 @@ class _PoolAccountEntry:  # pylint: disable=too-many-instance-attributes
     priority: int = 0
     active_connections: int = 0
     max_connections: int = 5
+    is_premium: bool = False
     last_selected: float = 0.0
     source_access: dict[str, str] = field(default_factory=dict)
 
@@ -174,11 +176,16 @@ class AccountPool:
         priority: int = 0,
         max_connections: int = 5,
         enabled: bool = True,
+        is_premium: Optional[bool] = None,
     ) -> None:
         """Register or update a Telegram client in the scheduling pool."""
         aid = str(account_id).strip()
         if not aid:
             raise ValueError("account_id must not be empty")
+        detected_premium = bool(
+            getattr(getattr(client, "me", None), "is_premium", False)
+        )
+        premium = detected_premium if is_premium is None else bool(is_premium)
         with self._lock:
             existing = self._entries.get(aid)
             if existing is not None:
@@ -187,6 +194,7 @@ class AccountPool:
                 existing.priority = int(priority)
                 existing.max_connections = max(1, int(max_connections))
                 existing.enabled = bool(enabled)
+                existing.is_premium = premium
                 return
             self._entries[aid] = _PoolAccountEntry(
                 account_id=aid,
@@ -195,6 +203,7 @@ class AccountPool:
                 priority=int(priority),
                 max_connections=max(1, int(max_connections)),
                 enabled=bool(enabled),
+                is_premium=premium,
             )
 
     def unregister(self, account_id: str) -> None:
@@ -261,6 +270,7 @@ class AccountPool:
                     priority=entry.priority,
                     active_connections=entry.active_connections,
                     max_connections=entry.max_connections,
+                    is_premium=entry.is_premium,
                     source_access_state=(
                         entry.source_access.get(norm, ACCESS_UNKNOWN)
                         if norm
@@ -304,6 +314,8 @@ class AccountPool:
                     "priority": entry.priority,
                     "active_connections": entry.active_connections,
                     "max_connections": entry.max_connections,
+                    "is_premium": entry.is_premium,
+                    "byte_budget_mb": 16 if entry.is_premium else 2,
                 }
                 for entry in self._entries.values()
             ]

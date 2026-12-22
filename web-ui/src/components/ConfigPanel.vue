@@ -119,6 +119,9 @@ const form = reactive<ConfigValues>({
   pipeline_depth: 4,
   transport_flood_base_delay: 2,
   transport_flood_max_delay: 60,
+  download_byte_budget_mb: 0,
+  download_small_bucket: true,
+  download_pacing_ms: 0,
   filter_advertisement_list: [],
   replace_advertisement_list: [],
   ad_filter: { ...defaultAdFilter },
@@ -227,6 +230,9 @@ function applyFromConfig(): void {
   form.pipeline_depth = values.pipeline_depth ?? 4
   form.transport_flood_base_delay = values.transport_flood_base_delay ?? 2
   form.transport_flood_max_delay = values.transport_flood_max_delay ?? 60
+  form.download_byte_budget_mb = values.download_byte_budget_mb ?? 0
+  form.download_small_bucket = values.download_small_bucket !== false
+  form.download_pacing_ms = values.download_pacing_ms ?? 0
   form.filter_advertisement_list = [...values.filter_advertisement_list]
   form.replace_advertisement_list = [...values.replace_advertisement_list]
   filterText.value = values.filter_advertisement_list.join('\n')
@@ -456,6 +462,14 @@ const validationErrors = computed<Record<string, string>>(() => {
   } else if (Number.isInteger(floodBase) && floodMax < floodBase) {
     errors.transport_flood_max_delay = t('config.err_transport_flood_max_min')
   }
+  const budgetMb = form.download_byte_budget_mb ?? 0
+  if (!Number.isInteger(budgetMb) || budgetMb < 0 || budgetMb > 64) {
+    errors.download_byte_budget_mb = t('config.err_download_byte_budget_mb')
+  }
+  const pacingMs = form.download_pacing_ms ?? 0
+  if (!Number.isInteger(pacingMs) || pacingMs < 0 || pacingMs > 500) {
+    errors.download_pacing_ms = t('config.err_download_pacing_ms')
+  }
   return errors
 })
 
@@ -464,6 +478,8 @@ const transportErrors = computed<Record<string, string>>(() => ({
   pipeline_depth: fieldError('pipeline_depth'),
   transport_flood_base_delay: fieldError('transport_flood_base_delay'),
   transport_flood_max_delay: fieldError('transport_flood_max_delay'),
+  download_byte_budget_mb: fieldError('download_byte_budget_mb'),
+  download_pacing_ms: fieldError('download_pacing_ms'),
 }))
 
 function fieldError(field: string): string {
@@ -521,7 +537,10 @@ const dirtyByTab = computed<Record<ConfigTab, boolean>>(() => {
       (form.dc_pool_size_cap ?? 8) !== (base.dc_pool_size_cap ?? 8) ||
       (form.pipeline_depth ?? 4) !== (base.pipeline_depth ?? 4) ||
       (form.transport_flood_base_delay ?? 2) !== (base.transport_flood_base_delay ?? 2) ||
-      (form.transport_flood_max_delay ?? 60) !== (base.transport_flood_max_delay ?? 60),
+      (form.transport_flood_max_delay ?? 60) !== (base.transport_flood_max_delay ?? 60) ||
+      (form.download_byte_budget_mb ?? 0) !== (base.download_byte_budget_mb ?? 0) ||
+      (form.download_small_bucket !== false) !== (base.download_small_bucket !== false) ||
+      (form.download_pacing_ms ?? 0) !== (base.download_pacing_ms ?? 0),
     logs: false,
     readonly: false,
   }
@@ -571,11 +590,32 @@ function updateNumber(
     | 'dc_pool_size_cap'
     | 'pipeline_depth'
     | 'transport_flood_base_delay'
-    | 'transport_flood_max_delay',
+    | 'transport_flood_max_delay'
+    | 'download_byte_budget_mb'
+    | 'download_pacing_ms',
   value: string | number,
 ): void {
   form[field] = value === '' ? Number.NaN : Number(value)
   clearFieldError(field)
+}
+
+function updateTransportField(
+  field:
+    | 'dc_pool_size_cap'
+    | 'pipeline_depth'
+    | 'transport_flood_base_delay'
+    | 'transport_flood_max_delay'
+    | 'download_byte_budget_mb'
+    | 'download_small_bucket'
+    | 'download_pacing_ms',
+  value: string | number | boolean,
+): void {
+  if (field === 'download_small_bucket') {
+    form.download_small_bucket = Boolean(value)
+    clearFieldError(field)
+    return
+  }
+  updateNumber(field, value as string | number)
 }
 
 const speedLimitPresets = [
@@ -1261,8 +1301,11 @@ async function submit(): Promise<void> {
         :pipeline-depth="form.pipeline_depth ?? 4"
         :transport-flood-base-delay="form.transport_flood_base_delay ?? 2"
         :transport-flood-max-delay="form.transport_flood_max_delay ?? 60"
+        :download-byte-budget-mb="form.download_byte_budget_mb ?? 0"
+        :download-small-bucket="form.download_small_bucket !== false"
+        :download-pacing-ms="form.download_pacing_ms ?? 0"
         :errors="transportErrors"
-        @update-field="updateNumber"
+        @update-field="updateTransportField"
       />
 
       <LiveLogsSection

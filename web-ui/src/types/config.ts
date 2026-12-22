@@ -17,6 +17,9 @@ export interface ConfigValues {
   pipeline_depth?: number
   transport_flood_base_delay?: number
   transport_flood_max_delay?: number
+  download_byte_budget_mb?: number
+  download_small_bucket?: boolean
+  download_pacing_ms?: number
   filter_advertisement_list: string[]
   replace_advertisement_list: string[]
   ad_filter?: AdFilterPolicy

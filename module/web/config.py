@@ -49,6 +49,9 @@ WRITABLE_FIELDS = (
     "pipeline_depth",
     "transport_flood_base_delay",
     "transport_flood_max_delay",
+    "download_byte_budget_mb",
+    "download_small_bucket",
+    "download_pacing_ms",
     "filter_advertisement_list",
     "replace_advertisement_list",
     "ad_filter",
@@ -80,6 +83,9 @@ _FIELD_ATTRS = {
     "pipeline_depth": "pipeline_depth",
     "transport_flood_base_delay": "transport_flood_base_delay",
     "transport_flood_max_delay": "transport_flood_max_delay",
+    "download_byte_budget_mb": "download_byte_budget_mb",
+    "download_small_bucket": "download_small_bucket",
+    "download_pacing_ms": "download_pacing_ms",
     "filter_advertisement_list": "filter_advertisement_list",
     "replace_advertisement_list": "replace_advertisement_list",
     "ad_filter": "ad_filter",
@@ -182,6 +188,15 @@ def _build_config_unlocked(application) -> dict:
                 int(fast_download.TRANSPORT_FLOOD_MAX_DELAY),
             )
             or int(fast_download.TRANSPORT_FLOOD_MAX_DELAY)
+        ),
+        "download_byte_budget_mb": int(
+            getattr(application, "download_byte_budget_mb", 0) or 0
+        ),
+        "download_small_bucket": bool(
+            getattr(application, "download_small_bucket", True)
+        ),
+        "download_pacing_ms": int(
+            getattr(application, "download_pacing_ms", 0) or 0
         ),
         "filter_advertisement_list": _as_list(
             getattr(application, "filter_advertisement_list", None)
@@ -489,6 +504,7 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
         "enable_download_txt",
         "dedup_enabled",
         "re_download_if_deleted",
+        "download_small_bucket",
     ):
         if bool_field in values:
             bool_value = _validate_bool(bool_field, values[bool_field], errors)
@@ -556,6 +572,8 @@ def _validate_values(values: dict) -> Tuple[Dict[str, Any], Dict[str, str]]:
         ("pipeline_depth", 1, fast_download.MAX_PIPELINE_DEPTH),
         ("transport_flood_base_delay", 1, 60),
         ("transport_flood_max_delay", 5, 600),
+        ("download_byte_budget_mb", 0, fast_download.MAX_DOWNLOAD_BYTE_BUDGET_MB),
+        ("download_pacing_ms", 0, 500),
     ):
         if field in values:
             val = _validate_int(field, values[field], errors, minimum=minimum, maximum=maximum)
@@ -666,6 +684,9 @@ def _apply_normalized(application, normalized: dict) -> dict:
             "pipeline_depth",
             "transport_flood_base_delay",
             "transport_flood_max_delay",
+            "download_byte_budget_mb",
+            "download_small_bucket",
+            "download_pacing_ms",
         )
         transport_changed = any(field in normalized for field in transport_fields)
         old_temp_save_path = getattr(application, "temp_save_path", None)
@@ -702,6 +723,13 @@ def _apply_normalized(application, normalized: dict) -> dict:
                     transport_flood_max_delay=normalized.get(
                         "transport_flood_max_delay"
                     ),
+                    download_byte_budget_mb=normalized.get(
+                        "download_byte_budget_mb"
+                    ),
+                    download_small_bucket=normalized.get(
+                        "download_small_bucket"
+                    ),
+                    download_pacing_ms=normalized.get("download_pacing_ms"),
                 )
             application.update_config(immediate=True)
         except Exception:
@@ -735,6 +763,15 @@ def _apply_normalized(application, normalized: dict) -> dict:
                     transport_flood_max_delay=int(
                         old_values.get("transport_flood_max_delay")
                         or int(fast_download.TRANSPORT_FLOOD_MAX_DELAY)
+                    ),
+                    download_byte_budget_mb=int(
+                        old_values.get("download_byte_budget_mb") or 0
+                    ),
+                    download_small_bucket=bool(
+                        old_values.get("download_small_bucket", True)
+                    ),
+                    download_pacing_ms=int(
+                        old_values.get("download_pacing_ms") or 0
                     ),
                 )
             if old_temp_save_path is not None:

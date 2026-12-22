@@ -55,6 +55,8 @@ from pyrogram.raw.core import Int
 from pyrogram.session import Session
 
 from module import flood_wait
+from module.download_budget import DownloadByteBudget, SMALL_DOWNLOAD_THRESHOLD
+from module.download_speed import TransferSpeedEstimator
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB — matches Telegram max upload.GetFile limit
 DEFAULT_DC_POOL_SIZE = 4
@@ -73,6 +75,12 @@ TRANSPORT_FLOOD_MAX_DELAY = 60.0
 TRANSPORT_FLOOD_RESET_SECONDS = 60.0
 START_RETRY_BASE_DELAY = 1.0
 START_RETRY_MAX_DELAY = 30.0
+DEFAULT_PACING_INITIAL_MS = 50.0
+PACING_MIN_INTERVAL_MS = 3.0
+PACING_DECAY = 0.8
+CANCELLED_BYTES_THRESHOLD_FAST = 1024 * 1024
+CANCELLED_BYTES_THRESHOLD_SLOW = 256 * 1024
+MAX_DOWNLOAD_BYTE_BUDGET_MB = 64
 
 _session_log = logging.getLogger(__name__)
 
@@ -102,10 +110,19 @@ _client_loops: "weakref.WeakKeyDictionary[Any, asyncio.AbstractEventLoop]" = (
 _client_aimd: "weakref.WeakKeyDictionary[Any, AdaptivePipelineController]" = (
     weakref.WeakKeyDictionary()
 )
+_client_budgets: "weakref.WeakKeyDictionary[Any, DownloadByteBudget]" = (
+    weakref.WeakKeyDictionary()
+)
+_client_speed: "weakref.WeakKeyDictionary[Any, TransferSpeedEstimator]" = (
+    weakref.WeakKeyDictionary()
+)
 _runtime_dc_pool_cap: int = MAX_DC_POOL_SIZE
 _runtime_pipeline_depth: int = DEFAULT_PIPELINE_DEPTH
 _runtime_transport_base_delay: float = TRANSPORT_FLOOD_BASE_DELAY
 _runtime_transport_max_delay: float = TRANSPORT_FLOOD_MAX_DELAY
+_runtime_download_budget_mb: int = 0
+_runtime_download_small_bucket: bool = True
+_runtime_pacing_ms: float = 0.0
 _transport_flood_events: deque[dict[str, Any]] = deque(maxlen=50)
 _total_transport_flood_events: int = 0
 
@@ -224,6 +241,9 @@ def get_transport_config() -> dict[str, Any]:
             "pipeline_depth": _runtime_pipeline_depth,
             "transport_flood_base_delay": int(round(_runtime_transport_base_delay)),
             "transport_flood_max_delay": int(round(_runtime_transport_max_delay)),
+            "download_byte_budget_mb": _runtime_download_budget_mb,
+            "download_small_bucket": _runtime_download_small_bucket,
+            "download_pacing_ms": int(round(_runtime_pacing_ms)),
         }
 
 
@@ -233,10 +253,15 @@ def set_transport_config(
     pipeline_depth: Optional[int] = None,
     transport_flood_base_delay: Optional[float] = None,
     transport_flood_max_delay: Optional[float] = None,
+    download_byte_budget_mb: Optional[int] = None,
+    download_small_bucket: Optional[bool] = None,
+    download_pacing_ms: Optional[float] = None,
 ) -> dict[str, Any]:
-    """Update transport-429 backoff and pooling limits live across active pools."""
+    """Update transport-429 backoff, pooling, budget, and pacing live."""
     global _runtime_dc_pool_cap, _runtime_pipeline_depth  # pylint: disable=global-statement
     global _runtime_transport_base_delay, _runtime_transport_max_delay  # pylint: disable=global-statement
+    global _runtime_download_budget_mb, _runtime_download_small_bucket  # pylint: disable=global-statement
+    global _runtime_pacing_ms  # pylint: disable=global-statement
     with _pool_registry_lock:
         if dc_pool_size_cap is not None:
             _runtime_dc_pool_cap = max(1, min(int(dc_pool_size_cap), MAX_DC_POOL_SIZE))
@@ -254,16 +279,103 @@ def set_transport_config(
             )
         if _runtime_transport_max_delay < _runtime_transport_base_delay:
             _runtime_transport_max_delay = _runtime_transport_base_delay
+        if download_byte_budget_mb is not None:
+            _runtime_download_budget_mb = max(
+                0, min(int(download_byte_budget_mb), MAX_DOWNLOAD_BYTE_BUDGET_MB)
+            )
+        if download_small_bucket is not None:
+            _runtime_download_small_bucket = bool(download_small_bucket)
+        if download_pacing_ms is not None:
+            _runtime_pacing_ms = max(0.0, min(float(download_pacing_ms), 500.0))
         cap = _runtime_dc_pool_cap
         for client_map in list(_client_pools.values()):
             for pool in list(client_map.values()):
                 pool._max_size = cap  # pylint: disable=protected-access
-        return {
+        budgets = list(_client_budgets.values())
+        budget_bytes = _runtime_download_budget_mb * 1024 * 1024
+        small_bucket = _runtime_download_small_bucket
+        config_snapshot = {
             "dc_pool_size_cap": _runtime_dc_pool_cap,
             "pipeline_depth": _runtime_pipeline_depth,
             "transport_flood_base_delay": int(round(_runtime_transport_base_delay)),
             "transport_flood_max_delay": int(round(_runtime_transport_max_delay)),
+            "download_byte_budget_mb": _runtime_download_budget_mb,
+            "download_small_bucket": _runtime_download_small_bucket,
+            "download_pacing_ms": int(round(_runtime_pacing_ms)),
         }
+    for budget in budgets:
+        budget.set_limit(budget_bytes, small_bucket=small_bucket)
+    return config_snapshot
+
+
+def get_download_byte_budget(client: Any) -> DownloadByteBudget:
+    """Return the per-client byte budget, creating it from live config."""
+    with _pool_registry_lock:
+        budget = _client_budgets.get(client)
+        if budget is None:
+            budget = DownloadByteBudget(
+                limit_bytes=_runtime_download_budget_mb * 1024 * 1024,
+                small_bucket=_runtime_download_small_bucket,
+            )
+            _client_budgets[client] = budget
+        return budget
+
+
+def get_speed_estimator(client: Any) -> TransferSpeedEstimator:
+    """Return the per-client transfer speed estimator."""
+    with _pool_registry_lock:
+        estimator = _client_speed.get(client)
+        if estimator is None:
+            estimator = TransferSpeedEstimator()
+            _client_speed[client] = estimator
+        return estimator
+
+
+class DownloadRequestPacer:
+    """Per-file cold-start dispatch spacing modelled on TDLib's DelayDispatcher.
+
+    The first request is sent immediately; subsequent requests are spaced by
+    ``initial_ms`` which decays by 0.8 after every send down to a 3 ms floor.
+    """
+
+    def __init__(self, initial_ms: float) -> None:
+        self._initial_ms = max(float(initial_ms or 0.0), 0.0)
+        self._min_ms = (
+            min(PACING_MIN_INTERVAL_MS, self._initial_ms)
+            if self._initial_ms > 0
+            else 0.0
+        )
+        self._interval_ms = self._initial_ms
+        self._next_at = 0.0
+        self._lock = asyncio.Lock()
+
+    @property
+    def interval_ms(self) -> float:
+        """Current spacing interval in milliseconds."""
+        return self._interval_ms
+
+    def remaining_delay(self, now: float) -> float:
+        """Return seconds until the next paced request may be sent."""
+        return max(0.0, self._next_at - now)
+
+    def on_request_sent(self, now: float) -> None:
+        """Record a dispatch at ``now`` and decay the next interval."""
+        if self._interval_ms <= 0:
+            return
+        self._next_at = now + self._interval_ms / 1000.0
+        self._interval_ms = max(self._min_ms, self._interval_ms * PACING_DECAY)
+
+    async def pace(self) -> None:
+        """Wait for this file's next dispatch slot."""
+        if self._interval_ms <= 0:
+            return
+        async with self._lock:
+            now = time.monotonic()
+            delay = self.remaining_delay(now)
+            if delay > 0:
+                await asyncio.sleep(delay)
+                now = time.monotonic()
+            self.on_request_sent(now)
 
 
 def _record_transport_flood_event(
@@ -282,7 +394,7 @@ def _record_transport_flood_event(
         _transport_flood_events.append(event)
 
 
-def get_transport_status(client: Any = None) -> dict[str, Any]:
+def get_transport_status(client: Any = None) -> dict[str, Any]:  # pylint: disable=too-many-locals
     """Return a JSON-serializable snapshot of 429 cooldowns, pools, and AIMD."""
     now = time.monotonic()
     pools_info: list[dict[str, Any]] = []
@@ -312,7 +424,12 @@ def get_transport_status(client: Any = None) -> dict[str, Any]:
             "pipeline_depth": _runtime_pipeline_depth,
             "transport_flood_base_delay": int(round(_runtime_transport_base_delay)),
             "transport_flood_max_delay": int(round(_runtime_transport_max_delay)),
+            "download_byte_budget_mb": _runtime_download_budget_mb,
+            "download_small_bucket": _runtime_download_small_bucket,
+            "download_pacing_ms": int(round(_runtime_pacing_ms)),
         }
+        budgets = list(_client_budgets.values())
+        speed_estimators = list(_client_speed.values())
     aimd_state = (
         ctrl.snapshot()
         if ctrl is not None
@@ -324,6 +441,26 @@ def get_transport_status(client: Any = None) -> dict[str, Any]:
             "recovery_reads": 0,
         }
     )
+    budget_buckets: list[dict[str, Any]] = []
+    total_waits = 0
+    for client_index, budget in enumerate(budgets):
+        snap = budget.snapshot()
+        total_waits += int(snap.get("total_waits", 0) or 0)
+        for bucket in snap.get("buckets", []):
+            item = dict(bucket)
+            item["client_index"] = client_index
+            budget_buckets.append(item)
+    if client is not None:
+        requested_estimator = _client_speed.get(client)
+        speed_snapshot = (
+            requested_estimator.snapshot()
+            if requested_estimator is not None
+            else TransferSpeedEstimator().snapshot()
+        )
+    elif speed_estimators:
+        speed_snapshot = speed_estimators[0].snapshot()
+    else:
+        speed_snapshot = TransferSpeedEstimator().snapshot()
     rpc_rem = flood_wait.get_cooldown_remaining(now)
     return {
         "transport_flood": {
@@ -337,9 +474,28 @@ def get_transport_status(client: Any = None) -> dict[str, Any]:
             "remaining_seconds": round(rpc_rem, 1),
         },
         "aimd": aimd_state,
+        "download_budget": {
+            "enabled": _runtime_download_budget_mb > 0,
+            "limit_bytes": _runtime_download_budget_mb * 1024 * 1024,
+            "small_bucket": _runtime_download_small_bucket,
+            "total_waits": total_waits,
+            "buckets": sorted(
+                budget_buckets,
+                key=lambda item: (
+                    int(item.get("client_index", 0)),
+                    str(item.get("dc_id")),
+                    bool(item.get("small")),
+                ),
+            ),
+        },
+        "pacing": {
+            "enabled": _runtime_pacing_ms > 0,
+            "initial_ms": int(round(_runtime_pacing_ms)),
+            "min_ms": PACING_MIN_INTERVAL_MS,
+        },
+        "speed": speed_snapshot,
         "config": cfg,
     }
-
 
 def clear_transport_cooldowns(*, reset_events: bool = False) -> None:
     """Clear active per-DC transport-429 cooldowns and global RPC FloodWait."""
@@ -903,6 +1059,8 @@ class _SessionSlot:
         self.is_primary = is_primary
         self.in_flight = 0
         self.dead = False
+        self.cancelled_bytes = 0
+        self.retiring = False
 
 
 class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
@@ -1005,7 +1163,9 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
 
     def _pick_slot_locked(self) -> Optional[_SessionSlot]:
         """Select the least-loaded healthy slot with round-robin tie breaking."""
-        healthy = [slot for slot in self._slots if not slot.dead]
+        healthy = [
+            slot for slot in self._slots if not slot.dead and not slot.retiring
+        ]
         if not healthy:
             return None
         # Choose the least-loaded socket, breaking ties round-robin.
@@ -1058,16 +1218,48 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
             best.in_flight += 1
             return best
 
+    def note_success(self, slot: _SessionSlot) -> None:
+        """Reset cancelled-response accounting after a healthy response arrives."""
+        if not slot.dead and not slot.retiring:
+            slot.cancelled_bytes = 0
+
+    def note_cancelled_response(
+        self, slot: _SessionSlot, chunk_bytes: int, *, fast: bool = False
+    ) -> None:
+        """Account a cancelled chunk still occupying this socket; retire if heavy.
+
+        Mirrors Nekogram's cancelled-bytes reconnect heuristic: on slow links a
+        buffered 256 KiB cancelled response can delay the next request for
+        seconds, so recycle the session once the threshold is crossed.
+        """
+        if slot.dead or slot.retiring:
+            return
+        slot.cancelled_bytes += max(int(chunk_bytes or 0), 0)
+        threshold = (
+            CANCELLED_BYTES_THRESHOLD_FAST if fast else CANCELLED_BYTES_THRESHOLD_SLOW
+        )
+        if slot.cancelled_bytes >= threshold:
+            slot.retiring = True
+
     async def release(self, slot: _SessionSlot) -> None:
         """Release an in-flight RPC reference back to the slot."""
+        retire = False
         async with self._lock:
             slot.in_flight = max(0, slot.in_flight - 1)
+            retire = slot.retiring and slot.in_flight == 0 and not slot.dead
+        if retire:
+            await self._retire_slot(slot)
 
     async def invalidate(self, slot: _SessionSlot) -> None:
         """Mark a failed session dead, suppress restarts, and recycle it."""
-        _mark_session_closing(slot.session)
         async with self._lock:
             slot.in_flight = max(0, slot.in_flight - 1)
+        await self._retire_slot(slot)
+
+    async def _retire_slot(self, slot: _SessionSlot) -> None:
+        """Mark a slot dead, remove it from the pool, and stop its session."""
+        _mark_session_closing(slot.session)
+        async with self._lock:
             if slot.dead:
                 return
             slot.dead = True
@@ -1157,10 +1349,15 @@ async def close_all_pools() -> None:
         pools: list[_DCSessionPool] = []
         for client_map in list(_client_pools.values()):
             pools.extend(client_map.values())
+        budgets = list(_client_budgets.values())
         _client_pools.clear()
         _client_sems.clear()
         _client_loops.clear()
         _client_aimd.clear()
+        _client_budgets.clear()
+        _client_speed.clear()
+    for budget in budgets:
+        budget.wake_waiters_untracked()
     for pool in pools:
         try:
             await pool.close()
@@ -1168,7 +1365,7 @@ async def close_all_pools() -> None:
             pass
 
 
-async def _fetch_chunk_with_failover(
+async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-many-locals,too-many-statements
     client: Any,
     location: Any,
     dc_state: dict[str, int],
@@ -1177,67 +1374,110 @@ async def _fetch_chunk_with_failover(
     chunk_timeout: float,
     max_retries: int,
     aimd: Optional[AdaptivePipelineController] = None,
+    *,
+    request_bytes: Optional[int] = None,
+    small_download: bool = False,
+    pacer: Optional[DownloadRequestPacer] = None,
+    estimator: Optional[TransferSpeedEstimator] = None,
 ) -> bytes:
-    """Fetch one 1 MiB chunk using pooled sessions with rapid dead-socket failover."""
+    """Fetch one chunk using pooled sessions with budget, pacing, and failover."""
     last_error: Optional[BaseException] = None
+    chunk_bytes = max(int(request_bytes), 1) if request_bytes else CHUNK_SIZE
     for attempt in range(max_retries + 1):
-        pool, sem = _get_pool_and_semaphore(
-            client, dc_state["dc_id"], max_transmissions
+        current_dc = dc_state["dc_id"]
+        budget = get_download_byte_budget(client)
+        reserved = await budget.acquire(
+            dc_id=current_dc, size_bytes=chunk_bytes, small=small_download
         )
-        async with sem:
-            slot = await pool.acquire()
-            try:
-                result = await slot.session.send(
-                    raw.functions.upload.GetFile(
-                        location=location,
-                        offset=offset_bytes,
-                        limit=CHUNK_SIZE,
-                    ),
-                    timeout=chunk_timeout,
-                )
-            except FileMigrate as migrate_err:
-                await pool.release(slot)
-                dc_state["dc_id"] = int(migrate_err.value)
-                last_error = migrate_err
-                continue
-            except _FLOOD_ERRORS as flood_err:
-                await pool.release(slot)
-                if aimd is not None:
-                    aimd.on_flood_wait(float(getattr(flood_err, "value", 0) or 0))
-                raise
-            except _FATAL_FILE_ERRORS:
-                await pool.release(slot)
-                raise
-            except _RETRIABLE_ERRORS as exc:
-                await pool.invalidate(slot)
-                if aimd is not None:
-                    aimd.on_timeout()
-                last_error = exc
-                if attempt < max_retries:
-                    delay = RETRY_BACKOFF_SECONDS[
-                        min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)
-                    ]
-                    await asyncio.sleep(delay)
+        slot: Optional[_SessionSlot] = None
+        pool: Optional[_DCSessionPool] = None
+        try:
+            if pacer is not None:
+                await pacer.pace()
+            pool, sem = _get_pool_and_semaphore(
+                client, current_dc, max_transmissions
+            )
+            async with sem:
+                slot = await pool.acquire()
+                started = time.monotonic()
+                try:
+                    result = await slot.session.send(
+                        raw.functions.upload.GetFile(
+                            location=location,
+                            offset=offset_bytes,
+                            limit=CHUNK_SIZE,
+                        ),
+                        timeout=chunk_timeout,
+                    )
+                except FileMigrate as migrate_err:
+                    dc_state["dc_id"] = int(migrate_err.value)
+                    last_error = migrate_err
                     continue
-                raise
-            except Exception:
+                except _FLOOD_ERRORS as flood_err:
+                    if aimd is not None:
+                        aimd.on_flood_wait(
+                            float(getattr(flood_err, "value", 0) or 0)
+                        )
+                    raise
+                except _FATAL_FILE_ERRORS:
+                    raise
+                except _RETRIABLE_ERRORS as exc:
+                    await pool.invalidate(slot)
+                    slot = None
+                    if aimd is not None:
+                        aimd.on_timeout()
+                    last_error = exc
+                    if attempt < max_retries:
+                        if reserved:
+                            budget.release(
+                                dc_id=current_dc,
+                                size_bytes=chunk_bytes,
+                                small=small_download,
+                            )
+                            reserved = False
+                        delay = RETRY_BACKOFF_SECONDS[
+                            min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)
+                        ]
+                        await asyncio.sleep(delay)
+                        continue
+                    raise
+                else:
+                    pool.note_success(slot)
+                    if aimd is not None:
+                        aimd.on_chunk_success()
+                    if isinstance(result, raw.types.upload.FileCdnRedirect):
+                        raise CdnRedirectError("CDN redirect encountered")
+                    if isinstance(result, raw.types.upload.File):
+                        payload = bytes(result.bytes)
+                        if estimator is not None:
+                            duration_ms = max(
+                                (time.monotonic() - started) * 1000.0, 1.0
+                            )
+                            estimator.on_sample(len(payload) * 8, duration_ms)
+                        return payload
+                    return b""
+        except asyncio.CancelledError:
+            if pool is not None and slot is not None:
+                pool.note_cancelled_response(
+                    slot,
+                    chunk_bytes,
+                    fast=bool(estimator is not None and estimator.is_fast()),
+                )
+            raise
+        finally:
+            if pool is not None and slot is not None:
                 await pool.release(slot)
-                raise
-            else:
-                await pool.release(slot)
-                if aimd is not None:
-                    aimd.on_chunk_success()
-                if isinstance(result, raw.types.upload.FileCdnRedirect):
-                    raise CdnRedirectError("CDN redirect encountered")
-                if isinstance(result, raw.types.upload.File):
-                    return bytes(result.bytes)
-                return b""
+            if reserved:
+                budget.release(
+                    dc_id=current_dc,
+                    size_bytes=chunk_bytes,
+                    small=small_download,
+                )
     if last_error is not None:
         raise last_error
     raise TimeoutError("chunk download failed")
 
-
-async def iter_file_chunks_pipelined(
+async def iter_file_chunks_pipelined(  # pylint: disable=too-many-locals
     client: Any,
     file_id: FileId,
     *,
@@ -1265,7 +1505,11 @@ async def iter_file_chunks_pipelined(
             if pipeline_depth is None
             else int(pipeline_depth)
         )
+        pacing_ms = _runtime_pacing_ms
     aimd = get_aimd_controller(client, base_depth=resolved_depth)
+    estimator = get_speed_estimator(client)
+    pacer = DownloadRequestPacer(pacing_ms) if pacing_ms > 0 else None
+    small_download = expected_size < SMALL_DOWNLOAD_THRESHOLD
     dc_state = {"dc_id": int(file_id.dc_id)}
 
     pending: dict[int, asyncio.Task[bytes]] = {}
@@ -1289,6 +1533,12 @@ async def iter_file_chunks_pipelined(
                     chunk_timeout,
                     max_retries,
                     aimd=aimd,
+                    request_bytes=min(
+                        CHUNK_SIZE, max(expected_size - idx * CHUNK_SIZE, 1)
+                    ),
+                    small_download=small_download,
+                    pacer=pacer,
+                    estimator=estimator,
                 )
             )
 
@@ -1342,7 +1592,11 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
             if pipeline_depth is None
             else int(pipeline_depth)
         )
+        pacing_ms = _runtime_pacing_ms
     aimd = get_aimd_controller(client, base_depth=resolved_depth)
+    estimator = get_speed_estimator(client)
+    pacer = DownloadRequestPacer(pacing_ms) if pacing_ms > 0 else None
+    small_download = expected_size < SMALL_DOWNLOAD_THRESHOLD
     dc_state = {"dc_id": int(file_id.dc_id)}
     queue_indices = list(chunk_indices)
     cursor = 0
@@ -1365,6 +1619,12 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
                     chunk_timeout,
                     max_retries,
                     aimd=aimd,
+                    request_bytes=min(
+                        CHUNK_SIZE, max(expected_size - idx * CHUNK_SIZE, 1)
+                    ),
+                    small_download=small_download,
+                    pacer=pacer,
+                    estimator=estimator,
                 )
             )
             pending[task] = idx

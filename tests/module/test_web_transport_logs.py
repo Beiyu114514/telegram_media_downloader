@@ -123,6 +123,37 @@ class WebTransportAndLogsTestCase(unittest.TestCase):
         self.assertEqual(self.app_state.dc_pool_size_cap, 3)
         self.assertEqual(fast_download.get_transport_config()["dc_pool_size_cap"], 3)
 
+    def test_download_budget_and_pacing_config_live_reload(self):
+        with self.assertRaises(web_config.ConfigValidationError) as ctx:
+            web_config.update_config(
+                self.app_state,
+                {
+                    "download_byte_budget_mb": 999,
+                    "download_pacing_ms": 999,
+                },
+            )
+        self.assertIn("download_byte_budget_mb", ctx.exception.fields)
+        self.assertIn("download_pacing_ms", ctx.exception.fields)
+
+        updated = web_config.update_config(
+            self.app_state,
+            {
+                "download_byte_budget_mb": 16,
+                "download_small_bucket": False,
+                "download_pacing_ms": 50,
+            },
+        )
+        self.assertEqual(updated["values"]["download_byte_budget_mb"], 16)
+        self.assertFalse(updated["values"]["download_small_bucket"])
+        self.assertEqual(updated["values"]["download_pacing_ms"], 50)
+        cfg = fast_download.get_transport_config()
+        self.assertEqual(cfg["download_byte_budget_mb"], 16)
+        self.assertFalse(cfg["download_small_bucket"])
+        self.assertEqual(cfg["download_pacing_ms"], 50)
+        status = fast_download.get_transport_status()
+        self.assertTrue(status["download_budget"]["enabled"])
+        self.assertTrue(status["pacing"]["enabled"])
+
     def test_logs_api_clear_and_sse_stream(self):
         log_stream.append_entry("INFO", "app", "boot ok")
         log_stream.append_entry("WARNING", "pyrogram.session.session", "429 flood")

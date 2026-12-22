@@ -44,11 +44,35 @@ const sampleStatus: TransportStatusResponse = {
     consecutive_timeouts: 0,
     recovery_reads: 5,
   },
+  download_budget: {
+    enabled: true,
+    limit_bytes: 16 * 1024 * 1024,
+    small_bucket: true,
+    total_waits: 4,
+    buckets: [
+      {
+        client_index: 0,
+        dc_id: 2,
+        small: false,
+        used_bytes: 1024 * 1024,
+        limit_bytes: 16 * 1024 * 1024,
+        waiting: 1,
+        reservations: 8,
+        waits: 4,
+        releases: 7,
+      },
+    ],
+  },
+  pacing: { enabled: true, initial_ms: 50, min_ms: 3 },
+  speed: { bitrate_bps: 12_500_000, is_fast: true, fresh: true, samples: 5, sample_age_seconds: 2.0 },
   config: {
     dc_pool_size_cap: 4,
     pipeline_depth: 4,
     transport_flood_base_delay: 2,
     transport_flood_max_delay: 60,
+    download_byte_budget_mb: 16,
+    download_small_bucket: true,
+    download_pacing_ms: 50,
   },
 }
 
@@ -71,6 +95,9 @@ describe('Transport429Section', () => {
         pipelineDepth: 4,
         transportFloodBaseDelay: 2,
         transportFloodMaxDelay: 60,
+        downloadByteBudgetMb: 16,
+        downloadSmallBucket: true,
+        downloadPacingMs: 50,
         errors: {},
       },
     })
@@ -80,10 +107,16 @@ describe('Transport429Section', () => {
     expect(wrapper.text()).toContain('DC2')
     expect(wrapper.text()).toContain('12.5s')
     expect(wrapper.text()).toContain('8s')
+    expect(wrapper.text()).toContain('12.50 Mbps')
+    expect(wrapper.text()).toContain('16.0 MB')
 
     const poolInput = wrapper.find('#config-dc-pool-size-cap')
     await poolInput.setValue('2')
     expect(wrapper.emitted('updateField')?.[0]).toEqual(['dc_pool_size_cap', 2])
+
+    const budgetInput = wrapper.find('#config-download-byte-budget-mb')
+    await budgetInput.setValue('8')
+    expect(wrapper.emitted('updateField')?.at(-1)).toEqual(['download_byte_budget_mb', 8])
 
     const clearBtn = wrapper
       .findAll('button')

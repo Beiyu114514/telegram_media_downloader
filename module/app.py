@@ -493,6 +493,9 @@ class Application:  # pylint: disable=too-many-public-methods
         self.transport_flood_max_delay: int = int(
             fast_download.TRANSPORT_FLOOD_MAX_DELAY
         )
+        self.download_byte_budget_mb: int = 0
+        self.download_small_bucket: bool = True
+        self.download_pacing_ms: int = 0
         self.web_host: str = "127.0.0.1"
         self.web_port: int = 5000
         self.max_download_task: int = 5
@@ -669,6 +672,8 @@ class Application:  # pylint: disable=too-many-public-methods
             ("pipeline_depth", 1, fast_download.MAX_PIPELINE_DEPTH),
             ("transport_flood_base_delay", 1, 60),
             ("transport_flood_max_delay", 5, 600),
+            ("download_byte_budget_mb", 0, fast_download.MAX_DOWNLOAD_BYTE_BUDGET_MB),
+            ("download_pacing_ms", 0, 500),
         ):
             if key in _config:
                 raw_val = _config.get(key)
@@ -682,11 +687,20 @@ class Application:  # pylint: disable=too-many-public-methods
                     logger.warning(f"{key} must be an int between {lo} and {hi}")
         if self.transport_flood_max_delay < self.transport_flood_base_delay:
             self.transport_flood_max_delay = self.transport_flood_base_delay
+        if "download_small_bucket" in _config:
+            raw_small_bucket = _config.get("download_small_bucket")
+            if isinstance(raw_small_bucket, bool):
+                self.download_small_bucket = raw_small_bucket
+            else:
+                logger.warning("download_small_bucket must be a bool")
         fast_download.set_transport_config(
             dc_pool_size_cap=self.dc_pool_size_cap,
             pipeline_depth=self.pipeline_depth,
             transport_flood_base_delay=self.transport_flood_base_delay,
             transport_flood_max_delay=self.transport_flood_max_delay,
+            download_byte_budget_mb=self.download_byte_budget_mb,
+            download_small_bucket=self.download_small_bucket,
+            download_pacing_ms=self.download_pacing_ms,
         )
 
         language = _config.get("language", "EN")
