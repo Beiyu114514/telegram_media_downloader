@@ -35,12 +35,7 @@ jobs:
         python -m pip install -r dev-requirements.txt
     - name: Test with pytest
       run: |
-        python -m pytest --cov media_downloader --doctest-modules \
-          --cov utils \
-          --cov module \
-          --cov-report term-missing \
-          --cov-report xml:coverage.xml \
-          tests/
+        python -m pytest --cov media_downloader --doctest-modules --cov utils --cov module --cov-report term-missing --cov-report xml:coverage.xml tests/
     - name: Upload coverage to Codecov
       if: ${{ env.CODECOV_TOKEN != '' }}
       uses: codecov/codecov-action@v5
