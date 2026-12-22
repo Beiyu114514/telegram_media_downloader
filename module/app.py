@@ -1,5 +1,7 @@
 """Application module"""
 
+# pylint: disable=too-many-lines
+
 import asyncio
 import copy
 import functools
@@ -19,13 +21,13 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union, cast
 from loguru import logger
 from ruamel import yaml
 
+from module import fast_download, fast_transport
 from module.ad_filter import AdFilterPolicy, AlbumDecisionCache, evaluate_message_ad
 from module.cloud_drive import CloudDrive, CloudDriveConfig
 from module.filter import Filter
 from module.language import Language, set_language
 from module.media_filter import MediaFilterPolicy
 from module.speed_limiter import set_global_speed_limit_kbps
-from module import fast_download
 from utils.format import replace_date_time, validate_title
 from utils.meta_data import MetaData
 
@@ -528,6 +530,7 @@ class Application:  # pylint: disable=too-many-public-methods
         self.has_enabled_subscriptions: Optional[Callable[[], bool]] = None
         self.forward_limit_call = LimitCall(max_limit_call_times=33)
 
+        fast_transport.install_uvloop_if_available()
         self.loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self.loop)
         self.config_lock = threading.RLock()
@@ -535,6 +538,7 @@ class Application:  # pylint: disable=too-many-public-methods
         self.progress_save_every = 50
         self._progress_last_save_time = time.time()
         self._progress_last_finish_count = 0
+        self._progress_persist_inflight = False
 
         self.executor = ThreadPoolExecutor(
             min(32, (os.cpu_count() or 0) + 4), thread_name_prefix="multi_task"
@@ -685,8 +689,9 @@ class Application:  # pylint: disable=too-many-public-methods
                     setattr(self, key, raw_val)
                 else:
                     logger.warning(f"{key} must be an int between {lo} and {hi}")
-        if self.transport_flood_max_delay < self.transport_flood_base_delay:
-            self.transport_flood_max_delay = self.transport_flood_base_delay
+        self.transport_flood_max_delay = max(
+            self.transport_flood_max_delay, self.transport_flood_base_delay
+        )
         if "download_small_bucket" in _config:
             raw_small_bucket = _config.get("download_small_bucket")
             if isinstance(raw_small_bucket, bool):
@@ -1675,8 +1680,17 @@ class Application:  # pylint: disable=too-many-public-methods
         )
         self._maybe_persist_progress()
 
+    def _persist_progress_bg(self):
+        """Run ``update_config`` off the event loop with single-flight coalescing."""
+        try:
+            self.update_config()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning(f"failed to persist download progress: {exc}")
+        finally:
+            self._progress_persist_inflight = False
+
     def _maybe_persist_progress(self):
-        """Persist progress periodically so a crash does not lose everything."""
+        """Persist progress periodically without blocking an active event loop."""
         if not self.config_file:
             return
         finished = sum(
@@ -1688,6 +1702,22 @@ class Application:  # pylint: disable=too-many-public-methods
             and finished - self._progress_last_finish_count < self.progress_save_every
         ):
             return
+        # Update markers immediately so rapid completions coalesce into one save.
+        self._progress_last_save_time = now
+        self._progress_last_finish_count = finished
+        try:
+            running_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            running_loop = None
+        if running_loop is not None and not getattr(
+            self, "_progress_persist_inflight", False
+        ):
+            self._progress_persist_inflight = True
+            try:
+                running_loop.run_in_executor(self.executor, self._persist_progress_bg)
+                return
+            except RuntimeError:
+                self._progress_persist_inflight = False
         try:
             self.update_config()
         except Exception as exc:  # pragma: no cover - defensive

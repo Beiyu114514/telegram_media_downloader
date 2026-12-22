@@ -29,8 +29,10 @@ from pyrogram.file_id import FileId
 from module import disk_reservations, fast_download
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB — matches Pyrogram get_file chunk_size
+SMALL_FILE_FAST_PATH_BYTES = CHUNK_SIZE  # Single-chunk files skip .bitmap/resume state
 RESUME_SUFFIX = ".resume.part"
 BITMAP_SUFFIX = ".bitmap"
+FSYNC_ON_COMPLETE = False  # Atomic os.replace avoids loop-blocking per-file fsync
 _EXPECTED_STREAM_ERRORS = (
     OSError,
     TimeoutError,
@@ -61,6 +63,7 @@ class ResumeOutcome:
     path: str = ""
     bytes_written: int = 0
     error: str = ""
+    file_ref_expired: bool = False
 
 
 def resume_part_path(temp_target_path: str) -> str:
@@ -92,6 +95,20 @@ class ChunkBitmap:
             self._bits = bytearray(bits)
         else:
             self._bits = bytearray(byte_len)
+        self._done_chunks = 0
+        self._done_bytes = 0
+        self._recompute_counts()
+
+    def _recompute_counts(self) -> None:
+        """Recompute O(1) cached completed chunk/byte counters from bitmask."""
+        done_chunks = 0
+        done_bytes = 0
+        for idx in range(self.total_chunks):
+            if self._bits[idx >> 3] & (1 << (idx & 7)):
+                done_chunks += 1
+                done_bytes += self.chunk_size_at(idx)
+        self._done_chunks = done_chunks
+        self._done_bytes = done_bytes
 
     def has(self, index: int) -> bool:
         """Return True when chunk ``index`` has been persisted to disk."""
@@ -102,7 +119,11 @@ class ChunkBitmap:
     def mark(self, index: int) -> None:
         """Mark chunk ``index`` as persisted to disk."""
         if 0 <= index < self.total_chunks:
-            self._bits[index >> 3] |= 1 << (index & 7)
+            mask = 1 << (index & 7)
+            if not self._bits[index >> 3] & mask:
+                self._bits[index >> 3] |= mask
+                self._done_chunks += 1
+                self._done_bytes += self.chunk_size_at(index)
 
     def mark_prefix(self, count: int) -> None:
         """Mark chunks ``0 .. count - 1`` as complete."""
@@ -129,13 +150,11 @@ class ChunkBitmap:
 
     def total_done_bytes(self) -> int:
         """Return exact count of bytes completed across all marked chunks."""
-        return sum(
-            self.chunk_size_at(idx) for idx in range(self.total_chunks) if self.has(idx)
-        )
+        return self._done_bytes
 
     def is_complete(self) -> bool:
         """Return True when every chunk in the file is marked complete."""
-        return all(self.has(idx) for idx in range(self.total_chunks))
+        return self._done_chunks >= self.total_chunks
 
     def save(self, path: str) -> None:
         """Atomically persist the bitmap sidecar to disk."""
@@ -174,6 +193,7 @@ class ChunkBitmap:
             if len(raw_bits) != len(bm._bits):
                 return None
             bm._bits = bytearray(raw_bits)
+            bm._recompute_counts()
             return bm
         except (OSError, ValueError, TypeError):
             return None
@@ -263,16 +283,37 @@ async def _invoke_callback(cb: Optional[Callable[..., Any]], *args: Any) -> None
 
 
 def _write_chunk_sync(out_file: Any, chunk: bytes) -> None:
-    """Write and flush a contiguous chunk on a worker thread."""
+    """Write a contiguous chunk on a worker thread without unnecessary flush."""
     out_file.write(chunk)
-    out_file.flush()
+
+
+def _write_single_file_atomic(part_path: str, target_path: str, data: bytes) -> int:
+    """Write a small single-chunk payload directly and rename into place."""
+    with open(part_path, "wb") as fh:
+        fh.write(data)
+    os.replace(part_path, target_path)
+    return len(data)
+
+
+def _finalize_part_file(part_path: str, target_path: str, bmap_path: str) -> int:
+    """Check completed part size, atomically promote to target, and clean bitmap."""
+    final_size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+    if final_size <= 0:
+        return 0
+    os.replace(part_path, target_path)
+    if os.path.exists(bmap_path):
+        try:
+            os.remove(bmap_path)
+        except OSError:
+            pass
+    return final_size
 
 
 PROGRESS_FLUSH_INTERVAL_SECONDS = 2.0
 
 
 # pylint: disable=too-many-arguments,too-many-locals,too-many-branches
-# pylint: disable=too-many-statements,too-many-return-statements
+# pylint: disable=too-many-statements,too-many-return-statements,too-many-nested-blocks
 async def download_media_resumable(
     client: Any,
     media_obj: Any,
@@ -377,8 +418,11 @@ async def download_media_resumable(
     file_id_obj = FileId.decode(str(media_obj.file_id))
     mode = "r+b" if os.path.exists(part_path) and bytes_written > 0 else "wb"
     last_flush_notify = time.monotonic()
+    is_small_fast_path = (
+        expected_size <= SMALL_FILE_FAST_PATH_BYTES and bytes_written == 0
+    )
 
-    if callable(on_chunk_flushed):
+    if callable(on_chunk_flushed) and not is_small_fast_path:
         await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
     if callable(progress_cb):
         await _invoke_callback(
@@ -395,6 +439,7 @@ async def download_media_resumable(
         else bool(use_fast_pool)
     )
     stream_error = ""
+    file_ref_expired = False
     fd_lock = threading.Lock()
 
     async def _persist_bitmap() -> None:
@@ -432,9 +477,10 @@ async def download_media_resumable(
                 res_id, max(0, expected_size - bytes_written)
             )
             now = time.monotonic()
-            if callable(on_chunk_flushed) and (
-                now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
-                or bytes_written >= expected_size
+            if (
+                callable(on_chunk_flushed)
+                and not bitmap.is_complete()
+                and now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
             ):
                 last_flush_notify = now
                 await _invoke_callback(on_chunk_flushed, part_path, bytes_written)
@@ -510,8 +556,8 @@ async def download_media_resumable(
             )
             now = time.monotonic()
             if (
-                now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
-                or bitmap.is_complete()
+                not bitmap.is_complete()
+                and now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
             ):
                 last_flush_notify = now
                 await _persist_bitmap()
@@ -569,9 +615,92 @@ async def download_media_resumable(
 
     try:
         fallback_needed = not enable_fast_pool
-        if enable_fast_pool:
+        if enable_fast_pool and is_small_fast_path:
+            # Small single-chunk fast path: fetch into RAM, write & rename once
+            # off the event loop — zero .bitmap sidecar, zero fsync, zero extra SQLite.
+            fast_gen = fast_download.iter_file_chunks_unordered(
+                client,
+                file_id_obj,
+                expected_size=expected_size,
+                chunk_indices=[0],
+            )
+            small_payload: Optional[bytes] = None
+            try:
+                async for _, chunk in fast_gen:
+                    if callable(should_cancel) and should_cancel():
+                        return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+                    if callable(should_pause) and should_pause():
+                        return ResumeOutcome(
+                            status=ResumableDownloadResult.PAUSED,
+                            path=part_path,
+                            bytes_written=0,
+                        )
+                    if not chunk:
+                        continue
+                    small_payload = chunk
+                    break
+            except fast_download.CdnRedirectError:
+                fallback_needed = True
+            except _EXPECTED_STREAM_ERRORS as exc:
+                stream_error = str(exc) or exc.__class__.__name__
+                file_ref_expired = isinstance(exc, FileReferenceExpired)
+            finally:
+                await _close_gen(fast_gen)
+
+            if small_payload is not None and not fallback_needed:
+                if len(small_payload) != expected_size:
+                    return ResumeOutcome(
+                        status=ResumableDownloadResult.TRUNCATED,
+                        error=(
+                            f"size mismatch ({len(small_payload)} != "
+                            f"{expected_size} bytes)"
+                        ),
+                    )
+                if speed_limiter is not None:
+                    acquired = await speed_limiter.acquire(
+                        len(small_payload),
+                        should_abort=lambda: bool(
+                            (callable(should_cancel) and should_cancel())
+                            or (callable(should_pause) and should_pause())
+                        ),
+                    )
+                    if not acquired:
+                        if callable(should_cancel) and should_cancel():
+                            return ResumeOutcome(
+                                status=ResumableDownloadResult.CANCELLED
+                            )
+                        return ResumeOutcome(
+                            status=ResumableDownloadResult.PAUSED,
+                            path=part_path,
+                            bytes_written=0,
+                        )
+                written_size = await loop.run_in_executor(
+                    None,
+                    _write_single_file_atomic,
+                    part_path,
+                    temp_target_path,
+                    small_payload,
+                )
+                bitmap.mark(0)
+                bytes_written = written_size
+                disk_reservations.global_disk_reservations.commit(res_id, 0)
+                await _invoke_callback(
+                    progress_cb,
+                    min(bytes_written, expected_size),
+                    expected_size,
+                    *progress_args,
+                )
+                if callable(should_cancel) and should_cancel():
+                    remove_resume_part(temp_target_path)
+                    return ResumeOutcome(status=ResumableDownloadResult.CANCELLED)
+                return ResumeOutcome(
+                    status=ResumableDownloadResult.COMPLETED,
+                    path=temp_target_path,
+                    bytes_written=written_size,
+                )
+        elif enable_fast_pool:
             flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
-            raw_fd = os.open(part_path, flags, 0o644)
+            raw_fd = await loop.run_in_executor(None, os.open, part_path, flags, 0o644)
             fast_gen = fast_download.iter_file_chunks_unordered(
                 client,
                 file_id_obj,
@@ -586,14 +715,16 @@ async def download_media_resumable(
                 fallback_needed = True
             except _EXPECTED_STREAM_ERRORS as exc:
                 stream_error = str(exc) or exc.__class__.__name__
+                file_ref_expired = isinstance(exc, FileReferenceExpired)
                 await _persist_bitmap()
             finally:
                 await _close_gen(fast_gen)
-                try:
-                    os.fsync(raw_fd)
-                except OSError:
-                    pass
-                os.close(raw_fd)
+                if FSYNC_ON_COMPLETE:
+                    try:
+                        await loop.run_in_executor(None, os.fsync, raw_fd)
+                    except OSError:
+                        pass
+                await loop.run_in_executor(None, os.close, raw_fd)
                 if callable(should_cancel) and should_cancel():
                     remove_resume_part(part_path)
 
@@ -648,6 +779,7 @@ async def download_media_resumable(
                     f"stream ended early ({bytes_written}/{expected_size} bytes)"
                     f"{detail}; file reference may have expired"
                 ),
+                file_ref_expired=file_ref_expired,
             )
         # Legacy sequential fallback path: align down to 1 MiB.
         _, aligned = align_resume_file(part_path, expected_size, allow_resume=True)
@@ -662,9 +794,12 @@ async def download_media_resumable(
                 f"stream ended early ({bytes_written}/{expected_size} bytes){detail}; "
                 "file reference may have expired"
             ),
+            file_ref_expired=file_ref_expired,
         )
 
-    final_size = os.path.getsize(part_path) if os.path.exists(part_path) else 0
+    final_size = await loop.run_in_executor(
+        None, lambda: os.path.getsize(part_path) if os.path.exists(part_path) else 0
+    )
     if final_size != expected_size:
         remove_resume_part(part_path)
         return ResumeOutcome(
@@ -672,12 +807,9 @@ async def download_media_resumable(
             error=f"size mismatch ({final_size} != {expected_size} bytes)",
         )
 
-    os.replace(part_path, temp_target_path)
-    if os.path.exists(bmap_path):
-        try:
-            os.remove(bmap_path)
-        except OSError:
-            pass
+    await loop.run_in_executor(
+        None, _finalize_part_file, part_path, temp_target_path, bmap_path
+    )
     return ResumeOutcome(
         status=ResumableDownloadResult.COMPLETED,
         path=temp_target_path,

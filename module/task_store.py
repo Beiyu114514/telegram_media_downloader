@@ -43,6 +43,7 @@ HISTORY_STATUSES = (TASK_STATUS_COMPLETED, TASK_STATUS_FAILED, TASK_STATUS_SKIPP
 
 # Keep persisted history bounded on long-running deployments.
 MAX_HISTORY_TASKS = 2000
+_SQLITE_TRIM_EVERY = 50
 # While batching, flush at least this often so a crash loses little progress.
 BATCH_MAX_OPS = 100
 BATCH_MAX_INTERVAL = 1.0
@@ -56,6 +57,7 @@ _sqlite_path: Optional[str] = None
 _active_sqlite_batches: int = 0
 _sqlite_seq_counter: int = 0
 _sqlite_key_seq: Dict[str, int] = {}
+_sqlite_trim_counter: int = 0
 
 
 class _BatchState:
@@ -323,13 +325,28 @@ def _sqlite_trim_history(conn: sqlite3.Connection) -> None:
         )
 
 
+def _should_trim_history_locked() -> bool:
+    """Throttle full-history SQLite trim scans while keeping small caps immediate."""
+    # pylint: disable=global-statement
+    global _sqlite_trim_counter
+    if MAX_HISTORY_TASKS <= _SQLITE_TRIM_EVERY:
+        _sqlite_trim_counter = 0
+        return True
+    _sqlite_trim_counter += 1
+    if _sqlite_trim_counter >= _SQLITE_TRIM_EVERY:
+        _sqlite_trim_counter = 0
+        return True
+    return False
+
+
 def _sqlite_upsert(record: dict, *, trim_history: bool = False) -> None:
     """Insert or replace one task record in SQLite, optionally trimming history."""
     key = str(record["key"])
     _next_key_seq_locked(key)
+    do_trim = trim_history and _should_trim_history_locked()
     with _sqlite_db().transaction() as conn:
         conn.execute(_SQLITE_UPSERT_SQL, _sqlite_record_params(record))
-        if trim_history:
+        if do_trim:
             _sqlite_trim_history(conn)
 
 

@@ -24,7 +24,7 @@ import pyrogram
 from loguru import logger
 from pyrogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from module import dedup, download_stat, task_hub, task_store
+from module import account_pool, dedup, download_stat, task_hub, task_store
 from module.app import DownloadStatus, TaskNode
 from module.download_stat import DownloadState, get_download_result
 from module.language import _t
@@ -68,6 +68,85 @@ def _origin_meta(message: Any) -> tuple[Any, Optional[int], str]:
         or str(getattr(getattr(message, "chat", None), "id", ""))
     )
     return origin_chat_id, origin_msg_id, str(title or "")
+
+
+async def _resolve_user_origin_sources(  # pylint: disable=too-many-locals
+    bot_inst: Any,
+    bot_client: Any,
+    messages: list[pyrogram.types.Message],
+) -> dict[int, tuple[Any, Any]]:
+    """Resolve forwarded DM media on the faster User client when origin is accessible.
+
+    Bots are non-Premium, hit strict Telegram rate limits, and are capped at
+    2 GiB.  When a DM forward carries ``forward_from_chat`` +
+    ``forward_from_message_id`` and the logged-in User client can read that
+    origin message with a matching ``file_unique_id``, we attach it so
+    ``download_media`` pulls bytes via the User client while preserving DM
+    status cards and task keys.
+    """
+    user_client = getattr(bot_inst, "client", None)
+    if (
+        user_client is None
+        or user_client is bot_client
+        or not callable(getattr(user_client, "get_messages", None))
+    ):
+        return {}
+
+    grouped: dict[Any, list[tuple[int, int, str]]] = {}
+    for msg in messages:
+        fwd_chat = getattr(msg, "forward_from_chat", None)
+        origin_chat_id = getattr(fwd_chat, "id", None)
+        origin_msg_id = getattr(msg, "forward_from_message_id", None)
+        if origin_chat_id is None or not isinstance(origin_msg_id, int):
+            continue
+        uid = dedup.extract_file_unique_id(msg)
+        if not uid:
+            continue
+        grouped.setdefault(origin_chat_id, []).append((int(msg.id), origin_msg_id, uid))
+
+    if not grouped:
+        return {}
+
+    sources: dict[int, tuple[Any, Any]] = {}
+    acc_id = account_pool.global_account_pool.account_id_for_client(user_client)
+    for origin_chat_id, entries in grouped.items():
+        ids_to_fetch = [origin_mid for _, origin_mid, _ in entries]
+        fetch_arg: Any = ids_to_fetch[0] if len(ids_to_fetch) == 1 else ids_to_fetch
+        try:
+            fetched = await user_client.get_messages(origin_chat_id, fetch_arg)
+        except Exception as exc:
+            logger.debug(
+                f"DM origin route fallback to bot for chat {origin_chat_id}: {exc}"
+            )
+            if acc_id:
+                account_pool.global_account_pool.record_source_access(
+                    acc_id, origin_chat_id, account_pool.ACCESS_DENIED
+                )
+            continue
+        fetched_list = (
+            list(fetched)
+            if isinstance(fetched, (list, tuple))
+            else ([fetched] if fetched is not None else [])
+        )
+        by_origin_id = {
+            int(getattr(item, "id", 0)): item
+            for item in fetched_list
+            if item is not None and not getattr(item, "empty", False)
+        }
+        matched_any = False
+        for dm_mid, origin_mid, expected_uid in entries:
+            origin_msg = by_origin_id.get(origin_mid)
+            if origin_msg is None:
+                continue
+            origin_uid = dedup.extract_file_unique_id(origin_msg)
+            if origin_uid and origin_uid == expected_uid:
+                sources[dm_mid] = (user_client, origin_msg)
+                matched_any = True
+        if matched_any and acc_id:
+            account_pool.global_account_pool.record_source_access(
+                acc_id, origin_chat_id, account_pool.ACCESS_ALLOWED
+            )
+    return sources
 
 
 def _status_icon(status_str: str) -> str:
@@ -518,6 +597,12 @@ class DMIntakeManager:
         node.origin_message_id = origin_msg_id
         node.ad_notice = ad_notice
         node.skip_cursor_update = True
+        origin_sources = await _resolve_user_origin_sources(
+            bot_inst, client, queued_msgs
+        )
+        if origin_sources:
+            # pylint: disable=protected-access
+            node._origin_download_sources = origin_sources  # type: ignore[attr-defined]
 
         msg_ids = [int(m.id) for m in queued_msgs]
         text, markup = _render_album_card(
@@ -620,6 +705,12 @@ class DMIntakeManager:
             force_node.ad_notice = _extract_ad_notice(
                 bot_inst.app, msg, str(getattr(msg, "caption", None) or "")
             )
+            force_origin_sources = await _resolve_user_origin_sources(
+                bot_inst, client, [cast(Any, msg)]
+            )
+            if force_origin_sources:
+                # pylint: disable=protected-access
+                force_node._origin_download_sources = force_origin_sources  # type: ignore[attr-defined]
             force_msg_ids = [int(entry["message_id"])]
             self._register_group_card(
                 bot_inst,

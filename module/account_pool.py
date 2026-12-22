@@ -211,6 +211,28 @@ class AccountPool:
         with self._lock:
             self._entries.pop(str(account_id), None)
 
+    def has_client(self, client: Any) -> bool:
+        """Return True when ``client`` is registered in this account pool."""
+        if client is None:
+            return False
+        with self._lock:
+            return any(entry.client is client for entry in self._entries.values())
+
+    def account_id_for_client(self, client: Any) -> str:
+        """Return the registered ``account_id`` owning ``client``, or empty string."""
+        if client is None:
+            return ""
+        with self._lock:
+            for entry in self._entries.values():
+                if entry.client is client:
+                    return entry.account_id
+        return ""
+
+    def count(self) -> int:
+        """Return number of registered accounts in the pool."""
+        with self._lock:
+            return len(self._entries)
+
     def record_source_access(
         self, account_id: str, source_key: Any, state: str
     ) -> None:

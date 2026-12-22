@@ -1,5 +1,7 @@
 """Bot for media downloader"""
 
+# pylint: disable=too-many-lines
+
 import asyncio
 import html
 import os
@@ -37,6 +39,7 @@ from module.filter import Filter
 from module.get_chat_history_v2 import get_chat_history_v2
 from module.language import Language, _t
 from module.pyrogram_extension import (
+    HookClient,
     check_user_permission,
     parse_link,
     proc_cache_forward,
@@ -56,6 +59,7 @@ from utils.meta_data import MetaData
 MAX_LINK_CACHE = 128
 MAX_USER_STATES = 256
 USER_STATE_TTL_SECONDS = 1800.0
+_STOCK_PYROGRAM_CLIENT = pyrogram.Client
 
 
 def _build_validation_filter() -> Filter:
@@ -401,14 +405,25 @@ class DownloadBot:
         download_chat_task: Callable,
     ):
         """Start bot"""
-        self.bot = pyrogram.Client(
-            app.application_name + "_bot",
-            api_hash=app.api_hash,
-            api_id=app.api_id,
-            bot_token=app.bot_token,
-            workdir=app.session_file_path,
-            proxy=app.proxy,
+        bot_cls: Any = (
+            HookClient if pyrogram.Client is _STOCK_PYROGRAM_CLIENT else pyrogram.Client
         )
+        bot_kwargs: Dict[str, Any] = {
+            "api_hash": app.api_hash,
+            "api_id": app.api_id,
+            "bot_token": app.bot_token,
+            "workdir": app.session_file_path,
+            "proxy": app.proxy,
+        }
+        raw_start_timeout = getattr(app, "start_timeout", None)
+        if (
+            bot_cls is HookClient
+            and isinstance(raw_start_timeout, int)
+            and not isinstance(raw_start_timeout, bool)
+            and raw_start_timeout > 0
+        ):
+            bot_kwargs["start_timeout"] = raw_start_timeout
+        self.bot = bot_cls(app.application_name + "_bot", **bot_kwargs)
         raw_bot_trans = getattr(app, "max_concurrent_transmissions", 1)
         bot_transmissions = (
             max(raw_bot_trans, 1)

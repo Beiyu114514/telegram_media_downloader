@@ -3,6 +3,7 @@ https://github.com/tangyoha/pyrogram/archive/51a100c5e2745471ee89c1dd96dd6996297
 #https://github.com/tangyoha/pyrogram/archive/refs/heads/master_v2.0.69_1.zip
 rich==15.0.0
 PyTgCrypto==1.2.12
+uvloop>=0.21.0; sys_platform != "win32"
 loguru==0.8.0
 # aligo==5.4.0
 Werkzeug==3.1.9

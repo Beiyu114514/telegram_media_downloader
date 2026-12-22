@@ -460,20 +460,24 @@ class MediaDownloaderExtraTestCase(unittest.TestCase):
         )
         self.assertEqual((status, file_name), (DownloadStatus.FailedDownload, None))
 
+        stub_msg = _video_message(21)
+        stub_msg.video = None
+        stub_msg.media = True
         with mock.patch(
             "media_downloader._safe_fetch_message",
             new=mock.AsyncMock(return_value=None),
-        ):
+        ) as fetch_mock:
             status, _ = asyncio.run(
                 download_media(
                     _ClientBase(),
-                    _video_message(21),
+                    stub_msg,
                     ["video"],
                     {"video": ["all"]},
                     TaskNode(chat_id=900, task_id=2),
                 )
             )
         self.assertEqual(status, DownloadStatus.FailedDownload)
+        fetch_mock.assert_awaited_once()
 
         message = _video_message(22)
         message.video.mime_type = "video/mov"
@@ -508,7 +512,7 @@ class MediaDownloaderExtraTestCase(unittest.TestCase):
             "media_downloader.fetch_message", new=_fetch_identity
         ), mock.patch(
             "media_downloader.wait_for_cooldown",
-            new=mock.AsyncMock(side_effect=[True, False]),
+            new=mock.AsyncMock(return_value=False),
         ):
             node = TaskNode(chat_id=900, task_id=5)
             status, _ = asyncio.run(
@@ -611,7 +615,7 @@ class MediaDownloaderExtraTestCase(unittest.TestCase):
             "media_downloader.fetch_message", new=_fetch_identity
         ), mock.patch(
             "media_downloader._safe_fetch_message",
-            new=mock.AsyncMock(side_effect=[_video_message(41), None]),
+            new=mock.AsyncMock(return_value=None),
         ), mock.patch(
             "media_downloader.sleep_with_stop",
             new=mock.AsyncMock(return_value=True),

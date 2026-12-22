@@ -16,9 +16,12 @@ auth/flood semantics and the 1 MiB ``resumable_download`` chunk contract:
   failover & recycling when a socket times out or raises ``OSError``.
 """
 
+# pylint: disable=too-many-lines
+
 from __future__ import annotations
 
 import asyncio
+import bisect
 import logging
 import os
 import random
@@ -28,22 +31,28 @@ import time
 import weakref
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from hashlib import sha256
 from io import BytesIO
 from typing import Any, AsyncGenerator, Callable, Optional, cast
 
 import pyrogram
 from loguru import logger
 from pyrogram import raw, utils
+from pyrogram.connection import Connection as _STOCK_CONNECTION
 from pyrogram.crypto import aes as pyrogram_aes
 from pyrogram.errors import (
+    AuthBytesInvalid,
     AuthKeyDuplicated,
+    AuthKeyUnregistered,
     BadRequest,
+    CDNFileHashMismatch,
     FileMigrate,
     FileReferenceExpired,
     FloodPremiumWait,
     FloodWait,
     InternalServerError,
     RPCError,
+    SecurityCheckMismatch,
     ServiceUnavailable,
     Unauthorized,
     VolumeLocNotFound,
@@ -51,11 +60,13 @@ from pyrogram.errors import (
 from pyrogram.file_id import FileId, FileType, ThumbnailSource
 from pyrogram.methods.messages.inline_session import get_session
 from pyrogram.raw.all import layer as MTPROTO_LAYER
-from pyrogram.raw.core import Int
+from pyrogram.raw.core import FutureSalts, Int, MsgContainer
 from pyrogram.session import Session
+from pyrogram.session.auth import Auth
+from pyrogram.session.internals import MsgId
 
-from module import flood_wait
-from module.download_budget import DownloadByteBudget, SMALL_DOWNLOAD_THRESHOLD
+from module import fast_transport, flood_wait
+from module.download_budget import SMALL_DOWNLOAD_THRESHOLD, DownloadByteBudget
 from module.download_speed import TransferSpeedEstimator
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB — matches Telegram max upload.GetFile limit
@@ -99,6 +110,12 @@ _crypto_lock = threading.Lock()
 _configured_crypto_workers: Optional[int] = None
 _pool_registry_lock = threading.Lock()
 _client_pools: "weakref.WeakKeyDictionary[Any, dict[int, _DCSessionPool]]" = (
+    weakref.WeakKeyDictionary()
+)
+_client_cdn_pools: "weakref.WeakKeyDictionary[Any, dict[int, _DCSessionPool]]" = (
+    weakref.WeakKeyDictionary()
+)
+_client_active_files: "weakref.WeakKeyDictionary[Any, int]" = (
     weakref.WeakKeyDictionary()
 )
 _client_sems: "weakref.WeakKeyDictionary[Any, tuple[int, asyncio.Semaphore]]" = (
@@ -266,7 +283,9 @@ def set_transport_config(
         if dc_pool_size_cap is not None:
             _runtime_dc_pool_cap = max(1, min(int(dc_pool_size_cap), MAX_DC_POOL_SIZE))
         if pipeline_depth is not None:
-            _runtime_pipeline_depth = max(1, min(int(pipeline_depth), MAX_PIPELINE_DEPTH))
+            _runtime_pipeline_depth = max(
+                1, min(int(pipeline_depth), MAX_PIPELINE_DEPTH)
+            )
             for ctrl in list(_client_aimd.values()):
                 ctrl.base_depth = _runtime_pipeline_depth
         if transport_flood_base_delay is not None:
@@ -277,8 +296,9 @@ def set_transport_config(
             _runtime_transport_max_delay = max(
                 5.0, min(float(transport_flood_max_delay), 600.0)
             )
-        if _runtime_transport_max_delay < _runtime_transport_base_delay:
-            _runtime_transport_max_delay = _runtime_transport_base_delay
+        _runtime_transport_max_delay = max(
+            _runtime_transport_max_delay, _runtime_transport_base_delay
+        )
         if download_byte_budget_mb is not None:
             _runtime_download_budget_mb = max(
                 0, min(int(download_byte_budget_mb), MAX_DOWNLOAD_BYTE_BUDGET_MB)
@@ -381,6 +401,7 @@ class DownloadRequestPacer:
 def _record_transport_flood_event(
     *, dc_id: Any, attempt: int, delay_s: float, source: str
 ) -> None:
+    """Append a bounded transport-429 event entry for diagnostics."""
     global _total_transport_flood_events  # pylint: disable=global-statement
     event = {
         "ts": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
@@ -394,7 +415,8 @@ def _record_transport_flood_event(
         _transport_flood_events.append(event)
 
 
-def get_transport_status(client: Any = None) -> dict[str, Any]:  # pylint: disable=too-many-locals
+# pylint: disable=too-many-locals,protected-access
+def get_transport_status(client: Any = None) -> dict[str, Any]:
     """Return a JSON-serializable snapshot of 429 cooldowns, pools, and AIMD."""
     now = time.monotonic()
     pools_info: list[dict[str, Any]] = []
@@ -402,14 +424,14 @@ def get_transport_status(client: Any = None) -> dict[str, Any]:  # pylint: disab
     with _pool_registry_lock:
         for client_map in list(_client_pools.values()):
             for dc_id, pool in list(client_map.items()):
-                rem = max(0.0, pool._flood_until - now)  # pylint: disable=protected-access
+                rem = max(0.0, pool._flood_until - now)
                 max_cooldown = max(max_cooldown, rem)
                 pools_info.append(
                     {
                         "dc_id": int(dc_id),
-                        "slots": len(pool._slots),  # pylint: disable=protected-access
-                        "max_size": int(pool._max_size),  # pylint: disable=protected-access
-                        "flood_episodes": int(pool._flood_episodes),  # pylint: disable=protected-access
+                        "slots": len(pool._slots),
+                        "max_size": int(pool._max_size),
+                        "flood_episodes": int(pool._flood_episodes),
                         "cooldown_remaining": round(rem, 1),
                     }
                 )
@@ -496,6 +518,7 @@ def get_transport_status(client: Any = None) -> dict[str, Any]:  # pylint: disab
         "speed": speed_snapshot,
         "config": cfg,
     }
+
 
 def clear_transport_cooldowns(*, reset_events: bool = False) -> None:
     """Clear active per-DC transport-429 cooldowns and global RPC FloodWait."""
@@ -688,8 +711,10 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         self._pending_restart_delay = 0.0
         self._last_connected_at = 0.0
         self._transport_flood_callback_lock = threading.Lock()
+        self._stored_msg_ids_set: set[int] = set()
 
     def _get_close_event(self) -> asyncio.Event:
+        """Lazily bind the close event to the active event loop."""
         event = getattr(self, "_close_event", None)
         if event is None:
             event = asyncio.Event()
@@ -731,11 +756,13 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 task.cancel()
 
     def _consume_restart_delay(self) -> float:
+        """Pop and clear the pending backoff delay for the next restart."""
         delay = float(getattr(self, "_pending_restart_delay", 0.0) or 0.0)
         self._pending_restart_delay = 0.0
         return delay
 
     def _record_transport_flood(self) -> float:
+        """Escalate jittered exponential backoff on MTProto transport ``-429``."""
         now = time.monotonic()
         last_ok = float(getattr(self, "_last_connected_at", 0.0) or 0.0)
         if last_ok > 0.0 and (now - last_ok) > TRANSPORT_FLOOD_RESET_SECONDS:
@@ -793,6 +820,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             return bool(getattr(self, "_closing", False))
 
     def _wake_pending_results(self) -> None:
+        """Unblock all in-flight ``send()`` waiters when transport drops."""
         results = getattr(self, "results", None)
         if not isinstance(results, dict):
             return
@@ -802,6 +830,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 event.set()
 
     def _schedule_restart(self) -> None:
+        """Schedule a single tracked restart task unless already closing."""
         if getattr(self, "_closing", False):
             return
         existing = getattr(self, "_restart_task", None)
@@ -811,12 +840,16 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         self._restart_task = loop.create_task(self.restart())
 
     async def _stop_transport(self) -> None:
+        """Tear down ping/recv tasks and close the underlying connection."""
         is_started = getattr(self, "is_started", None)
         if is_started is not None:
             is_started.clear()
         stored = getattr(self, "stored_msg_ids", None)
         if stored is not None:
             stored.clear()
+        stored_set = getattr(self, "_stored_msg_ids_set", None)
+        if stored_set is not None:
+            stored_set.clear()
         ping_event = getattr(self, "ping_task_event", None)
         if ping_event is not None:
             ping_event.set()
@@ -859,14 +892,32 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
     async def start(self) -> None:
         start_failures = 0
         while not getattr(self, "_closing", False):
-            self.connection = self.client.connection_factory(
-                dc_id=self.dc_id,
-                test_mode=self.test_mode,
-                ipv6=bool(self.client.ipv6),
-                proxy=cast(Any, self.client.proxy),
-                media=self.is_media,
-                protocol_factory=self.client.protocol_factory,
+            raw_proto_factory = getattr(self.client, "protocol_factory", None)
+            proto_factory = (
+                fast_transport.wrap_protocol_factory(raw_proto_factory)
+                if raw_proto_factory is not None
+                else None
             )
+            conn_factory = getattr(self.client, "connection_factory", None)
+            if conn_factory is _STOCK_CONNECTION:
+                self.connection = fast_transport.FastConnection(
+                    dc_id=self.dc_id,
+                    test_mode=self.test_mode,
+                    ipv6=bool(self.client.ipv6),
+                    proxy=cast(Any, self.client.proxy),
+                    media=self.is_media,
+                    protocol_factory=proto_factory,
+                    is_cdn=self.is_cdn,
+                )
+            else:
+                self.connection = self.client.connection_factory(
+                    dc_id=self.dc_id,
+                    test_mode=self.test_mode,
+                    ipv6=bool(self.client.ipv6),
+                    proxy=cast(Any, self.client.proxy),
+                    media=self.is_media,
+                    protocol_factory=cast(Any, proto_factory),
+                )
 
             try:
                 await self.connection.connect()
@@ -881,7 +932,16 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 )
 
                 if not self.is_cdn:
-                    await self.send(
+                    need_dc_config = (
+                        not self.is_media
+                        or not fast_transport.has_dc_options(test_mode=self.test_mode)
+                    )
+                    init_query: Any = (
+                        raw.functions.help.GetConfig()
+                        if need_dc_config
+                        else raw.functions.help.GetNearestDc()
+                    )
+                    init_res = await self.send(
                         raw.functions.InvokeWithLayer(
                             layer=MTPROTO_LAYER,
                             query=raw.functions.InitConnection(
@@ -892,12 +952,16 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                                 system_lang_code=self.client.system_lang_code,
                                 lang_pack=self.client.lang_pack,
                                 lang_code=self.client.lang_code,
-                                query=raw.functions.help.GetConfig(),
+                                query=init_query,
                                 params=cast(Any, self.client.init_connection_params),
                             ),
                         ),
                         timeout=self.START_TIMEOUT,
                     )
+                    if need_dc_config and init_res is not None:
+                        fast_transport.update_dc_options(
+                            init_res, test_mode=self.test_mode
+                        )
 
                 if getattr(self, "_closing", False):
                     await self._stop_transport()
@@ -927,7 +991,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 start_failures += 1
                 flood_delay = self._consume_restart_delay()
                 max_retries = int(getattr(self, "_max_start_retries", 0) or 0)
-                if max_retries > 0 and start_failures >= max_retries:
+                if 0 < max_retries <= start_failures:
                     raise exc
                 retry_delay = min(
                     START_RETRY_BASE_DELAY * (2 ** min(start_failures - 1, 5)),
@@ -1008,6 +1072,103 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
 
         _session_log.info("PingTask stopped")
 
+    async def handle_packet(self, packet: bytes) -> None:
+        """Unpack incoming MTProto packets with minimal copies and O(1) replay checks."""
+        data = await self.loop.run_in_executor(
+            pyrogram.crypto_executor,
+            fast_transport.unpack_fast,
+            packet,
+            self.session_id,
+            self.auth_key,
+            self.auth_key_id,
+        )
+
+        messages = data.body.messages if isinstance(data.body, MsgContainer) else [data]
+
+        stored_set = getattr(self, "_stored_msg_ids_set", None)
+        if stored_set is None:
+            stored_set = set(self.stored_msg_ids)
+            self._stored_msg_ids_set = stored_set
+
+        for msg in messages:
+            if msg.seq_no % 2 != 0:
+                if msg.msg_id in self.pending_acks:
+                    continue
+                self.pending_acks.add(msg.msg_id)
+
+            try:
+                if len(self.stored_msg_ids) > Session.STORED_MSG_IDS_MAX_SIZE:
+                    evict = Session.STORED_MSG_IDS_MAX_SIZE // 2
+                    for old_id in self.stored_msg_ids[:evict]:
+                        stored_set.discard(old_id)
+                    del self.stored_msg_ids[:evict]
+
+                if self.stored_msg_ids:
+                    if msg.msg_id < self.stored_msg_ids[0]:
+                        raise SecurityCheckMismatch(
+                            "The msg_id is lower than all the stored values"
+                        )
+                    if msg.msg_id in stored_set:
+                        raise SecurityCheckMismatch(
+                            "The msg_id is equal to any of the stored values"
+                        )
+                    time_diff = (msg.msg_id - MsgId()) / 2**32
+                    if time_diff > 30:
+                        raise SecurityCheckMismatch(
+                            "The msg_id belongs to over 30 seconds in the future. "
+                            "Most likely the client time has to be synchronized."
+                        )
+                    if time_diff < -300:
+                        raise SecurityCheckMismatch(
+                            "The msg_id belongs to over 300 seconds in the past. "
+                            "Most likely the client time has to be synchronized."
+                        )
+            except SecurityCheckMismatch as exc:
+                _session_log.info("Discarding packet: %s", exc)
+                connection = getattr(self, "connection", None)
+                if connection is not None:
+                    await connection.close()
+                return
+            bisect.insort(self.stored_msg_ids, msg.msg_id)
+            stored_set.add(msg.msg_id)
+
+            if isinstance(
+                msg.body,
+                (raw.types.MsgDetailedInfo, raw.types.MsgNewDetailedInfo),
+            ):
+                self.pending_acks.add(msg.body.answer_msg_id)
+                continue
+
+            if isinstance(msg.body, raw.types.NewSessionCreated):
+                continue
+
+            msg_id = None
+            if isinstance(
+                msg.body, (raw.types.BadMsgNotification, raw.types.BadServerSalt)
+            ):
+                msg_id = msg.body.bad_msg_id
+            elif isinstance(msg.body, (FutureSalts, raw.types.RpcResult)):
+                msg_id = msg.body.req_msg_id
+            elif isinstance(msg.body, raw.types.Pong):
+                msg_id = msg.body.msg_id
+            else:
+                if self.client is not None:
+                    self.loop.create_task(self.client.handle_updates(msg.body))
+
+            if msg_id in self.results:
+                self.results[msg_id].value = getattr(msg.body, "result", msg.body)
+                self.results[msg_id].event.set()
+
+        if len(self.pending_acks) >= self.ACKS_THRESHOLD:
+            try:
+                await self.send(
+                    raw.types.MsgsAck(msg_ids=list(self.pending_acks)), False
+                )
+            except OSError:
+                pass
+            else:
+                self.pending_acks.clear()
+
     async def recv_worker(self) -> None:
         _session_log.info("NetworkTask started")
 
@@ -1022,9 +1183,16 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                     error_code = -Int.read(BytesIO(packet))
 
                     if error_code == 404:
+                        fast_transport.delete_cached_dc_auth_key(
+                            self.client,
+                            self.dc_id,
+                            self.test_mode,
+                            is_cdn=self.is_cdn,
+                        )
                         raise Unauthorized(
-                            "Auth key not found in the system. You must delete your session file "
-                            "and log in again with your phone number or bot token."
+                            "Auth key not found in the system. You must delete your "
+                            "session file and log in again with your phone number or "
+                            "bot token."
                         )
 
                     _session_log.warning(
@@ -1061,15 +1229,19 @@ class _SessionSlot:
         self.dead = False
         self.cancelled_bytes = 0
         self.retiring = False
+        self.consecutive_timeouts = 0
 
 
 class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
     """Bounded pool of media ``Session`` sockets sharing one DC ``auth_key``."""
 
-    def __init__(self, client: Any, dc_id: int, max_size: int) -> None:
+    def __init__(
+        self, client: Any, dc_id: int, max_size: int, *, is_cdn: bool = False
+    ) -> None:
         self._client = client
         self._dc_id = dc_id
         self._max_size = max(1, int(max_size))
+        self._is_cdn = bool(is_cdn)
         self._lock = asyncio.Lock()
         self._slots: list[_SessionSlot] = []
         self._cursor = 0
@@ -1099,19 +1271,116 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
     def _build_resilient_session(
         self, auth_key: bytes, test_mode: bool
     ) -> ResilientSession:
+        """Create a media/CDN ``ResilientSession`` bound to this pool."""
         return ResilientSession(
             self._client,
             self._dc_id,
             auth_key,
             test_mode,
             is_media=True,
+            is_cdn=self._is_cdn,
             start_timeout=POOL_SESSION_START_TIMEOUT,
             max_start_retries=POOL_SESSION_MAX_START_RETRIES,
             on_transport_flood=self.record_transport_flood,
         )
 
+    async def _import_dc_authorization(self, session: Any) -> None:
+        """Export auth from home DC and import into a newly created cross-DC session."""
+        for _ in range(3):
+            exported = await self._client.invoke(
+                raw.functions.auth.ExportAuthorization(dc_id=self._dc_id)
+            )
+            try:
+                await session.invoke(
+                    raw.functions.auth.ImportAuthorization(
+                        id=exported.id,
+                        bytes=exported.bytes,
+                    )
+                )
+            except AuthBytesInvalid:
+                continue
+            else:
+                return
+        await self._safe_stop(session)
+        raise AuthBytesInvalid
+
+    async def _ensure_direct_resilient_auth(self) -> Any:
+        """Start one ``ResilientSession`` directly with cross-DC key caching."""
+        storage = self._client.storage
+        test_mode = bool(await storage.test_mode())
+        self._test_mode = test_mode
+
+        if self._is_cdn:
+            auth_key = fast_transport.get_cached_dc_auth_key(
+                self._client, self._dc_id, test_mode, is_cdn=True
+            )
+            if not auth_key:
+                auth_key = await Auth(self._client, self._dc_id, test_mode).create()
+                fast_transport.put_cached_dc_auth_key(
+                    self._client, self._dc_id, test_mode, auth_key, is_cdn=True
+                )
+            self._auth_key = auth_key
+            session = self._build_resilient_session(auth_key, test_mode)
+            await session.start()
+            _tune_session_socket(session)
+            return session
+
+        media_lock = getattr(self._client, "media_sessions_lock", None)
+        async with media_lock if media_lock is not None else asyncio.Lock():
+            media_sessions = getattr(self._client, "media_sessions", None)
+            existing = (
+                media_sessions.get(self._dc_id)
+                if isinstance(media_sessions, dict)
+                else None
+            )
+            if (
+                existing is not None
+                and isinstance(existing, ResilientSession)
+                and not getattr(existing, "_closing", False)
+            ):
+                self._auth_key = getattr(existing, "auth_key", None)
+                existing.set_transport_flood_callback(self.record_transport_flood)
+                _tune_session_socket(existing)
+                return existing
+
+            home_dc = int(await storage.dc_id())
+            created_fresh = False
+            if self._dc_id == home_dc:
+                auth_key = await storage.auth_key()
+            else:
+                auth_key = fast_transport.get_cached_dc_auth_key(
+                    self._client, self._dc_id, test_mode, is_cdn=False
+                )
+                if not auth_key:
+                    auth_key = await Auth(self._client, self._dc_id, test_mode).create()
+                    created_fresh = True
+
+            self._auth_key = auth_key
+            session = self._build_resilient_session(auth_key, test_mode)
+            await session.start()
+            if self._dc_id != home_dc and created_fresh:
+                await self._import_dc_authorization(session)
+                fast_transport.put_cached_dc_auth_key(
+                    self._client, self._dc_id, test_mode, auth_key, is_cdn=False
+                )
+
+            if isinstance(media_sessions, dict):
+                prev = media_sessions.get(self._dc_id)
+                media_sessions[self._dc_id] = session
+                if prev is not None and prev is not session:
+                    await self._safe_stop(prev)
+            _tune_session_socket(session)
+            return session
+
     async def _ensure_base_auth(self) -> Any:
         """Obtain the authorized primary DC session and cache its ``auth_key``."""
+        if self._is_cdn or (
+            get_session is _STOCK_GET_SESSION
+            and isinstance(self._client, pyrogram.Client)
+            and hasattr(self._client, "storage")
+        ):
+            return await self._ensure_direct_resilient_auth()
+
         base_session = await get_session(self._client, self._dc_id)
         self._auth_key = getattr(base_session, "auth_key", None)
         self._test_mode = bool(getattr(base_session, "test_mode", False))
@@ -1128,9 +1397,7 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                 await replacement.start()
             except Exception as exc:
                 await self._safe_stop(replacement)
-                logger.debug(
-                    f"Keeping stock DC{self._dc_id} media session: {exc}"
-                )
+                logger.debug(f"Keeping stock DC{self._dc_id} media session: {exc}")
             else:
                 media_sessions = getattr(self._client, "media_sessions", None)
                 if isinstance(media_sessions, dict):
@@ -1153,6 +1420,7 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                 self._auth_key,
                 self._test_mode,
                 is_media=True,
+                is_cdn=self._is_cdn,
             )
         )
         await extra.start()
@@ -1163,9 +1431,7 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
 
     def _pick_slot_locked(self) -> Optional[_SessionSlot]:
         """Select the least-loaded healthy slot with round-robin tie breaking."""
-        healthy = [
-            slot for slot in self._slots if not slot.dead and not slot.retiring
-        ]
+        healthy = [slot for slot in self._slots if not slot.dead and not slot.retiring]
         if not healthy:
             return None
         # Choose the least-loaded socket, breaking ties round-robin.
@@ -1219,9 +1485,26 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
             return best
 
     def note_success(self, slot: _SessionSlot) -> None:
-        """Reset cancelled-response accounting after a healthy response arrives."""
+        """Reset cancelled-response and timeout accounting after a healthy read."""
         if not slot.dead and not slot.retiring:
             slot.cancelled_bytes = 0
+            slot.consecutive_timeouts = 0
+
+    def should_invalidate_on_timeout(
+        self, slot: _SessionSlot, chunk_bytes: int, *, fast: bool = False
+    ) -> bool:
+        """Avoid destroying a healthy multiplexed socket on one isolated chunk timeout."""
+        is_started_ev = getattr(slot.session, "is_started", None)
+        session_alive = bool(
+            is_started_ev is not None
+            and hasattr(is_started_ev, "is_set")
+            and is_started_ev.is_set()
+        )
+        if slot.in_flight > 1 and slot.consecutive_timeouts == 0 and session_alive:
+            slot.consecutive_timeouts += 1
+            self.note_cancelled_response(slot, chunk_bytes, fast=fast)
+            return False
+        return True
 
     def note_cancelled_response(
         self, slot: _SessionSlot, chunk_bytes: int, *, fast: bool = False
@@ -1306,25 +1589,28 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
 
 
 _STOCK_SESSION = Session
+_STOCK_GET_SESSION = get_session
 
 
 def _get_pool_and_semaphore(
-    client: Any, dc_id: int, max_transmissions: int
+    client: Any, dc_id: int, max_transmissions: int, *, is_cdn: bool = False
 ) -> tuple[_DCSessionPool, asyncio.Semaphore]:
     """Return the per-``(client, dc_id)`` session pool and client RPC semaphore."""
     loop = asyncio.get_running_loop()
     pool_size = effective_dc_pool_size(max_transmissions)
     sem_limit = max(int(max_transmissions or DEFAULT_DC_POOL_SIZE), pool_size)
+    registry = _client_cdn_pools if is_cdn else _client_pools
     with _pool_registry_lock:
         prev_loop = _client_loops.get(client)
         if prev_loop is not loop:
             _client_pools[client] = {}
+            _client_cdn_pools[client] = {}
             _client_sems[client] = (sem_limit, asyncio.Semaphore(sem_limit))
             _client_loops[client] = loop
-        pools = _client_pools.setdefault(client, {})
+        pools = registry.setdefault(client, {})
         pool = pools.get(dc_id)
         if pool is None:
-            pool = _DCSessionPool(client, dc_id, pool_size)
+            pool = _DCSessionPool(client, dc_id, pool_size, is_cdn=is_cdn)
             pools[dc_id] = pool
         sem_entry = _client_sems.get(client)
         if sem_entry is None or sem_entry[0] != sem_limit:
@@ -1339,18 +1625,24 @@ def mark_all_pools_closing() -> None:
         pools: list[_DCSessionPool] = []
         for client_map in list(_client_pools.values()):
             pools.extend(client_map.values())
+        for client_map in list(_client_cdn_pools.values()):
+            pools.extend(client_map.values())
     for pool in pools:
         pool.mark_closing()
 
 
 async def close_all_pools() -> None:
-    """Close all extra pooled media sessions across all active clients."""
+    """Close all extra pooled media and CDN sessions across all active clients."""
     with _pool_registry_lock:
         pools: list[_DCSessionPool] = []
         for client_map in list(_client_pools.values()):
             pools.extend(client_map.values())
+        for client_map in list(_client_cdn_pools.values()):
+            pools.extend(client_map.values())
         budgets = list(_client_budgets.values())
         _client_pools.clear()
+        _client_cdn_pools.clear()
+        _client_active_files.clear()
         _client_sems.clear()
         _client_loops.clear()
         _client_aimd.clear()
@@ -1365,7 +1657,181 @@ async def close_all_pools() -> None:
             pass
 
 
-async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-many-locals,too-many-statements
+def _adjust_active_files(client: Any, delta: int) -> int:
+    """Track active concurrent file streams per client for auto pipeline scaling."""
+    with _pool_registry_lock:
+        current = int(_client_active_files.get(client, 0) or 0) + int(delta)
+        if current <= 0:
+            _client_active_files.pop(client, None)
+            return 0
+        _client_active_files[client] = current
+        return current
+
+
+def _resolve_window_depth(
+    client: Any,
+    aimd: AdaptivePipelineController,
+    remaining_now: int,
+    max_trans: int,
+    *,
+    explicit_depth: bool,
+) -> int:
+    """Scale single/few large files up to the DC pool cap when AIMD is healthy."""
+    base_target = aimd.effective_depth(remaining_now, max_trans)
+    if explicit_depth:
+        return base_target
+    snap = aimd.snapshot()
+    if snap["current_depth"] < snap["base_depth"]:
+        return base_target
+    pool_cap = effective_dc_pool_size(max_trans)
+    with _pool_registry_lock:
+        active_files = max(1, int(_client_active_files.get(client, 1) or 1))
+    # Single large file: saturate the full DC pool (1 chunk/socket, no HoL stall).
+    # Multi-file: smoothly share capacity without overloading each socket.
+    scaled = (
+        pool_cap
+        if active_files == 1
+        else max(snap["base_depth"], (pool_cap * 2) // active_files)
+    )
+    bounded = min(scaled, max(int(max_trans), 2), MAX_PIPELINE_DEPTH)
+    return max(1, min(bounded, max(1, int(remaining_now))))
+
+
+def _index_cdn_hashes(cdn_state: dict[str, Any], hashes: Any) -> None:
+    """Cache ``FileHash(offset, limit, hash)`` entries keyed by byte offset."""
+    hash_map: dict[int, tuple[int, bytes]] = cdn_state.setdefault("hashes", {})
+    for item in hashes or ():
+        off = getattr(item, "offset", None)
+        lim = getattr(item, "limit", None)
+        digest = getattr(item, "hash", None)
+        if (
+            isinstance(off, int)
+            and isinstance(lim, int)
+            and isinstance(digest, (bytes, bytearray))
+        ):
+            hash_map[off] = (lim, bytes(digest))
+
+
+def _decrypt_and_verify_cdn_chunk(
+    raw_bytes: bytes,
+    offset_bytes: int,
+    encryption_key: bytes,
+    encryption_iv: bytes,
+    chunk_hashes: list[tuple[int, int, bytes]],
+) -> bytes:
+    """Decrypt a CDN chunk via AES-256-CTR and verify every SHA-256 slice."""
+    iv = bytearray(encryption_iv[:-4] + (offset_bytes // 16).to_bytes(4, "big"))
+    decrypted = pyrogram_aes.ctr256_decrypt(raw_bytes, encryption_key, iv)
+    mv = memoryview(decrypted)
+    for h_offset, h_limit, expected_hash in chunk_hashes:
+        rel_start = h_offset - offset_bytes
+        if rel_start < 0 or rel_start >= len(mv):
+            continue
+        slice_view = mv[rel_start : rel_start + h_limit]
+        CDNFileHashMismatch.check(
+            expected_hash == sha256(slice_view).digest(),
+            "h.hash == sha256(cdn_chunk).digest()",
+        )
+    return decrypted
+
+
+async def _fetch_cdn_chunk(  # pylint: disable=too-many-arguments,too-many-locals
+    client: Any,
+    origin_dc: int,
+    cdn_state: dict[str, Any],
+    offset_bytes: int,
+    max_transmissions: int,
+    chunk_timeout: float,
+    estimator: Optional[TransferSpeedEstimator] = None,
+) -> bytes:
+    """Download, decrypt, and verify one chunk using a pooled CDN session."""
+    redirect = cdn_state["redirect"]
+    cdn_dc_id = int(redirect.dc_id)
+    cdn_pool, sem = _get_pool_and_semaphore(
+        client, cdn_dc_id, max_transmissions, is_cdn=True
+    )
+    origin_pool, _ = _get_pool_and_semaphore(
+        client, origin_dc, max_transmissions, is_cdn=False
+    )
+
+    for _ in range(3):
+        slot: Optional[_SessionSlot] = None
+        started = time.monotonic()
+        try:
+            async with sem:
+                slot = await cdn_pool.acquire()
+                res = await slot.session.send(
+                    raw.functions.upload.GetCdnFile(
+                        file_token=redirect.file_token,
+                        offset=offset_bytes,
+                        limit=CHUNK_SIZE,
+                    ),
+                    timeout=chunk_timeout,
+                )
+        finally:
+            if slot is not None:
+                await cdn_pool.release(slot)
+
+        if isinstance(res, raw.types.upload.CdnFileReuploadNeeded):
+            origin_slot = await origin_pool.acquire()
+            try:
+                reupload_hashes = await origin_slot.session.send(
+                    raw.functions.upload.ReuploadCdnFile(
+                        file_token=redirect.file_token,
+                        request_token=res.request_token,
+                    ),
+                    timeout=chunk_timeout,
+                )
+            finally:
+                await origin_pool.release(origin_slot)
+            _index_cdn_hashes(cdn_state, reupload_hashes)
+            continue
+
+        raw_bytes = bytes(getattr(res, "bytes", b"") or b"")
+        if not raw_bytes:
+            return b""
+
+        # Ensure we have SHA-256 verification hashes covering [offset_bytes, end).
+        hash_map: dict[int, tuple[int, bytes]] = cdn_state.setdefault("hashes", {})
+        if offset_bytes not in hash_map:
+            origin_slot = await origin_pool.acquire()
+            try:
+                fetched_hashes = await origin_slot.session.send(
+                    raw.functions.upload.GetCdnFileHashes(
+                        file_token=redirect.file_token,
+                        offset=offset_bytes,
+                    ),
+                    timeout=chunk_timeout,
+                )
+            finally:
+                await origin_pool.release(origin_slot)
+            _index_cdn_hashes(cdn_state, fetched_hashes)
+
+        end_offset = offset_bytes + len(raw_bytes)
+        relevant_hashes = [
+            (h_off, h_lim, h_digest)
+            for h_off, (h_lim, h_digest) in sorted(hash_map.items())
+            if offset_bytes <= h_off < end_offset
+        ]
+        loop = asyncio.get_running_loop()
+        decrypted = await loop.run_in_executor(
+            pyrogram.crypto_executor,
+            _decrypt_and_verify_cdn_chunk,
+            raw_bytes,
+            offset_bytes,
+            redirect.encryption_key,
+            redirect.encryption_iv,
+            relevant_hashes,
+        )
+        if estimator is not None:
+            duration_ms = max((time.monotonic() - started) * 1000.0, 1.0)
+            estimator.on_sample(len(decrypted) * 8, duration_ms)
+        return decrypted
+
+    raise CdnRedirectError("CDN reupload retries exhausted")
+
+
+async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-many-locals,too-many-statements,too-many-branches
     client: Any,
     location: Any,
     dc_state: dict[str, int],
@@ -1379,10 +1845,14 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
     small_download: bool = False,
     pacer: Optional[DownloadRequestPacer] = None,
     estimator: Optional[TransferSpeedEstimator] = None,
+    cdn_state: Optional[dict[str, Any]] = None,
 ) -> bytes:
-    """Fetch one chunk using pooled sessions with budget, pacing, and failover."""
+    """Fetch one chunk using pooled sessions with budget, pacing, CDN, and failover."""
     last_error: Optional[BaseException] = None
     chunk_bytes = max(int(request_bytes), 1) if request_bytes else CHUNK_SIZE
+    can_pool_cdn = bool(
+        hasattr(client, "storage") and hasattr(client, "connection_factory")
+    )
     for attempt in range(max_retries + 1):
         current_dc = dc_state["dc_id"]
         budget = get_download_byte_budget(client)
@@ -1394,9 +1864,44 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
         try:
             if pacer is not None:
                 await pacer.pace()
-            pool, sem = _get_pool_and_semaphore(
-                client, current_dc, max_transmissions
-            )
+            if (
+                cdn_state is not None
+                and cdn_state.get("redirect") is not None
+                and can_pool_cdn
+            ):
+                try:
+                    payload = await _fetch_cdn_chunk(
+                        client,
+                        current_dc,
+                        cdn_state,
+                        offset_bytes,
+                        max_transmissions,
+                        chunk_timeout,
+                        estimator=estimator,
+                    )
+                    if aimd is not None:
+                        aimd.on_chunk_success()
+                    return payload
+                except _RETRIABLE_ERRORS as exc:
+                    if aimd is not None:
+                        aimd.on_timeout()
+                    last_error = exc
+                    if attempt < max_retries:
+                        if reserved:
+                            budget.release(
+                                dc_id=current_dc,
+                                size_bytes=chunk_bytes,
+                                small=small_download,
+                            )
+                            reserved = False
+                        delay = RETRY_BACKOFF_SECONDS[
+                            min(attempt, len(RETRY_BACKOFF_SECONDS) - 1)
+                        ]
+                        await asyncio.sleep(delay)
+                        continue
+                    raise
+
+            pool, sem = _get_pool_and_semaphore(client, current_dc, max_transmissions)
             async with sem:
                 slot = await pool.acquire()
                 started = time.monotonic()
@@ -1406,6 +1911,7 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
                             location=location,
                             offset=offset_bytes,
                             limit=CHUNK_SIZE,
+                            cdn_supported=can_pool_cdn,
                         ),
                         timeout=chunk_timeout,
                     )
@@ -1413,17 +1919,38 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
                     dc_state["dc_id"] = int(migrate_err.value)
                     last_error = migrate_err
                     continue
-                except _FLOOD_ERRORS as flood_err:
-                    if aimd is not None:
-                        aimd.on_flood_wait(
-                            float(getattr(flood_err, "value", 0) or 0)
-                        )
-                    raise
-                except _FATAL_FILE_ERRORS:
-                    raise
-                except _RETRIABLE_ERRORS as exc:
+                except AuthKeyUnregistered as auth_err:
+                    # Cached cross-DC key was revoked server-side; evict and re-auth.
+                    fast_transport.delete_cached_dc_auth_key(
+                        client,
+                        current_dc,
+                        bool(getattr(slot.session, "test_mode", False)),
+                        is_cdn=False,
+                    )
                     await pool.invalidate(slot)
                     slot = None
+                    last_error = auth_err
+                    if attempt < max_retries:
+                        continue
+                    raise
+                except _FLOOD_ERRORS as flood_err:
+                    if aimd is not None:
+                        aimd.on_flood_wait(float(getattr(flood_err, "value", 0) or 0))
+                    raise
+                except _FATAL_FILE_ERRORS:  # pylint: disable=try-except-raise
+                    raise
+                except _RETRIABLE_ERRORS as exc:
+                    is_timeout = isinstance(exc, (TimeoutError, asyncio.TimeoutError))
+                    if is_timeout and not pool.should_invalidate_on_timeout(
+                        slot,
+                        chunk_bytes,
+                        fast=bool(estimator is not None and estimator.is_fast()),
+                    ):
+                        # Keep shared healthy socket alive; release slot in finally.
+                        pass
+                    else:
+                        await pool.invalidate(slot)
+                        slot = None
                     if aimd is not None:
                         aimd.on_timeout()
                     last_error = exc
@@ -1446,6 +1973,12 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
                     if aimd is not None:
                         aimd.on_chunk_success()
                     if isinstance(result, raw.types.upload.FileCdnRedirect):
+                        if cdn_state is not None and can_pool_cdn:
+                            cdn_state["redirect"] = result
+                            _index_cdn_hashes(
+                                cdn_state, getattr(result, "file_hashes", None)
+                            )
+                            continue
                         raise CdnRedirectError("CDN redirect encountered")
                     if isinstance(result, raw.types.upload.File):
                         payload = bytes(result.bytes)
@@ -1477,6 +2010,7 @@ async def _fetch_chunk_with_failover(  # pylint: disable=too-many-arguments,too-
         raise last_error
     raise TimeoutError("chunk download failed")
 
+
 async def iter_file_chunks_pipelined(  # pylint: disable=too-many-locals
     client: Any,
     file_id: FileId,
@@ -1499,11 +2033,10 @@ async def iter_file_chunks_pipelined(  # pylint: disable=too-many-locals
         getattr(client, "max_concurrent_transmissions", DEFAULT_DC_POOL_SIZE)
         or DEFAULT_DC_POOL_SIZE
     )
+    explicit_depth = pipeline_depth is not None
     with _pool_registry_lock:
         resolved_depth = (
-            _runtime_pipeline_depth
-            if pipeline_depth is None
-            else int(pipeline_depth)
+            _runtime_pipeline_depth if pipeline_depth is None else int(pipeline_depth)
         )
         pacing_ms = _runtime_pacing_ms
     aimd = get_aimd_controller(client, base_depth=resolved_depth)
@@ -1511,6 +2044,7 @@ async def iter_file_chunks_pipelined(  # pylint: disable=too-many-locals
     pacer = DownloadRequestPacer(pacing_ms) if pacing_ms > 0 else None
     small_download = expected_size < SMALL_DOWNLOAD_THRESHOLD
     dc_state = {"dc_id": int(file_id.dc_id)}
+    cdn_state: dict[str, Any] = {}
 
     pending: dict[int, asyncio.Task[bytes]] = {}
     next_schedule = start_chunk
@@ -1519,7 +2053,9 @@ async def iter_file_chunks_pipelined(  # pylint: disable=too-many-locals
     def _fill_window() -> None:
         nonlocal next_schedule
         remaining_now = total_chunks - next_yield
-        target_depth = aimd.effective_depth(remaining_now, max_trans)
+        target_depth = _resolve_window_depth(
+            client, aimd, remaining_now, max_trans, explicit_depth=explicit_depth
+        )
         while next_schedule < total_chunks and len(pending) < target_depth:
             idx = next_schedule
             next_schedule += 1
@@ -1539,9 +2075,11 @@ async def iter_file_chunks_pipelined(  # pylint: disable=too-many-locals
                     small_download=small_download,
                     pacer=pacer,
                     estimator=estimator,
+                    cdn_state=cdn_state,
                 )
             )
 
+    _adjust_active_files(client, 1)
     try:
         _fill_window()
         while next_yield < total_chunks:
@@ -1550,11 +2088,14 @@ async def iter_file_chunks_pipelined(  # pylint: disable=too-many-locals
             next_yield += 1
             if not chunk:
                 break
+            # Refill before yielding so replacement RPCs fly during disk write.
+            if len(chunk) >= CHUNK_SIZE and next_yield < total_chunks:
+                _fill_window()
             yield chunk
             if len(chunk) < CHUNK_SIZE:
                 break
-            _fill_window()
     finally:
+        _adjust_active_files(client, -1)
         if pending:
             tasks = list(pending.values())
             pending.clear()
@@ -1586,11 +2127,10 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
         getattr(client, "max_concurrent_transmissions", DEFAULT_DC_POOL_SIZE)
         or DEFAULT_DC_POOL_SIZE
     )
+    explicit_depth = pipeline_depth is not None
     with _pool_registry_lock:
         resolved_depth = (
-            _runtime_pipeline_depth
-            if pipeline_depth is None
-            else int(pipeline_depth)
+            _runtime_pipeline_depth if pipeline_depth is None else int(pipeline_depth)
         )
         pacing_ms = _runtime_pacing_ms
     aimd = get_aimd_controller(client, base_depth=resolved_depth)
@@ -1598,6 +2138,7 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
     pacer = DownloadRequestPacer(pacing_ms) if pacing_ms > 0 else None
     small_download = expected_size < SMALL_DOWNLOAD_THRESHOLD
     dc_state = {"dc_id": int(file_id.dc_id)}
+    cdn_state: dict[str, Any] = {}
     queue_indices = list(chunk_indices)
     cursor = 0
     pending: dict[asyncio.Task[bytes], int] = {}
@@ -1605,7 +2146,9 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
     def _fill_window() -> None:
         nonlocal cursor
         remaining_now = len(queue_indices) - cursor + len(pending)
-        target_depth = aimd.effective_depth(remaining_now, max_trans)
+        target_depth = _resolve_window_depth(
+            client, aimd, remaining_now, max_trans, explicit_depth=explicit_depth
+        )
         while cursor < len(queue_indices) and len(pending) < target_depth:
             idx = queue_indices[cursor]
             cursor += 1
@@ -1625,24 +2168,36 @@ async def iter_file_chunks_unordered(  # pylint: disable=too-many-locals
                     small_download=small_download,
                     pacer=pacer,
                     estimator=estimator,
+                    cdn_state=cdn_state,
                 )
             )
             pending[task] = idx
 
+    _adjust_active_files(client, 1)
     try:
         _fill_window()
         while pending:
             done_tasks, _ = await asyncio.wait(
                 pending.keys(), return_when=asyncio.FIRST_COMPLETED
             )
+            ready: list[tuple[int, bytes]] = []
+            eof = False
             for done_task in done_tasks:
                 idx = pending.pop(done_task)
                 chunk = await done_task
                 if not chunk:
-                    return
+                    eof = True
+                    break
+                ready.append((idx, chunk))
+            # Dispatch replacement RPCs BEFORE yielding so disk writes overlap I/O.
+            if not eof:
+                _fill_window()
+            for idx, chunk in ready:
                 yield idx, chunk
-            _fill_window()
+            if eof:
+                return
     finally:
+        _adjust_active_files(client, -1)
         if pending:
             tasks = list(pending.keys())
             pending.clear()

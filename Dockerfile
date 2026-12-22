@@ -1,39 +1,36 @@
-FROM python:3.11.9-alpine AS build
+FROM python:3.12-slim AS build
 
 WORKDIR /app
 
-# Build deps for pip packages that need compilation
-RUN apk add --no-cache --virtual .build-deps gcc musl-dev
+# Build deps for any packages needing native compilation (glibc avoids Alpine musl mmap penalties)
+RUN apt-get update && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
 
-# Install python deps
+# Install python deps (including PyTgCrypto & uvloop)
 COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Install rclone (runtime binary)
-RUN apk add --no-cache rclone
 
-
-FROM python:3.11.9-alpine AS runtime
+FROM python:3.12-slim AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/Beiyu114514/telegram_media_downloader"
 
 WORKDIR /app
 
-# Copy installed deps from build stage
-COPY --from=build /usr/local/lib/python3.11/site-packages /usr/local/lib/python3.11/site-packages
+# Install runtime deps: rclone + timezone database for IANA cron scheduling
+RUN apt-get update && apt-get install -y --no-install-recommends rclone tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /app/rclone \
+    && ln -sf /usr/bin/rclone /app/rclone/rclone
 
-# Copy rclone to the path expected by the app (matches code default: ./rclone/rclone)
-COPY --from=build /usr/bin/rclone /app/rclone/rclone
-
-# Install timezone database for IANA cron scheduling (e.g. Asia/Shanghai)
-RUN apk add --no-cache tzdata
+# Copy installed python deps from build stage
+COPY --from=build /usr/local/lib/python3.12/site-packages /usr/local/lib/python3.12/site-packages
 
 # Copy app source code and run as non-root user
-RUN adduser -D -u 1000 tdl \
+RUN useradd -m -u 1000 tdl \
     && mkdir -p /app/downloads /app/log /app/sessions \
-    && chown -R tdl:tdl /app/downloads /app/log /app/sessions
+    && chown -R tdl:tdl /app/downloads /app/log /app/sessions /app/rclone
 COPY --chown=tdl:tdl . /app
-RUN chown -R tdl:tdl /app/rclone
 
 USER tdl
 
