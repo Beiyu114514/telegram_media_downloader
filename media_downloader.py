@@ -1156,6 +1156,14 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                     return DownloadStatus.SkipDownload, None
                 if (
                     outcome.status
+                    == resumable_download.ResumableDownloadResult.NO_SPACE
+                ):
+                    err_txt = outcome.error or "insufficient disk space"
+                    _set_node_error(node, message_id, err_txt)
+                    logger.error(f"Message[{message.id}]: {err_txt}")
+                    break
+                if (
+                    outcome.status
                     == resumable_download.ResumableDownloadResult.TRUNCATED
                 ):
                     err_txt = outcome.error or "stream truncated"

@@ -24,7 +24,7 @@ from pyrogram.errors import (
 )
 from pyrogram.file_id import FileId
 
-from module import fast_download
+from module import disk_reservations, fast_download
 
 CHUNK_SIZE = 1024 * 1024  # 1 MiB — matches Pyrogram get_file chunk_size
 RESUME_SUFFIX = ".resume.part"
@@ -46,6 +46,7 @@ class ResumableDownloadResult:  # pylint: disable=too-few-public-methods
     PAUSED = "paused"
     CANCELLED = "cancelled"
     TRUNCATED = "truncated"
+    NO_SPACE = "no_space"
     NO_MEDIA = "no_media"
 
 
@@ -192,6 +193,22 @@ async def download_media_resumable(
             bytes_written=bytes_written,
         )
 
+    res_id = part_path
+    remaining_needed = max(0, expected_size - bytes_written)
+    reservation = disk_reservations.global_disk_reservations.reserve(
+        res_id, directory or ".", remaining_needed
+    )
+    if not reservation.ok:
+        return ResumeOutcome(
+            status=ResumableDownloadResult.NO_SPACE,
+            path=part_path,
+            bytes_written=bytes_written,
+            error=(
+                f"insufficient disk space (need {reservation.required_bytes} bytes, "
+                f"available {reservation.available_bytes} bytes)"
+            ),
+        )
+
     file_id_obj = FileId.decode(str(media_obj.file_id))
     mode = "r+b" if bytes_written > 0 and os.path.exists(part_path) else "wb"
     last_flush_notify = time.monotonic()
@@ -237,6 +254,9 @@ async def download_media_resumable(
                 continue
             await loop.run_in_executor(None, _write_chunk_sync, out_file, chunk)
             bytes_written += len(chunk)
+            disk_reservations.global_disk_reservations.commit(
+                res_id, max(0, expected_size - bytes_written)
+            )
             now = time.monotonic()
             if callable(on_chunk_flushed) and (
                 now - last_flush_notify >= PROGRESS_FLUSH_INTERVAL_SECONDS
@@ -343,6 +363,8 @@ async def download_media_resumable(
             path=part_path,
             bytes_written=bytes_written,
         )
+    finally:
+        disk_reservations.global_disk_reservations.release(res_id)
 
     if bytes_written < expected_size:
         # Align down cleanly because Pyrogram get_file swallows non-Flood/Stop errors.
