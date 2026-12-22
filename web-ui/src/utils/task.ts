@@ -9,6 +9,10 @@ export function matchesQuery(task: Task, rawQuery: string): boolean {
     task.chat_id,
     String(task.message_id),
     task.status,
+    task.source || '',
+    task.error || '',
+    task.skip_reason || '',
+    task.media_group_id || '',
   ].some((value) => value.toLowerCase().includes(needle))
 }
 

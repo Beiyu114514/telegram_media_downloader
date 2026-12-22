@@ -3,6 +3,9 @@ import * as api from '../api/client'
 import { ApiError } from '../api/client'
 import { createEventStream, type StreamHandle } from '../api/events'
 import type {
+  BatchDownloadAction,
+  BatchDownloadResult,
+  DownloadBatchFilter,
   LiveSnapshot,
   Meta,
   SpeedSample,
@@ -55,6 +58,11 @@ export const busyTaskIds = reactive<Record<string, boolean>>({})
 export const clearingQueued = ref(false)
 export const clearingDone = ref(false)
 export const retryingAll = ref(false)
+export const batchBusy = ref(false)
+export const selectedTaskIds = reactive<Record<string, boolean>>({})
+export const excludedTaskIds = reactive<Record<string, boolean>>({})
+export const selectAllFiltered = ref(false)
+export const selectionVersion = ref(0)
 export const connection = ref<ConnectionState>('idle')
 export const error = ref('')
 export const loginError = ref('')
@@ -111,6 +119,129 @@ export const paginatedActive = computed(() => {
   const start = (safePage - 1) * query.pageSize
   return filteredActive.value.slice(start, start + query.pageSize)
 })
+
+export const filteredTotal = computed(() =>
+  query.tab === 'active' ? filteredActive.value.length : done.total,
+)
+
+export function clearSelection(): void {
+  selectAllFiltered.value = false
+  for (const key of Object.keys(selectedTaskIds)) {
+    delete selectedTaskIds[key]
+  }
+  for (const key of Object.keys(excludedTaskIds)) {
+    delete excludedTaskIds[key]
+  }
+  selectionVersion.value++
+}
+
+export function selectAllFilteredTasks(): void {
+  clearSelection()
+  selectAllFiltered.value = true
+  selectionVersion.value++
+}
+
+export function isTaskSelected(taskId: string): boolean {
+  if (selectAllFiltered.value) {
+    return !excludedTaskIds[taskId]
+  }
+  return selectedTaskIds[taskId] === true
+}
+
+export function setTaskSelected(taskId: string, selected: boolean): void {
+  if (selectAllFiltered.value) {
+    if (selected) {
+      delete excludedTaskIds[taskId]
+    } else {
+      excludedTaskIds[taskId] = true
+    }
+    selectionVersion.value++
+    return
+  }
+  if (selected) {
+    selectedTaskIds[taskId] = true
+  } else {
+    delete selectedTaskIds[taskId]
+  }
+  selectionVersion.value++
+}
+
+export function setTasksSelected(taskIds: string[], selected: boolean): void {
+  for (const taskId of taskIds) {
+    setTaskSelected(taskId, selected)
+  }
+}
+
+export const selectedTaskKeys = computed(() =>
+  Object.keys(selectedTaskIds).filter((key) => selectedTaskIds[key]),
+)
+
+export const excludedTaskKeys = computed(() =>
+  Object.keys(excludedTaskIds).filter((key) => excludedTaskIds[key]),
+)
+
+export const selectedTasks = computed(() => {
+  if (selectAllFiltered.value && query.tab === 'active') {
+    return filteredActive.value.filter((task) => isTaskSelected(task.id))
+  }
+  const lookup = new Map<string, Task>()
+  for (const task of activeTasks.value) lookup.set(task.id, task)
+  for (const task of done.items) lookup.set(task.id, task)
+  if (selectAllFiltered.value) {
+    return Array.from(lookup.values()).filter((task) => isTaskSelected(task.id))
+  }
+  return selectedTaskKeys.value
+    .map((key) => lookup.get(key))
+    .filter((task): task is Task => Boolean(task))
+})
+
+export const selectedCount = computed(() => {
+  if (selectAllFiltered.value) {
+    if (query.tab === 'active') {
+      return filteredActive.value.reduce(
+        (count, task) => count + (excludedTaskIds[task.id] ? 0 : 1),
+        0,
+      )
+    }
+    return Math.max(0, filteredTotal.value - excludedTaskKeys.value.length)
+  }
+  return selectedTaskKeys.value.length
+})
+
+export function statusSupportsBatchAction(
+  action: BatchDownloadAction,
+  status: TaskStatus,
+): boolean {
+  switch (action) {
+    case 'pause':
+      return status === 'downloading' || status === 'pending'
+    case 'resume':
+      return status === 'paused'
+    case 'retry':
+      return status === 'failed'
+    case 'cancel':
+      return (
+        status === 'downloading' ||
+        status === 'pending' ||
+        status === 'paused'
+      )
+    case 'delete':
+      return status !== 'downloading'
+  }
+}
+
+function pruneExcluded(validIds: Iterable<string>): void {
+  if (!selectAllFiltered.value) return
+  const valid = new Set(validIds)
+  let changed = false
+  for (const key of Object.keys(excludedTaskIds)) {
+    if (!valid.has(key)) {
+      delete excludedTaskIds[key]
+      changed = true
+    }
+  }
+  if (changed) selectionVersion.value++
+}
 
 function syncSpeedHistory(nextSummary: Summary): void {
   if (Array.isArray(nextSummary.speed_history) && nextSummary.speed_history.length > 0) {
@@ -182,6 +313,9 @@ function startPolling(): void {
       activeTasks.value = list.items
       syncSpeedHistory(nextSummary)
       syncSelectedTask()
+      if (query.tab === 'active') {
+        pruneExcluded(activeTasks.value.map((task) => task.id))
+      }
       if (connection.value !== 'connected') {
         connection.value = 'polling'
       }
@@ -212,6 +346,9 @@ function handleSnapshot(snapshot: LiveSnapshot): void {
   activeTasks.value = snapshot.tasks
   syncSpeedHistory(snapshot.summary)
   syncSelectedTask()
+  if (query.tab === 'active') {
+    pruneExcluded(activeTasks.value.map((task) => task.id))
+  }
   connection.value = 'connected'
 
   const signature = `${snapshot.summary.paused_count ?? 0}:${snapshot.summary.queued_count ?? 0}:${snapshot.summary.completed_count}:${snapshot.summary.failed_count}:${snapshot.summary.skipped_count}`
@@ -273,6 +410,8 @@ function resetData(): void {
   selectedTask.value = null
   clearingQueued.value = false
   clearingDone.value = false
+  batchBusy.value = false
+  clearSelection()
   for (const key of Object.keys(busyTaskIds)) {
     delete busyTaskIds[key]
   }
@@ -484,6 +623,12 @@ export async function loadDone(resetPage = false): Promise<void> {
     done.total = result.total
     done.totalPages = result.total_pages
     query.page = result.page
+    if (
+      query.tab !== 'active' &&
+      done.items.length >= done.total
+    ) {
+      pruneExcluded(done.items.map((task) => task.id))
+    }
   } catch (err) {
     if (reqId !== doneRequestId || currentSession !== sessionVersion) return
     if (!(err instanceof ApiError && err.status === 401)) {
@@ -502,6 +647,7 @@ export function setTab(tab: DownloadTab): void {
   query.tab = tab
   query.statusFilter = 'all'
   query.page = 1
+  clearSelection()
   if (tab !== 'active') {
     void loadDone()
   }
@@ -676,6 +822,7 @@ export async function clearQueued(): Promise<boolean> {
       done.total = 0
       done.totalPages = 1
       query.page = 1
+      clearSelection()
     }
     if (selectedTask.value && selectedTask.value.status === 'pending') {
       selectedTask.value = null
@@ -709,6 +856,7 @@ export async function clearDone(): Promise<boolean> {
     done.total = 0
     done.totalPages = 1
     query.page = 1
+    clearSelection()
     if (
       selectedTask.value &&
       (selectedTask.value.status === 'completed' ||
@@ -726,6 +874,172 @@ export async function clearDone(): Promise<boolean> {
     return false
   } finally {
     clearingDone.value = false
+  }
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms))
+}
+
+async function waitForBatchJob(
+  initial: BatchDownloadResult,
+  session: number,
+): Promise<BatchDownloadResult> {
+  let job = initial
+  const jobId = initial.job_id
+  if (
+    !jobId ||
+    (job.status !== 'queued' && job.status !== 'running')
+  ) {
+    return job
+  }
+  for (let attempt = 0; attempt < 120; attempt++) {
+    await delay(500)
+    if (session !== sessionVersion) return job
+    try {
+      const next = await api.getBatchDownloadJob(jobId)
+      if (!next) break
+      job = {
+        ...job,
+        ...next,
+        summary: next.summary || job.summary,
+      }
+    } catch {
+      break
+    }
+    if (job.status !== 'queued' && job.status !== 'running') break
+  }
+  return job
+}
+
+export async function runBatchAction(
+  action: BatchDownloadAction,
+  force = false,
+): Promise<boolean> {
+  if (batchBusy.value) return false
+  const useFilter = selectAllFiltered.value && query.tab !== 'active'
+  const activeScope = selectAllFiltered.value && query.tab === 'active'
+  let keys: string[]
+  if (useFilter || activeScope) {
+    if (selectedCount.value <= 0) return false
+    keys = activeScope
+      ? filteredActive.value
+          .filter(
+            (task) =>
+              !excludedTaskIds[task.id] &&
+              statusSupportsBatchAction(action, task.status),
+          )
+          .map((task) => task.id)
+      : []
+    if (activeScope && !keys.length) return false
+  } else {
+    const taskById = new Map(selectedTasks.value.map((task) => [task.id, task]))
+    keys = selectedTaskKeys.value.filter((key) => {
+      const task = taskById.get(key)
+      return !task || statusSupportsBatchAction(action, task.status)
+    })
+    if (!keys.length) return false
+  }
+  const startTab = query.tab
+  const startSearch = query.search.trim()
+  const startStatusFilter = query.statusFilter
+  const startSourceFilter = query.sourceFilter
+  const startSelectAll = selectAllFiltered.value
+  const startSelectionVersion = selectionVersion.value
+  const currentSession = sessionVersion
+  const contextUnchanged = () =>
+    sessionVersion === currentSession &&
+    query.tab === startTab &&
+    query.search.trim() === startSearch &&
+    query.statusFilter === startStatusFilter &&
+    query.sourceFilter === startSourceFilter &&
+    selectAllFiltered.value === startSelectAll &&
+    selectionVersion.value === startSelectionVersion
+  const selectedBefore = new Set(
+    useFilter
+      ? [
+          ...selectedTasks.value.map((task) => task.id),
+          ...(selectedTask.value && isTaskSelected(selectedTask.value.id)
+            ? [selectedTask.value.id]
+            : []),
+        ]
+      : keys,
+  )
+  batchBusy.value = true
+  error.value = ''
+  try {
+    const filter: DownloadBatchFilter = {
+      tab: startTab,
+      q: startSearch || undefined,
+      status: startStatusFilter !== 'all' ? startStatusFilter : undefined,
+      source: startSourceFilter || undefined,
+    }
+    const excluded = excludedTaskKeys.value.slice()
+    if (useFilter && excluded.length > 0) {
+      filter.excluded_task_keys = excluded
+    }
+    let result: BatchDownloadResult = useFilter
+      ? await api.batchFilteredDownloadAction(action, filter, force)
+      : await api.batchDownloadAction(action, keys, force)
+    if (currentSession !== sessionVersion) return false
+    if (
+      result.job_id &&
+      (result.status === 'queued' || result.status === 'running')
+    ) {
+      result = await waitForBatchJob(result, currentSession)
+      if (currentSession !== sessionVersion) return false
+    }
+    if (result.summary) {
+      summary.value = result.summary
+      syncSpeedHistory(result.summary)
+    }
+    const settled = result.status !== 'queued' && result.status !== 'running'
+    if (contextUnchanged()) {
+      if (useFilter || activeScope) {
+        if (settled && result.failed === 0 && result.succeeded > 0) {
+          clearSelection()
+        }
+      } else {
+        let changed = false
+        for (const item of result.results) {
+          if (
+            (item.ok || item.reason === 'not_found') &&
+            selectedTaskIds[item.key]
+          ) {
+            delete selectedTaskIds[item.key]
+            changed = true
+          }
+        }
+        if (changed) selectionVersion.value++
+      }
+      if (selectedTask.value && selectedBefore.has(selectedTask.value.id)) {
+        selectedTask.value = null
+      }
+    }
+    if (query.tab === 'active') {
+      await refresh()
+    } else {
+      await loadDone()
+    }
+    if (currentSession !== sessionVersion) return false
+    const matched = result.matched ?? keys.length
+    if (matched === 0) {
+      error.value = 'error.batch_no_match'
+      return false
+    }
+    if (result.failed > 0) {
+      error.value = result.succeeded > 0 ? 'error.batch_partial' : 'error.control'
+    }
+    if (!settled) return true
+    return result.succeeded > 0
+  } catch (err) {
+    if (currentSession !== sessionVersion) return false
+    if (!(err instanceof ApiError && err.status === 401)) {
+      error.value = errorKeyFor(err, 'error.control')
+    }
+    return false
+  } finally {
+    batchBusy.value = false
   }
 }
 
@@ -754,6 +1068,9 @@ export async function refresh(): Promise<void> {
     if (currentSession !== sessionVersion) return
     summary.value = nextSummary
     activeTasks.value = list.items
+    if (query.tab === 'active') {
+      pruneExcluded(activeTasks.value.map((task) => task.id))
+    }
   } catch (err) {
     if (currentSession !== sessionVersion) return
     if (!(err instanceof ApiError && err.status === 401)) {
@@ -807,6 +1124,15 @@ export function useDownloadStore() {
     clearingQueued,
     clearingDone,
     retryingAll,
+    batchBusy,
+    selectedTaskIds,
+    excludedTaskIds,
+    selectAllFiltered,
+    selectionVersion,
+    selectedTaskKeys,
+    selectedTasks,
+    selectedCount,
+    filteredTotal,
     connection,
     error,
     loginError,
@@ -829,6 +1155,13 @@ export function useDownloadStore() {
     cancelTask,
     clearQueued,
     clearDone,
+    clearSelection,
+    selectAllFilteredTasks,
+    isTaskSelected,
+    setTaskSelected,
+    setTasksSelected,
+    statusSupportsBatchAction,
+    runBatchAction,
     selectTask,
     loadDone,
     setTab,

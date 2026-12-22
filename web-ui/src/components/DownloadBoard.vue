@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import {
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  Ban,
   ChevronLeft,
   ChevronRight,
   CircleCheck,
@@ -10,6 +11,7 @@ import {
   Clock,
   Download,
   LoaderCircle,
+  Play,
   RefreshCw,
   RotateCw,
   Search,
@@ -31,7 +33,7 @@ import {
 } from '@/components/ui/select'
 import { t } from '../i18n'
 import { useDownloadStore } from '../stores/downloads'
-import type { TaskStatus } from '../types/download'
+import type { BatchDownloadAction, TaskStatus } from '../types/download'
 import EmptyState from './EmptyState.vue'
 import TaskDetailDrawer from './TaskDetailDrawer.vue'
 import TaskTable from './TaskTable.vue'
@@ -47,17 +49,27 @@ const {
   clearingQueued,
   clearingDone,
   retryingAll,
+  batchBusy,
+  selectAllFiltered,
+  selectionVersion,
+  selectedCount,
+  filteredTotal,
+  selectedTasks,
+  statusSupportsBatchAction,
   setTab,
   loadDone,
   refresh,
   clearQueued,
   clearDone,
   retryAllFailed,
+  runBatchAction,
+  clearSelection,
   goToPage,
 } = useDownloadStore()
 
 const refreshing = ref(false)
 const confirmClear = ref(false)
+const confirmBatch = ref<BatchDownloadAction | null>(null)
 let searchTimer: ReturnType<typeof setTimeout> | null = null
 
 const activeTotal = computed(() => summary.value?.active_count ?? 0)
@@ -93,14 +105,90 @@ const statusPills = computed<Array<{ value: 'all' | TaskStatus; label: string }>
   { value: 'skipped', label: t('status.skipped') },
 ])
 
+const batchActions = computed<
+  Array<{ action: BatchDownloadAction; label: string; destructive: boolean }>
+>(() => {
+  const actions: Array<{
+    action: BatchDownloadAction
+    label: string
+    destructive: boolean
+  }> = []
+  const add = (
+    action: BatchDownloadAction,
+    label: string,
+    destructive = false,
+  ) => {
+    if (!actions.some((item) => item.action === action)) {
+      actions.push({ action, label, destructive })
+    }
+  }
+  if (selectAllFiltered.value) {
+    const tab = query.tab
+    if (tab === 'active') {
+      add('pause', t('action.batch_pause'))
+      add('cancel', t('action.batch_cancel'), true)
+    } else if (tab === 'queued') {
+      add('pause', t('action.batch_pause'))
+      add('cancel', t('action.batch_cancel'), true)
+      add('delete', t('action.batch_delete'), true)
+    } else if (tab === 'paused') {
+      add('resume', t('action.batch_resume'))
+      add('cancel', t('action.batch_cancel'), true)
+      add('delete', t('action.batch_delete'), true)
+    } else if (tab === 'failed') {
+      add('retry', t('action.batch_retry'))
+      add('delete', t('action.batch_delete'), true)
+    } else if (tab === 'done') {
+      if (query.statusFilter === 'failed') {
+        add('retry', t('action.batch_retry'))
+      }
+      add('delete', t('action.batch_delete'), true)
+    }
+    return actions
+  }
+  const tasks = selectedTasks.value
+  if (!tasks.length) return actions
+  const allSupport = (action: BatchDownloadAction) =>
+    tasks.every((task) => statusSupportsBatchAction(action, task.status))
+  if (allSupport('pause')) {
+    add('pause', t('action.batch_pause'))
+  }
+  if (allSupport('resume')) {
+    add('resume', t('action.batch_resume'))
+  }
+  if (allSupport('retry')) {
+    add('retry', t('action.batch_retry'))
+  }
+  if (allSupport('cancel')) {
+    add('cancel', t('action.batch_cancel'), true)
+  }
+  if (allSupport('delete')) {
+    add('delete', t('action.batch_delete'), true)
+  }
+  return actions
+})
+
+const confirmBatchLabel = computed(() => {
+  if (confirmBatch.value === 'delete') {
+    return t('action.batch_delete_confirm', { count: selectedCount.value })
+  }
+  return t('action.batch_cancel_confirm', { count: selectedCount.value })
+})
+
 const loading = computed(() =>
   query.tab !== 'active' ? done.loading : refreshing.value,
 )
+
+watch(selectionVersion, () => {
+  confirmBatch.value = null
+})
 
 watch(
   () => query.search,
   () => {
     query.page = 1
+    clearSelection()
+    confirmBatch.value = null
     if (query.tab !== 'active') {
       if (searchTimer) clearTimeout(searchTimer)
       searchTimer = setTimeout(() => {
@@ -136,6 +224,7 @@ onBeforeUnmount(() => {
 
 function onTabChange(value: 'active' | 'queued' | 'paused' | 'failed' | 'done'): void {
   confirmClear.value = false
+  confirmBatch.value = null
   if (searchTimer) {
     clearTimeout(searchTimer)
     searchTimer = null
@@ -147,6 +236,8 @@ function onSourceChange(value: unknown): void {
   if (typeof value !== 'string') return
   query.sourceFilter = value === 'all' ? '' : value
   query.page = 1
+  clearSelection()
+  confirmBatch.value = null
   if (query.tab !== 'active') {
     void loadDone()
   }
@@ -156,6 +247,8 @@ function setStatusFilter(status: 'all' | TaskStatus): void {
   if (query.statusFilter === status) return
   query.statusFilter = status
   query.page = 1
+  clearSelection()
+  confirmBatch.value = null
   if (query.tab !== 'active') {
     void loadDone()
   }
@@ -178,6 +271,24 @@ async function doRefresh(): Promise<void> {
     await refresh()
   } finally {
     refreshing.value = false
+  }
+}
+
+async function triggerBatch(action: BatchDownloadAction): Promise<void> {
+  if (batchBusy.value) return
+  if (action === 'cancel' || action === 'delete') {
+    confirmBatch.value = action
+    return
+  }
+  confirmBatch.value = null
+  await runBatchAction(action)
+}
+
+async function executeBatch(action: BatchDownloadAction): Promise<void> {
+  if (batchBusy.value) return
+  const ok = await runBatchAction(action)
+  if (ok || selectedCount.value === 0) {
+    confirmBatch.value = null
   }
 }
 
@@ -466,6 +577,70 @@ async function confirmClearDone(): Promise<void> {
             </Button>
           </div>
         </div>
+      </div>
+
+      <div
+        v-if="selectedCount > 0"
+        class="flex flex-wrap items-center gap-2 rounded-lg border bg-muted/40 px-3 py-2"
+      >
+        <span class="text-xs font-medium tabular-nums text-muted-foreground">
+          <template v-if="selectAllFiltered">
+            {{ t('action.batch_selected_filtered', { count: selectedCount, total: filteredTotal }) }}
+          </template>
+          <template v-else>
+            {{ t('action.batch_selected', { count: selectedCount }) }}
+          </template>
+        </span>
+        <template v-for="item in batchActions" :key="item.action">
+          <template v-if="confirmBatch === item.action">
+            <Button
+              variant="destructive"
+              size="sm"
+              type="button"
+              :disabled="batchBusy"
+              @click="executeBatch(item.action)"
+            >
+              <LoaderCircle v-if="batchBusy" class="size-3.5 animate-spin" />
+              {{ confirmBatchLabel }}
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              type="button"
+              :disabled="batchBusy"
+              @click="confirmBatch = null"
+            >
+              {{ t('chats.cancel') }}
+            </Button>
+          </template>
+          <Button
+            v-else
+            :variant="item.destructive ? 'outline' : 'secondary'"
+            size="sm"
+            class="gap-1.5"
+            type="button"
+            :disabled="batchBusy"
+            @click="triggerBatch(item.action)"
+          >
+            <LoaderCircle v-if="batchBusy && confirmBatch === null" class="size-3.5 animate-spin" />
+            <CirclePause v-else-if="item.action === 'pause'" class="size-3.5" />
+            <Play v-else-if="item.action === 'resume'" class="size-3.5" />
+            <RotateCw v-else-if="item.action === 'retry'" class="size-3.5" />
+            <Ban v-else-if="item.action === 'cancel'" class="size-3.5" />
+            <Trash2 v-else class="size-3.5" />
+            {{ item.label }}
+          </Button>
+        </template>
+        <Button
+          variant="ghost"
+          size="sm"
+          type="button"
+          class="ml-auto"
+          :disabled="batchBusy"
+          @click="confirmBatch = null; clearSelection()"
+        >
+          {{ t('action.clear_selection') }}
+        </Button>
       </div>
 
       <div v-if="query.tab === 'done'" class="flex flex-wrap items-center gap-1.5">

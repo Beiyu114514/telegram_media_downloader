@@ -20,7 +20,7 @@ import tempfile
 import threading
 import time
 from contextlib import contextmanager
-from typing import Any, Dict, Iterable, List, Optional, Sequence
+from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 from loguru import logger
 
@@ -1957,34 +1957,18 @@ def get_live_snapshot_data(  # pylint: disable=too-many-locals
     }
 
 
-def query_tasks_page(  # pylint: disable=too-many-locals
+def _build_task_where_clause(
     statuses: Sequence[str],
     *,
     exclude_keys: Optional[Iterable[str]] = None,
     query: str = "",
     source: str = "",
-    page: int = 1,
-    page_size: int = 50,
-    sort: str = "updated_at",
-    order: str = "desc",
     hide_file_name: bool = False,
     display_status_override: Optional[str] = None,
-    limit_override: Optional[int] = None,
-    offset_override: Optional[int] = None,
-) -> Optional[dict]:
-    """Paginate tasks directly in SQLite so large tables only parse one page."""
-    if not _use_sqlite():
-        return None
-    safe_size = max(1, min(int(page_size or 50), 200))
+) -> Optional[Tuple[str, List[Any]]]:
+    """Build the shared SQLite WHERE clause used by task list and key queries."""
     if not statuses:
-        return {
-            "records": [],
-            "page": 1,
-            "page_size": safe_size,
-            "total": 0,
-            "total_pages": 1,
-        }
-    sort_expr = _SQL_SORT_EXPR.get(sort, _SQL_SORT_EXPR["updated_at"])
+        return None
     excluded = sorted({str(k) for k in (exclude_keys or ())})
 
     clauses: List[str] = []
@@ -2031,7 +2015,90 @@ def query_tasks_page(  # pylint: disable=too-many-locals
         clauses.append(f"({' OR '.join(search_fields)})")
         params.extend(search_params)
 
-    where_sql = f"WHERE {' AND '.join(clauses)}"
+    return f"WHERE {' AND '.join(clauses)}", params
+
+
+def query_task_keys(
+    statuses: Sequence[str],
+    *,
+    exclude_keys: Optional[Iterable[str]] = None,
+    query: str = "",
+    source: str = "",
+    hide_file_name: bool = False,
+    display_status_override: Optional[str] = None,
+    limit: Optional[int] = None,
+) -> Optional[List[str]]:
+    """Return every matching task key from one stable SQLite snapshot query."""
+    if not _use_sqlite():
+        return None
+    built = _build_task_where_clause(
+        statuses,
+        exclude_keys=exclude_keys,
+        query=query,
+        source=source,
+        hide_file_name=hide_file_name,
+        display_status_override=display_status_override,
+    )
+    if built is None:
+        return []
+    where_sql, params = built
+    sql = f"SELECT key FROM tasks {where_sql} ORDER BY key DESC"
+    if limit is not None:
+        sql += " LIMIT ?"
+        params.append(max(0, int(limit)))
+    try:
+        with _sqlite_db().connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+    except sqlite3.OperationalError:
+        return None
+    return [str(row["key"]) for row in rows]
+
+
+def query_tasks_page(  # pylint: disable=too-many-locals
+    statuses: Sequence[str],
+    *,
+    exclude_keys: Optional[Iterable[str]] = None,
+    query: str = "",
+    source: str = "",
+    page: int = 1,
+    page_size: int = 50,
+    sort: str = "updated_at",
+    order: str = "desc",
+    hide_file_name: bool = False,
+    display_status_override: Optional[str] = None,
+    limit_override: Optional[int] = None,
+    offset_override: Optional[int] = None,
+) -> Optional[dict]:
+    """Paginate tasks directly in SQLite so large tables only parse one page."""
+    if not _use_sqlite():
+        return None
+    safe_size = max(1, min(int(page_size or 50), 200))
+    if not statuses:
+        return {
+            "records": [],
+            "page": 1,
+            "page_size": safe_size,
+            "total": 0,
+            "total_pages": 1,
+        }
+    sort_expr = _SQL_SORT_EXPR.get(sort, _SQL_SORT_EXPR["updated_at"])
+    built = _build_task_where_clause(
+        statuses,
+        exclude_keys=exclude_keys,
+        query=query,
+        source=source,
+        hide_file_name=hide_file_name,
+        display_status_override=display_status_override,
+    )
+    if built is None:
+        return {
+            "records": [],
+            "page": 1,
+            "page_size": safe_size,
+            "total": 0,
+            "total_pages": 1,
+        }
+    where_sql, params = built
     direction = "ASC" if order == "asc" else "DESC"
 
     try:

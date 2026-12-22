@@ -13,7 +13,7 @@ import math
 import os
 import sys
 import threading
-from typing import Any, Iterable, Optional, Sequence, Tuple
+from typing import Any, Iterable, List, Optional, Sequence, Tuple
 
 from loguru import logger
 from pyrogram import errors as pyrogram_errors
@@ -551,6 +551,60 @@ def _resolve_tab_statuses(  # pylint: disable=too-many-return-statements
     return (), (), None
 
 
+def _mem_matching_tasks(
+    raw_mem: dict[Any, dict[Any, dict[str, Any]]],
+    mem_keys: set[str],
+    target_statuses: Sequence[str],
+    source_filter: str,
+    needle: str,
+    hide_file_name: bool,
+    global_paused: bool,
+    sort: str,
+    order: str,
+) -> list[dict[str, Any]]:
+    """Hydrate and filter in-memory task stats for tab queries."""
+    if not mem_keys:
+        return []
+    try:
+        stored_by_key = task_store.get_tasks_by_keys(mem_keys)
+    except Exception as exc:
+        logger.debug(f"task_store.get_tasks_by_keys unavailable: {exc}")
+        stored_by_key = {}
+    mem_merged: dict[str, dict[str, Any]] = {
+        key: _seed_dto_from_record(
+            rec, global_paused=global_paused, hide_file_name=hide_file_name
+        )
+        for key, rec in stored_by_key.items()
+    }
+    for chat_id, messages in raw_mem.items():
+        for msg_id, stat in messages.items():
+            _overlay_mem_stat(
+                mem_merged,
+                chat_id,
+                msg_id,
+                stat,
+                global_paused=global_paused,
+                hide_file_name=hide_file_name,
+            )
+    reverse = order != "asc"
+    mem_matching = [
+        dto
+        for dto in mem_merged.values()
+        if dto["status"] in target_statuses
+        and (
+            not source_filter
+            or str(dto.get("source") or "").lower() == source_filter
+        )
+        and _matches_task_query(dto, needle, hide_file_name)
+    ]
+    mem_matching.sort(
+        key=functools.cmp_to_key(
+            lambda a, b: _compare_dtos(a, b, sort, reverse)
+        )
+    )
+    return mem_matching
+
+
 def list_tab_page(  # pylint: disable=too-many-locals
     tab: str,
     *,
@@ -593,41 +647,17 @@ def list_tab_page(  # pylint: disable=too-many-locals
 
     cmp_key = functools.cmp_to_key(_cmp_dtos)
 
-    # Hydrate only the bounded in-memory keys so DB metadata stays intact.
-    mem_matching: list[dict[str, Any]] = []
-    if mem_keys:
-        try:
-            stored_by_key = task_store.get_tasks_by_keys(mem_keys)
-        except Exception as exc:
-            logger.debug(f"task_store.get_tasks_by_keys unavailable: {exc}")
-            stored_by_key = {}
-        mem_merged: dict[str, dict[str, Any]] = {
-            key: _seed_dto_from_record(
-                rec, global_paused=global_paused, hide_file_name=hide_file_name
-            )
-            for key, rec in stored_by_key.items()
-        }
-        for chat_id, messages in raw_mem.items():
-            for msg_id, stat in messages.items():
-                _overlay_mem_stat(
-                    mem_merged,
-                    chat_id,
-                    msg_id,
-                    stat,
-                    global_paused=global_paused,
-                    hide_file_name=hide_file_name,
-                )
-        mem_matching = [
-            dto
-            for dto in mem_merged.values()
-            if dto["status"] in target_statuses
-            and (
-                not source_filter
-                or str(dto.get("source") or "").lower() == source_filter
-            )
-            and _matches_task_query(dto, needle, hide_file_name)
-        ]
-        mem_matching.sort(key=cmp_key)
+    mem_matching = _mem_matching_tasks(
+        raw_mem,
+        mem_keys,
+        target_statuses,
+        source_filter,
+        needle,
+        hide_file_name,
+        global_paused,
+        sort,
+        order,
+    )
 
     mem_count = len(mem_matching)
     count_res = task_store.query_tasks_page(
@@ -760,6 +790,67 @@ def list_queued_page(
         order=order,
         hide_file_name=hide_file_name,
     )
+
+
+def list_tab_keys(
+    tab: str,
+    *,
+    query: str = "",
+    status: str = "",
+    source: str = "",
+    hide_file_name: bool = False,
+    limit: Optional[int] = None,
+) -> Optional[List[str]]:
+    """Return every matching task key for a tab from one stable snapshot.
+
+    Returns ``None`` when the SQLite path is unavailable so callers can fall
+    back to the in-memory unified task list.
+    """
+    raw_mem, global_state, _ = download_stat.get_download_snapshot()
+    global_paused = global_state is DownloadState.StopDownload
+    target_statuses, db_statuses, display_override = _resolve_tab_statuses(
+        tab, status, global_paused
+    )
+    if not target_statuses:
+        return []
+    mem_keys = {
+        f"{chat_id}:{msg_id}"
+        for chat_id, messages in raw_mem.items()
+        for msg_id in messages
+    }
+    source_filter = (source or "").strip().lower()
+    needle = (query or "").strip().lower()
+    mem_matching = _mem_matching_tasks(
+        raw_mem,
+        mem_keys,
+        target_statuses,
+        source_filter,
+        needle,
+        hide_file_name,
+        global_paused,
+        "chat_id",
+        "asc",
+    )
+    db_keys = task_store.query_task_keys(
+        db_statuses,
+        exclude_keys=mem_keys,
+        query=query,
+        source=source,
+        hide_file_name=hide_file_name,
+        display_status_override=display_override,
+        limit=limit,
+    )
+    if db_keys is None:
+        return None
+    ordered: List[str] = []
+    seen: set[str] = set()
+    for key in [str(dto["id"]) for dto in mem_matching] + list(db_keys):
+        if key not in seen:
+            seen.add(key)
+            ordered.append(key)
+    if limit is not None and len(ordered) > max(0, int(limit)):
+        ordered = ordered[: max(0, int(limit))]
+    return ordered
 
 
 def build_live_view(  # pylint: disable=too-many-locals,too-many-branches,too-many-statements
@@ -1084,6 +1175,38 @@ def cleanup_config_tasks(
                 download_stat.reset_task_stat(node_chat_id, mid)
                 download_stat.mark_task_cancelled(node_chat_id, mid)
     return len(removed_rows)
+
+
+def delete_task(task_key: str) -> Tuple[bool, str]:
+    """Delete one non-downloading task from memory, SQLite, and queue state."""
+    chat_id, message_id = _parse_task_key(task_key)
+    if chat_id is None or message_id is None:
+        return False, "invalid_task_id"
+    rec = task_store.get_task(chat_id, message_id)
+    stat = _find_mem_stat(chat_id, message_id)
+    if rec is None and stat is None:
+        return False, "not_found"
+    rec_status = str((rec or {}).get("status") or "")
+    stat_status = str((stat or {}).get("status") or "")
+    if (
+        rec_status == task_store.TASK_STATUS_DOWNLOADING
+        or stat_status == task_store.TASK_STATUS_DOWNLOADING
+        or _is_active_in_worker(chat_id, message_id)
+        or task_key in _active_worker_keys()
+    ):
+        return False, "not_deletable"
+    resume_path = str(rec.get("resume_path") or "") if rec else ""
+    if not resume_path and stat is not None:
+        resume_path = str(stat.get("resume_path") or "")
+    # Cancel and invalidate first so any racing worker exits before state removal.
+    download_stat.request_task_cancel(chat_id, message_id)
+    _invalidate_queued(chat_id, message_id)
+    if rec is not None:
+        task_store.remove_task(chat_id, message_id)
+    if resume_path:
+        resumable_download.remove_resume_part(resume_path)
+    download_stat.reset_task_stat(chat_id, message_id)
+    return True, "ok"
 
 
 def clear_queued_tasks() -> int:

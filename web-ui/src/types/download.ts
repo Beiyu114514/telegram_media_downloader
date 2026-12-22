@@ -112,3 +112,30 @@ export interface LiveSnapshot {
   summary: Summary
   tasks: Task[]
 }
+
+export type BatchDownloadAction = 'pause' | 'resume' | 'retry' | 'cancel' | 'delete'
+
+export interface BatchDownloadResultItem {
+  key: string
+  ok: boolean
+  reason: string
+}
+
+export interface DownloadBatchFilter {
+  tab: string
+  q?: string
+  status?: string
+  source?: string
+  excluded_task_keys?: string[]
+}
+
+export interface BatchDownloadResult {
+  action: BatchDownloadAction
+  succeeded: number
+  failed: number
+  matched?: number
+  results: BatchDownloadResultItem[]
+  summary: Summary
+  job_id?: string
+  status?: 'queued' | 'running' | 'done' | 'failed'
+}

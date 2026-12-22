@@ -15,7 +15,14 @@ import type {
   LogsResponse,
   TransportStatusResponse,
 } from '../types/diagnostics'
-import type { Meta, Summary, TaskListResponse } from '../types/download'
+import type {
+  BatchDownloadAction,
+  BatchDownloadResult,
+  DownloadBatchFilter,
+  Meta,
+  Summary,
+  TaskListResponse,
+} from '../types/download'
 import type {
   AdFilterPolicy,
   CronValidationResponse,
@@ -311,6 +318,34 @@ export function retryAllFailedDownloads(payload?: {
     method: 'POST',
     body: JSON.stringify(payload ?? {}),
   })
+}
+
+export function batchDownloadAction(
+  action: BatchDownloadAction,
+  taskKeys: string[],
+  force = false,
+): Promise<BatchDownloadResult> {
+  return request<BatchDownloadResult>('/api/v1/downloads/batch', {
+    method: 'POST',
+    body: JSON.stringify({ action, task_keys: taskKeys, force }),
+  })
+}
+
+export function batchFilteredDownloadAction(
+  action: BatchDownloadAction,
+  filter: DownloadBatchFilter,
+  force = false,
+): Promise<BatchDownloadResult> {
+  return request<BatchDownloadResult>('/api/v1/downloads/batch', {
+    method: 'POST',
+    body: JSON.stringify({ action, filter, force }),
+  })
+}
+
+export function getBatchDownloadJob(jobId: string): Promise<BatchDownloadResult> {
+  return request<BatchDownloadResult>(
+    `/api/v1/downloads/batch/${encodeURIComponent(jobId)}`,
+  )
 }
 
 export function clearQueuedDownloads(): Promise<{ cleared: number; summary: Summary }> {

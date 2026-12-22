@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Ban, Copy, Pause, Play, RotateCw, TriangleExclamationPoint } from '@lucide/vue'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   Table,
   TableBody,
@@ -25,11 +26,39 @@ import MediaIcon from './MediaIcon.vue'
 import ProgressBar from './ProgressBar.vue'
 import StatusBadge from './StatusBadge.vue'
 
-defineProps<{
+const props = defineProps<{
   tasks: Task[]
 }>()
 
-const { busyTaskIds, cancelTask, pauseTask, resumeTask, retryTask, selectTask } = useDownloadStore()
+const {
+  busyTaskIds,
+  selectedCount,
+  filteredTotal,
+  cancelTask,
+  pauseTask,
+  resumeTask,
+  retryTask,
+  selectTask,
+  setTaskSelected,
+  selectAllFilteredTasks,
+  clearSelection,
+  isTaskSelected,
+} = useDownloadStore()
+
+const allSelected = computed(
+  () => filteredTotal.value > 0 && selectedCount.value === filteredTotal.value,
+)
+const someSelected = computed(
+  () => selectedCount.value > 0 && !allSelected.value,
+)
+
+function togglePage(selected: boolean): void {
+  if (selected) {
+    selectAllFilteredTasks()
+  } else {
+    clearSelection()
+  }
+}
 
 const copiedId = ref<string | null>(null)
 let copiedTimer: ReturnType<typeof setTimeout> | null = null
@@ -89,7 +118,15 @@ onBeforeUnmount(() => {
       <Table class="w-full table-fixed">
         <TableHeader>
           <TableRow class="bg-muted/40 hover:bg-muted/40">
-            <TableHead class="pl-5">{{ t('table.file') }}</TableHead>
+            <TableHead class="w-[42px] pl-4">
+              <Checkbox
+                :model-value="allSelected ? true : someSelected ? 'indeterminate' : false"
+                :aria-label="t('select.all_filtered')"
+                :title="t('select.all_filtered')"
+                @update:model-value="(value) => togglePage(value === true)"
+              />
+            </TableHead>
+            <TableHead>{{ t('table.file') }}</TableHead>
             <TableHead class="w-[185px]">{{ t('table.progress') }}</TableHead>
             <TableHead class="w-[95px]">{{ t('table.speed') }}</TableHead>
             <TableHead class="w-[82px]">{{ t('table.eta') }}</TableHead>
@@ -105,7 +142,15 @@ onBeforeUnmount(() => {
             class="cursor-pointer transition-colors hover:bg-muted/40"
             @click="selectTask(task)"
           >
-            <TableCell class="max-w-0 pl-5">
+            <TableCell class="pl-4" @click.stop>
+              <Checkbox
+                :model-value="isTaskSelected(task.id)"
+                :aria-label="t('select.task')"
+                :title="t('select.task')"
+                @update:model-value="(value) => setTaskSelected(task.id, value === true)"
+              />
+            </TableCell>
+            <TableCell class="max-w-0">
               <div class="flex min-w-0 items-start gap-3">
                 <MediaIcon :file-name="task.file_name" class="mt-0.5 shrink-0" />
                 <div class="min-w-0 flex-1 overflow-hidden">
@@ -245,6 +290,14 @@ onBeforeUnmount(() => {
 
     <!-- Mobile cards -->
     <div v-else class="divide-y">
+      <div class="flex items-center gap-2 bg-muted/40 px-4 py-2 text-xs text-muted-foreground">
+        <Checkbox
+          :model-value="allSelected ? true : someSelected ? 'indeterminate' : false"
+          :aria-label="t('select.all_filtered')"
+          @update:model-value="(value) => togglePage(value === true)"
+        />
+        <span>{{ t('select.all_filtered') }}</span>
+      </div>
       <div
         v-for="task in tasks"
         :key="`m-${task.id}`"
@@ -252,6 +305,13 @@ onBeforeUnmount(() => {
         @click="selectTask(task)"
       >
         <div class="flex items-start gap-3">
+          <div class="pt-0.5" @click.stop>
+            <Checkbox
+              :model-value="isTaskSelected(task.id)"
+              :aria-label="t('select.task')"
+              @update:model-value="(value) => setTaskSelected(task.id, value === true)"
+            />
+          </div>
           <MediaIcon :file-name="task.file_name" class="mt-0.5" />
           <div class="min-w-0 flex-1">
             <div class="truncate text-sm font-medium">{{ task.file_name || '—' }}</div>

@@ -367,19 +367,15 @@ def _sort_key(value):
     return (1, str(value).lower())
 
 
-def query_tasks(
+def _select_filtered_tasks(
     tasks: List[dict],
     tab: str = "active",
     query: str = "",
     status: str = "",
     source: str = "",
-    page: int = 1,
-    page_size: int = 50,
-    sort: str = "updated_at",
-    order: str = "desc",
     hide_file_name: bool = False,
-) -> dict:
-    """Filter, sort and paginate task DTOs with None always sorted last."""
+) -> List[dict]:
+    """Apply tab, status, source and search filters to task DTOs."""
     if tab == "done":
         selected = [task for task in tasks if task["status"] in DONE_STATUSES]
     elif tab == "queued":
@@ -420,6 +416,30 @@ def query_tasks(
             or needle in str(task.get("skip_reason", "")).lower()
             or needle in str(task.get("media_group_id", "")).lower()
         ]
+    return selected
+
+
+def query_tasks(
+    tasks: List[dict],
+    tab: str = "active",
+    query: str = "",
+    status: str = "",
+    source: str = "",
+    page: int = 1,
+    page_size: int = 50,
+    sort: str = "updated_at",
+    order: str = "desc",
+    hide_file_name: bool = False,
+) -> dict:
+    """Filter, sort and paginate task DTOs with None always sorted last."""
+    selected = _select_filtered_tasks(
+        tasks,
+        tab=tab,
+        query=query,
+        status=status,
+        source=source,
+        hide_file_name=hide_file_name,
+    )
 
     if sort not in SORT_FIELDS:
         sort = "updated_at"
@@ -499,6 +519,41 @@ def list_downloads(
         order=order,
         hide_file_name=hide_file_name,
     )
+
+
+def list_filtered_download_keys(
+    tab: str = "active",
+    query: str = "",
+    status: str = "",
+    source: str = "",
+    hide_file_name: bool = False,
+    limit: Optional[int] = None,
+) -> List[str]:
+    """Return every task key matching the current tab/filter from one snapshot."""
+    if tab in ("queued", "paused", "failed", "done"):
+        keys = task_hub.list_tab_keys(
+            tab,
+            query=query,
+            status=status,
+            source=source,
+            hide_file_name=hide_file_name,
+            limit=limit,
+        )
+        if keys is not None:
+            return keys
+    statuses = (STATUS_DOWNLOADING,) if tab == "active" else None
+    selected = _select_filtered_tasks(
+        build_tasks(hide_file_name=hide_file_name, statuses=statuses),
+        tab=tab,
+        query=query,
+        status=status,
+        source=source,
+        hide_file_name=hide_file_name,
+    )
+    keys = [str(item["id"]) for item in selected]
+    if limit is not None:
+        keys = keys[: max(0, int(limit))]
+    return keys
 
 
 def build_live_snapshot(hide_file_name: bool = False, application=None) -> dict:
@@ -722,6 +777,178 @@ def start_retry_all_failed_job(
 def cancel_download_task(task_key: str) -> Tuple[bool, str]:
     """Cancel a pending, paused, or downloading task uniformly."""
     return task_hub.cancel_task(task_key)
+
+
+BATCH_ACTIONS = ("pause", "resume", "retry", "cancel", "delete")
+MAX_BATCH_KEYS = 500
+MAX_BATCH_JOBS = 64
+_batch_jobs_lock = threading.Lock()
+_batch_jobs: OrderedDict[str, dict] = OrderedDict()
+
+
+def batch_download_action(
+    action: str,
+    task_keys: Sequence[str],
+    application=None,
+    *,
+    force: bool = False,
+) -> dict:
+    """Apply one management action to many tasks, returning per-task results."""
+    if action not in BATCH_ACTIONS:
+        return {
+            "action": action,
+            "succeeded": 0,
+            "failed": 0,
+            "results": [],
+            "error": "invalid_action",
+        }
+    results = []
+    succeeded = 0
+    seen: set[str] = set()
+    for raw_key in task_keys:
+        key = str(raw_key)
+        if key in seen:
+            continue
+        seen.add(key)
+        ok = False
+        reason = "invalid_request"
+        try:
+            if action == "pause":
+                ok, reason = pause_download_task(key)
+            elif action == "cancel":
+                ok, reason = cancel_download_task(key)
+            elif action == "delete":
+                ok, reason = task_hub.delete_task(key)
+            elif action == "resume":
+                ok, reason = resume_download_task(key, application, force=force)
+            elif action == "retry":
+                ok, reason = retry_download_task(key, application, force=force)
+        except TimeoutError:
+            ok, reason = False, "timeout"
+        except RuntimeError:
+            ok, reason = False, "not_ready"
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"batch {action} failed for {key}: {exc}")
+            ok, reason = False, "internal_error"
+        if ok:
+            succeeded += 1
+            reason = "ok"
+        results.append({"key": key, "ok": bool(ok), "reason": reason})
+    return {
+        "action": action,
+        "succeeded": succeeded,
+        "failed": len(results) - succeeded,
+        "results": results,
+    }
+
+
+def get_batch_job_status(job_id: str) -> Optional[dict]:
+    """Return a snapshot of an async batch download job, if known."""
+    with _batch_jobs_lock:
+        job = _batch_jobs.get(job_id)
+        if job is None:
+            return None
+        snapshot = dict(job)
+        snapshot["results"] = list(job.get("results") or [])
+        return snapshot
+
+
+def start_batch_download_job(
+    action: str,
+    task_keys: Sequence[str],
+    application,
+    *,
+    force: bool = False,
+) -> dict:
+    """Schedule bulk resume/retry work asynchronously so HTTP never times out."""
+    import asyncio  # pylint: disable=import-outside-toplevel
+
+    if action not in ("resume", "retry"):
+        raise ValueError("async batch jobs support resume and retry only")
+    unique_keys: List[str] = []
+    seen: set[str] = set()
+    for raw_key in task_keys:
+        key = str(raw_key)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique_keys.append(key)
+
+    job_id = secrets.token_hex(6)
+    job_state = {
+        "job_id": job_id,
+        "action": action,
+        "status": "queued",
+        "matched": len(unique_keys),
+        "succeeded": 0,
+        "failed": 0,
+        "results": [],
+        "started_at": time.time(),
+        "finished_at": None,
+    }
+    with _batch_jobs_lock:
+        _batch_jobs[job_id] = job_state
+        while len(_batch_jobs) > MAX_BATCH_JOBS:
+            _batch_jobs.popitem(last=False)
+
+    async def _runner() -> None:
+        with _batch_jobs_lock:
+            if job_id in _batch_jobs:
+                _batch_jobs[job_id]["status"] = "running"
+        results: List[dict] = []
+        succeeded = 0
+        for key in unique_keys:
+            ok = False
+            reason = "invalid_request"
+            try:
+                if action == "resume":
+                    ok, reason = await task_hub.resume_task(
+                        key, application, force=force
+                    )
+                else:
+                    ok, reason = await task_hub.retry_task(
+                        key, application, force=force
+                    )
+            except TimeoutError:
+                ok, reason = False, "timeout"
+            except RuntimeError:
+                ok, reason = False, "not_ready"
+            except Exception as exc:  # pylint: disable=broad-except
+                logger.warning(f"batch {action} failed for {key}: {exc}")
+                ok, reason = False, "internal_error"
+            if ok:
+                succeeded += 1
+                reason = "ok"
+            results.append({"key": key, "ok": bool(ok), "reason": reason})
+            with _batch_jobs_lock:
+                if job_id in _batch_jobs:
+                    _batch_jobs[job_id].update(
+                        {
+                            "succeeded": succeeded,
+                            "failed": len(results) - succeeded,
+                            "results": list(results),
+                        }
+                    )
+        with _batch_jobs_lock:
+            if job_id in _batch_jobs:
+                _batch_jobs[job_id].update(
+                    {
+                        "status": "done",
+                        "succeeded": succeeded,
+                        "failed": len(results) - succeeded,
+                        "results": results,
+                        "finished_at": time.time(),
+                    }
+                )
+
+    loop = getattr(application, "loop", None)
+    if loop is not None and loop.is_running():
+        asyncio.run_coroutine_threadsafe(_runner(), loop)
+    elif loop is None:
+        asyncio.run(_runner())
+    else:
+        raise RuntimeError("application event loop is unavailable")
+    return get_batch_job_status(job_id) or job_state
 
 
 def clear_queued_downloads() -> dict:

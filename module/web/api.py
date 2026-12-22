@@ -507,6 +507,157 @@ def cancel_download(task_key: str):
     )
 
 
+@api_bp.route("/downloads/batch", methods=["POST"])
+@login_required
+@_require_mutation("configure web_login_secret to control downloads remotely")
+def batch_downloads():
+    """Apply pause/resume/retry/cancel/delete to selected download tasks."""
+    data = _json_object()
+    if data is None:
+        return _error("invalid_request", "body must be a JSON object", 400)
+    action = data.get("action")
+    if action not in service.BATCH_ACTIONS:
+        return _error(
+            "invalid_request",
+            "action must be pause, resume, retry, cancel or delete",
+            400,
+        )
+    raw_keys = data.get("task_keys")
+    raw_filter = data.get("filter")
+    hide_file_name = _hide_file_name_flag()
+    if raw_filter is not None:
+        if not isinstance(raw_filter, dict):
+            return _error("invalid_request", "filter must be an object", 400)
+        if "tab" not in raw_filter or raw_filter.get("tab") in (None, ""):
+            return _error("invalid_request", "filter.tab is required", 400)
+        filter_tab = str(raw_filter.get("tab")).strip()
+        if filter_tab not in ("active", "queued", "paused", "failed", "done", "all"):
+            return _error(
+                "invalid_request",
+                "filter.tab must be active, queued, paused, failed, done or all",
+                400,
+            )
+        filter_status = str(raw_filter.get("status") or "").strip().lower()
+        if filter_status and filter_status not in service.VALID_STATUSES:
+            return _error("invalid_request", "unsupported status filter", 400)
+        filter_query = str(raw_filter.get("q") or "")[:MAX_QUERY_LENGTH]
+        filter_source = str(raw_filter.get("source") or "").strip().lower()
+        raw_excluded = raw_filter.get("excluded_task_keys")
+        if raw_excluded is None:
+            raw_excluded = data.get("excluded_task_keys")
+        excluded_keys: set[str] = set()
+        if raw_excluded is not None:
+            if not isinstance(raw_excluded, list):
+                return _error(
+                    "invalid_request", "excluded_task_keys must be a list", 400
+                )
+            excluded_keys = {
+                str(item) for item in raw_excluded if str(item).strip()
+            }
+        resolved_keys = service.list_filtered_download_keys(
+            tab=filter_tab,
+            query=filter_query,
+            status=filter_status,
+            source=filter_source,
+            hide_file_name=hide_file_name,
+            limit=service.MAX_BATCH_KEYS + len(excluded_keys) + 1,
+        )
+        if not resolved_keys:
+            application = _application()
+            return jsonify(
+                {
+                    "action": action,
+                    "succeeded": 0,
+                    "failed": 0,
+                    "matched": 0,
+                    "results": [],
+                    "summary": service.build_summary(
+                        hide_file_name=hide_file_name,
+                        application=application,
+                    ),
+                }
+            )
+        task_keys = [key for key in resolved_keys if key not in excluded_keys]
+        if not task_keys:
+            application = _application()
+            return jsonify(
+                {
+                    "action": action,
+                    "succeeded": 0,
+                    "failed": 0,
+                    "matched": 0,
+                    "results": [],
+                    "summary": service.build_summary(
+                        hide_file_name=hide_file_name,
+                        application=application,
+                    ),
+                }
+            )
+    else:
+        if not isinstance(raw_keys, list):
+            return _error("invalid_request", "task_keys must be a list", 400)
+        task_keys = [str(item) for item in raw_keys if str(item).strip()]
+        if not task_keys:
+            return _error("invalid_request", "task_keys must not be empty", 400)
+    if len(task_keys) > service.MAX_BATCH_KEYS:
+        return _error(
+            "invalid_request",
+            f"at most {service.MAX_BATCH_KEYS} task_keys are allowed",
+            400,
+        )
+    application = _application()
+    if action in ("resume", "retry"):
+        if application is None:
+            return _error("not_ready", "application is not initialized", 503)
+        try:
+            result = service.start_batch_download_job(
+                action,
+                task_keys,
+                application,
+                force=bool(data.get("force")),
+            )
+        except RuntimeError:
+            return _error("not_ready", "application event loop is unavailable", 503)
+        result["matched"] = len(task_keys)
+        result["summary"] = service.build_summary(
+            hide_file_name=hide_file_name,
+            application=application,
+        )
+        return jsonify(result), 202
+    result = service.batch_download_action(
+        action,
+        task_keys,
+        application,
+        force=bool(data.get("force")),
+    )
+    result["matched"] = len(task_keys)
+    result["summary"] = service.build_summary(
+        hide_file_name=hide_file_name,
+        application=application,
+    )
+    return jsonify(result)
+
+
+@api_bp.route("/downloads/batch/<string:job_id>", methods=["GET"])
+@login_required
+def batch_download_job_status(job_id: str):
+    """Read the status of an async batch resume/retry job."""
+    if not read_authorized():
+        return _error(
+            "auth_required",
+            "configure web_login_secret to access remotely",
+            403,
+        )
+    job = service.get_batch_job_status(job_id)
+    if job is None:
+        return _error("not_found", "batch job not found", 404)
+    job["summary"] = service.build_summary(
+        hide_file_name=_hide_file_name_flag(),
+        application=_application(),
+    )
+    return jsonify(job)
+
+
 @api_bp.route("/downloads/clear-queued", methods=["POST"])
 @login_required
 @_require_mutation("configure web_login_secret to control downloads remotely")

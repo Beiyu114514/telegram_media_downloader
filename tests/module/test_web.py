@@ -267,6 +267,185 @@ class WebApiTestCase(unittest.TestCase):
             self.assertEqual(err_resp2.status_code, 504)
             self.assertEqual(err_resp2.get_json()["error"], "timeout")
 
+    def test_batch_download_action_validation_and_mutations(self):
+        from module import task_store
+
+        self.assertEqual(
+            self.client.post("/api/v1/downloads/batch", json={}).status_code, 400
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "fly", "task_keys": ["100:1"]},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "pause", "task_keys": []},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "pause", "task_keys": "100:1"},
+            ).status_code,
+            400,
+        )
+
+        self._progress(30, 100, message_id=21, file_name="/downloads/pause.mp4")
+        paused = self.client.post(
+            "/api/v1/downloads/batch",
+            json={"action": "pause", "task_keys": ["100:21"]},
+        )
+        self.assertEqual(paused.status_code, 200)
+        payload = paused.get_json()
+        self.assertEqual(payload["succeeded"], 1)
+        self.assertEqual(payload["failed"], 0)
+        self.assertEqual(
+            payload["results"][0], {"key": "100:21", "ok": True, "reason": "ok"}
+        )
+        self.assertEqual(payload["summary"]["paused_count"], 1)
+
+        cancelled = self.client.post(
+            "/api/v1/downloads/batch",
+            json={"action": "cancel", "task_keys": ["100:21"]},
+        )
+        self.assertEqual(cancelled.status_code, 200)
+        self.assertEqual(cancelled.get_json()["succeeded"], 1)
+
+        task_store.mark_finished(100, 22, task_store.TASK_STATUS_FAILED, error="boom")
+        deleted = self.client.post(
+            "/api/v1/downloads/batch",
+            json={"action": "delete", "task_keys": ["100:22", "100:999"]},
+        )
+        self.assertEqual(deleted.status_code, 200)
+        delete_payload = deleted.get_json()
+        self.assertEqual(delete_payload["succeeded"], 1)
+        self.assertEqual(delete_payload["failed"], 1)
+        self.assertEqual(delete_payload["summary"]["failed_count"], 0)
+
+        with mock.patch(
+            "module.web.service.task_hub.resume_task",
+            new=mock.AsyncMock(return_value=(True, "ok")),
+        ):
+            resume = self.client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "resume", "task_keys": ["100:21"]},
+            )
+        self.assertEqual(resume.status_code, 202)
+        resume_payload = resume.get_json()
+        self.assertEqual(resume_payload["status"], "done")
+        self.assertTrue(resume_payload["job_id"])
+        self.assertEqual(resume_payload["succeeded"], 1)
+        self.assertEqual(resume_payload["results"][0]["reason"], "ok")
+
+    def test_batch_download_action_with_filter_scope(self):
+        from module import task_store
+
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "pause", "filter": "active"},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "pause", "filter": {"tab": "nope"}},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "pause", "filter": {"tab": "done", "status": "nope"}},
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "pause", "filter": {"q": "x"}},
+            ).status_code,
+            400,
+        )
+
+        for idx in range(1, 5):
+            self._progress(
+                idx * 10,
+                100,
+                message_id=60 + idx,
+                file_name=f"/downloads/filter-{idx}.mp4",
+            )
+        paused = self.client.post(
+            "/api/v1/downloads/batch",
+            json={
+                "action": "pause",
+                "filter": {"tab": "active", "q": "filter-2"},
+            },
+        )
+        self.assertEqual(paused.status_code, 200)
+        payload = paused.get_json()
+        self.assertEqual(payload["matched"], 1)
+        self.assertEqual(payload["succeeded"], 1)
+        self.assertEqual(payload["summary"]["paused_count"], 1)
+        self.assertEqual(payload["summary"]["active_count"], 3)
+
+        excluded = self.client.post(
+            "/api/v1/downloads/batch",
+            json={
+                "action": "pause",
+                "filter": {
+                    "tab": "active",
+                    "q": "filter-",
+                    "excluded_task_keys": ["100:61", "100:62"],
+                },
+            },
+        )
+        self.assertEqual(excluded.status_code, 200)
+        excluded_payload = excluded.get_json()
+        self.assertEqual(excluded_payload["matched"], 2)
+        self.assertEqual(excluded_payload["succeeded"], 2)
+
+        for idx in range(1, 4):
+            task_store.mark_finished(
+                100, 70 + idx, task_store.TASK_STATUS_FAILED, error="boom"
+            )
+        empty = self.client.post(
+            "/api/v1/downloads/batch",
+            json={
+                "action": "delete",
+                "filter": {"tab": "failed", "q": "no-such-file"},
+            },
+        )
+        self.assertEqual(empty.status_code, 200)
+        self.assertEqual(empty.get_json()["matched"], 0)
+
+        deleted = self.client.post(
+            "/api/v1/downloads/batch",
+            json={"action": "delete", "filter": {"tab": "failed"}},
+        )
+        self.assertEqual(deleted.status_code, 200)
+        delete_payload = deleted.get_json()
+        self.assertEqual(delete_payload["matched"], 3)
+        self.assertEqual(delete_payload["succeeded"], 3)
+        self.assertEqual(delete_payload["summary"]["failed_count"], 0)
+
+    def test_batch_delete_rejects_active_download(self):
+        self._progress(30, 100, message_id=23, file_name="/downloads/run.mp4")
+        resp = self.client.post(
+            "/api/v1/downloads/batch",
+            json={"action": "delete", "task_keys": ["100:23"]},
+        )
+        self.assertEqual(resp.status_code, 200)
+        payload = resp.get_json()
+        self.assertEqual(payload["succeeded"], 0)
+        self.assertEqual(payload["results"][0]["reason"], "not_deletable")
+
     def test_login_flow(self):
         self.flask_app.config.update(
             LOGIN_DISABLED=False,

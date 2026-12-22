@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as api from '../api/client'
-import { activeTasks, done, query, summary } from '../stores/downloads'
+import { activeTasks, clearSelection, done, query, summary } from '../stores/downloads'
 import type { Summary, Task } from '../types/download'
 import DownloadBoard from './DownloadBoard.vue'
 
@@ -11,7 +11,10 @@ vi.mock('../api/client', async (importOriginal) => {
     ...actual,
     getDownloads: vi.fn(),
     clearQueuedDownloads: vi.fn(),
+    clearDoneDownloads: vi.fn(),
     retryAllFailedDownloads: vi.fn(),
+    batchDownloadAction: vi.fn(),
+    batchFilteredDownloadAction: vi.fn(),
   }
 })
 
@@ -83,6 +86,7 @@ describe('DownloadBoard', () => {
     done.items = []
     done.total = 0
     done.totalPages = 1
+    clearSelection()
     mockedApi.getDownloads.mockImplementation(async (params) => {
       if (params.tab === 'queued') {
         return {
@@ -126,6 +130,21 @@ describe('DownloadBoard', () => {
       errors: [],
       summary: { ...mockSummary, failed_count: 0 },
     })
+    mockedApi.batchDownloadAction.mockImplementation(async (action, keys) => ({
+      action,
+      succeeded: keys.length,
+      failed: 0,
+      results: keys.map((key) => ({ key, ok: true, reason: 'ok' })),
+      summary: { ...mockSummary },
+    }))
+    mockedApi.batchFilteredDownloadAction.mockImplementation(async (action) => ({
+      action,
+      succeeded: 1,
+      failed: 0,
+      matched: 1,
+      results: [],
+      summary: { ...mockSummary },
+    }))
   })
 
   it('shows non-overlapping active, queued, paused, failed, and done counts and switches tabs', async () => {
@@ -241,5 +260,83 @@ describe('DownloadBoard', () => {
     expect(summary.value?.queued_count).toBe(0)
     expect(done.items).toHaveLength(0)
     expect(done.total).toBe(0)
+  })
+
+  it('selects rows and runs batch pause on active tasks', async () => {
+    const wrapper = mount(DownloadBoard)
+    const checkbox = wrapper.find('[role="checkbox"][aria-label="Select task"]')
+    expect(checkbox.exists()).toBe(true)
+    await checkbox.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('1 selected')
+    const pauseBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Pause selected'))
+    expect(pauseBtn).toBeTruthy()
+    await pauseBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mockedApi.batchDownloadAction).toHaveBeenCalledWith('pause', ['100:1'], false)
+  })
+
+  it('confirms before batch deleting failed tasks', async () => {
+    const wrapper = mount(DownloadBoard)
+    const failedTab = wrapper.findAll('[role="group"] button')[3]
+    await failedTab.trigger('click')
+    await flushPromises()
+
+    const checkbox = wrapper.find('[role="checkbox"][aria-label="Select task"]')
+    await checkbox.trigger('click')
+    await flushPromises()
+
+    const deleteBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Delete selected'))
+    expect(deleteBtn).toBeTruthy()
+    await deleteBtn!.trigger('click')
+    await flushPromises()
+    expect(mockedApi.batchDownloadAction).not.toHaveBeenCalled()
+
+    const confirmBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Confirm delete 1'))
+    expect(confirmBtn).toBeTruthy()
+    await confirmBtn!.trigger('click')
+    await flushPromises()
+    expect(mockedApi.batchDownloadAction).toHaveBeenCalledWith('delete', ['100:3'], false)
+  })
+
+  it('selects all tasks under the current filter across pages', async () => {
+    const wrapper = mount(DownloadBoard)
+    const queuedTab = wrapper.findAll('[role="group"] button')[1]
+    await queuedTab.trigger('click')
+    await flushPromises()
+
+    const selectAll = wrapper.find(
+      '[role="checkbox"][aria-label="Select all filtered results"]',
+    )
+    expect(selectAll.exists()).toBe(true)
+    await selectAll.trigger('click')
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('5000 of 5000 filtered selected')
+    const pauseBtn = wrapper
+      .findAll('button')
+      .find((b) => b.text().includes('Pause selected'))
+    expect(pauseBtn).toBeTruthy()
+    await pauseBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mockedApi.batchFilteredDownloadAction).toHaveBeenCalledWith(
+      'pause',
+      {
+        tab: 'queued',
+        q: undefined,
+        status: undefined,
+        source: undefined,
+      },
+      false,
+    )
   })
 })
