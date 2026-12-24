@@ -4,7 +4,9 @@ import type { Summary, Task } from '../types/download'
 import {
   activeTasks,
   activeTotalPages,
+  bootstrap,
   cancelTask,
+  clearSelection,
   done,
   goToPage,
   loadDone,
@@ -14,7 +16,11 @@ import {
   resumeTask,
   retryAllFailed,
   retryTask,
+  selectedCount,
   selectedTask,
+  selectedTaskKeys,
+  setTaskSelected,
+  stopLive,
   summary,
   toggleControl,
 } from './downloads'
@@ -23,6 +29,8 @@ vi.mock('../api/client', async () => {
   const actual = await vi.importActual<typeof import('../api/client')>('../api/client')
   return {
     ...actual,
+    getMeta: vi.fn(),
+    getSummary: vi.fn(),
     getDownloads: vi.fn(),
     pauseDownload: vi.fn(),
     resumeDownload: vi.fn(),
@@ -224,5 +232,110 @@ describe('downloads store', () => {
     mockedApi.cancelDownload.mockResolvedValue({ ...baseSummary, queued_count: 0, skipped_count: 1 })
     expect(await cancelTask('10:100')).toBe(true)
     expect(done.items).toHaveLength(0)
+  })
+
+  it('prevents duplicate polling chains on SSE flapping and prunes stale selectedTaskIds', async () => {
+    class FakeEventSource {
+      static readonly CONNECTING = 0
+      static readonly OPEN = 1
+      static readonly CLOSED = 2
+      static instances: FakeEventSource[] = []
+      readyState = FakeEventSource.OPEN
+      private listeners = new Map<string, Array<(e: Event) => void>>()
+      constructor() {
+        FakeEventSource.instances.push(this)
+      }
+      addEventListener(type: string, fn: (e: Event) => void): void {
+        const list = this.listeners.get(type) ?? []
+        list.push(fn)
+        this.listeners.set(type, list)
+      }
+      close(): void {
+        this.readyState = FakeEventSource.CLOSED
+      }
+      emit(type: string, data?: unknown): void {
+        const ev =
+          data !== undefined
+            ? new MessageEvent(type, { data: JSON.stringify(data) })
+            : new Event(type)
+        for (const fn of this.listeners.get(type) ?? []) fn(ev)
+      }
+    }
+
+    vi.useFakeTimers()
+    vi.stubGlobal('EventSource', FakeEventSource)
+    try {
+      clearSelection()
+      query.tab = 'active'
+      mockedApi.getMeta.mockResolvedValue({
+        version: '3.2.0',
+        auth_required: false,
+        authenticated: true,
+      })
+
+      const pendingResolvers: Array<(val: Summary) => void> = []
+      const abortedSignals: boolean[] = []
+      mockedApi.getSummary.mockImplementation((opts?: { signal?: AbortSignal }) => {
+        if (opts?.signal) {
+          opts.signal.addEventListener('abort', () => abortedSignals.push(true))
+        }
+        return new Promise<Summary>((resolve) => {
+          pendingResolvers.push(resolve)
+        })
+      })
+      mockedApi.getDownloads.mockResolvedValue({
+        items: [{ ...sampleTask, id: '10:1' }],
+        page: 1,
+        page_size: 50,
+        total: 1,
+        total_pages: 1,
+      })
+
+      const bootPromise = bootstrap()
+      await Promise.resolve()
+      await Promise.resolve()
+      // Resolve initial enterApp getSummary
+      pendingResolvers.shift()?.({ ...baseSummary })
+      await bootPromise
+
+      const es = FakeEventSource.instances[0]!
+      // Select two active tasks, then receive snapshot with only '10:2'
+      setTaskSelected('10:1', true)
+      setTaskSelected('10:2', true)
+      expect(selectedCount.value).toBe(2)
+      es.emit('snapshot', {
+        summary: { ...baseSummary },
+        tasks: [{ ...sampleTask, id: '10:2', message_id: 2 }],
+      })
+      expect(selectedTaskKeys.value).toEqual(['10:2'])
+      expect(selectedCount.value).toBe(1)
+
+      // Flap SSE while first polling tick is in flight: error -> open -> error
+      const callsBeforeFlap = mockedApi.getSummary.mock.calls.length
+      es.emit('error') // starts poll #1
+      await Promise.resolve()
+      const poll1Resolve = pendingResolvers.shift()!
+      es.emit('open') // stops poll #1 and aborts its AbortController
+      es.emit('error') // starts poll #2
+      await Promise.resolve()
+      const poll2Resolve = pendingResolvers.shift()!
+
+      expect(abortedSignals.length).toBeGreaterThanOrEqual(1)
+      // Resolve BOTH poll #1 (stale) and poll #2 (current)
+      poll1Resolve({ ...baseSummary })
+      poll2Resolve({ ...baseSummary })
+      await Promise.resolve()
+      await Promise.resolve()
+
+      // Advance 2000ms: ONLY ONE polling chain should fire (not 2!)
+      const callsBeforeTick = mockedApi.getSummary.mock.calls.length
+      expect(callsBeforeTick - callsBeforeFlap).toBe(2)
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(mockedApi.getSummary.mock.calls.length - callsBeforeTick).toBe(1)
+    } finally {
+      stopLive()
+      vi.useRealTimers()
+      vi.unstubAllGlobals()
+    }
   })
 })

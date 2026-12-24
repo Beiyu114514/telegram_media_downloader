@@ -10,7 +10,7 @@ import re
 import tempfile
 import threading
 from asyncio import subprocess
-from typing import Callable, Optional
+from typing import Any, Callable, Optional
 from zipfile import ZIP_DEFLATED, ZipFile
 
 from loguru import logger
@@ -137,25 +137,58 @@ class CloudDrive:
             drive_config.aligo = Aligo()
 
     @staticmethod
+    async def _terminate_process(proc: Optional[Any]) -> None:
+        """Terminate and reap a still-running rclone child process safely."""
+        if proc is None or proc.returncode is not None:
+            return
+        try:
+            proc.terminate()
+        except ProcessLookupError:
+            return
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                return
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=2.0)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+                await asyncio.wait_for(proc.wait(), timeout=2.0)
+            except Exception:
+                pass
+        except BaseException:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            raise
+
+    @staticmethod
     async def rclone_mkdir(drive_config: CloudDriveConfig, remote_dir: str) -> bool:
         """Create remote directory with rclone without shell interpolation."""
         target = remote_dir if remote_dir.endswith("/") else f"{remote_dir}/"
-        proc = await asyncio.create_subprocess_exec(
-            drive_config.rclone_path,
-            "mkdir",
-            "--",
-            target,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-        )
-        stdout, _ = await proc.communicate()
-        if proc.returncode != 0:
-            detail = (stdout or b"").decode(errors="replace").strip()
-            logger.error(
-                f"rclone mkdir {target} failed (rc={proc.returncode}): {detail}"
+        proc: Optional[Any] = None
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                drive_config.rclone_path,
+                "mkdir",
+                "--",
+                target,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
             )
-            return False
-        return True
+            stdout, _ = await proc.communicate()
+            if proc.returncode != 0:
+                detail = (stdout or b"").decode(errors="replace").strip()
+                logger.error(
+                    f"rclone mkdir {target} failed (rc={proc.returncode}): {detail}"
+                )
+                return False
+            return True
+        finally:
+            await CloudDrive._terminate_process(proc)
 
     @staticmethod
     def aligo_mkdir(drive_config: CloudDriveConfig, remote_dir: str) -> Optional[str]:
@@ -227,6 +260,7 @@ class CloudDrive:
     ) -> bool:
         """Use Rclone to upload a file without invoking a shell."""
         zip_file_path: str = ""
+        proc: Optional[Any] = None
         try:
             remote_dir = _build_remote_dir(
                 drive_config.remote_dir, save_path, local_file_path
@@ -309,8 +343,11 @@ class CloudDrive:
             logger.error(f"{e.__class__} {e}")
             return False
         finally:
-            if zip_file_path:
-                _safe_remove(zip_file_path)
+            try:
+                await CloudDrive._terminate_process(proc)
+            finally:
+                if zip_file_path:
+                    _safe_remove(zip_file_path)
 
     @staticmethod
     def aligo_upload_file(

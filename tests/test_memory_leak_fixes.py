@@ -760,6 +760,570 @@ class MemoryLeakFixesTestCase(unittest.TestCase):
         )
         self.assertEqual(all_ids, expected_all)
 
+    # 11. Outer chat-ID LRU caps on caption/entity/ad caches + cleanup on chat delete
+    def test_11_per_chat_outer_caches_lru_bounded_and_cleared_on_chat_delete(self):
+        from module import ad_filter
+        from module import app as app_module
+
+        app = Application("", "")
+        app.album_ad_cache = ad_filter.AlbumDecisionCache(max_per_chat=10, max_chats=3)
+        decision = ad_filter.AdDecision(matched=True, action="skip", score=5)
+        with mock.patch.object(app_module, "_MAX_CAPTION_CHATS", 3):
+            for cid in range(1, 7):
+                app.set_caption_name(cid, "g1", f"cap-{cid}")
+                app.set_caption_entities(cid, "g1", [f"ent-{cid}"])
+                app.album_ad_cache.set(cid, "g1", decision)
+            self.assertEqual(len(app.caption_name_dict), 3)
+            self.assertEqual(len(app.caption_entities_dict), 3)
+            self.assertEqual(len(app.album_ad_cache._cache), 3)
+            self.assertNotIn(1, app.caption_name_dict)
+            self.assertIn(6, app.caption_name_dict)
+
+            # Removing a configured chat purges its cache entries
+            app.config = {"chat": [{"chat_id": 6, "last_read_message_id": 0}]}
+            app.app_data = {"chat": [{"chat_id": 6, "ids_to_retry": []}]}
+            cfg6 = ChatDownloadConfig()
+            cfg6.chat_id = 6
+            app.chat_download_config = {6: cfg6}
+            with mock.patch.object(app, "_persist_chat_config_locked"):
+                app.remove_chat_config_with_reindex(6)
+            self.assertNotIn(6, app.caption_name_dict)
+            self.assertNotIn(6, app.caption_entities_dict)
+            self.assertIsNone(app.album_ad_cache.get(6, "g1"))
+
+    # 12. rclone subprocess termination on CancelledError and callback error
+    def test_12_cloud_drive_rclone_subprocess_terminated_on_cancel_and_error(self):
+        from module.cloud_drive import CloudDrive, CloudDriveConfig
+
+        cfg = CloudDriveConfig()
+        cfg.rclone_path = "rclone"
+        cfg.remote_dir = "remote:bucket"
+        cfg.dir_cache["remote:bucket/"] = True
+
+        class _FakeProc:
+            def __init__(self, lines=()):
+                self.returncode = None
+                self.terminated = False
+                self.killed = False
+                self.waited = False
+                self._lines = list(lines)
+
+            @property
+            def stdout(self):
+                async def _gen():
+                    for line in self._lines:
+                        yield line
+
+                return _gen()
+
+            async def communicate(self):
+                await asyncio.sleep(60)
+                return b"", b""
+
+            def terminate(self):
+                self.terminated = True
+
+            def kill(self):
+                self.killed = True
+
+            async def wait(self):
+                self.waited = True
+                self.returncode = -15
+                return -15
+
+        # (a) rclone_mkdir cancelled mid-communicate terminates and reaps proc
+        mkdir_proc = _FakeProc()
+
+        async def _run_mkdir_cancel():
+            with mock.patch(
+                "asyncio.create_subprocess_exec",
+                new=mock.AsyncMock(return_value=mkdir_proc),
+            ):
+                task = asyncio.create_task(CloudDrive.rclone_mkdir(cfg, "remote:dir"))
+                await asyncio.sleep(0.02)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+
+        asyncio.run(_run_mkdir_cancel())
+        self.assertTrue(mkdir_proc.terminated)
+        self.assertTrue(mkdir_proc.waited)
+
+        # (b) rclone_upload_file callback raising mid-stream terminates proc
+        upload_proc = _FakeProc([b"Transferred: 1 MiB / 2 MiB, 50%, 1 MiB/s, ETA 1s\n"])
+
+        def _bad_cb(*_args):
+            raise RuntimeError("callback failure")
+
+        async def _run_upload_cb_err():
+            with mock.patch(
+                "asyncio.create_subprocess_exec",
+                new=mock.AsyncMock(return_value=upload_proc),
+            ):
+                ok = await CloudDrive.rclone_upload_file(
+                    cfg,
+                    self.tmp.name,
+                    os.path.join(self.tmp.name, "a.bin"),
+                    progress_callback=_bad_cb,
+                )
+                self.assertFalse(ok)
+
+        asyncio.run(_run_upload_cb_err())
+        self.assertTrue(upload_proc.terminated)
+        self.assertTrue(upload_proc.waited)
+
+    # 13. Resumable download cancellation releases disk reservation & closes raw_fd
+    def test_13_resumable_download_releases_reservation_and_closes_raw_fd(self):
+        from module import disk_reservations, resumable_download
+
+        target = os.path.join(self.tmp.name, "sample.bin")
+        part_path = resumable_download.resume_part_path(target)
+        media = SimpleNamespace(file_id="dummy", file_size=2 * 1024 * 1024)
+
+        # (a) Cancelled while reserve() is running on an executor thread releases reservation
+        import threading
+
+        entered_reserve = threading.Event()
+        allow_reserve_finish = threading.Event()
+        real_reserve = disk_reservations.global_disk_reservations.reserve
+
+        def _slow_reserve(*args, **kwargs):
+            entered_reserve.set()
+            allow_reserve_finish.wait(timeout=2.0)
+            return real_reserve(*args, **kwargs)
+
+        async def _run_cancel_during_reserve():
+            with mock.patch.object(
+                disk_reservations.global_disk_reservations,
+                "reserve",
+                side_effect=_slow_reserve,
+            ):
+                task = asyncio.create_task(
+                    resumable_download.download_media_resumable(
+                        mock.Mock(), media, target, expected_size=2 * 1024 * 1024
+                    )
+                )
+                while not entered_reserve.is_set():
+                    await asyncio.sleep(0.01)
+                task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await task
+                # Let the worker thread finish reserve() AFTER coroutine cancellation
+                allow_reserve_finish.set()
+                await asyncio.sleep(0.05)
+
+        asyncio.run(_run_cancel_during_reserve())
+        self.assertNotIn(part_path, disk_reservations.global_disk_reservations._entries)
+
+        # (b) Cancellation during fast_gen.aclose() still closes raw_fd
+        opened_fds: list[int] = []
+        closed_fds: list[int] = []
+        real_open = os.open
+        real_close = os.close
+
+        def _track_open(path, flags, mode=0o777):
+            fd = real_open(path, flags, mode)
+            opened_fds.append(fd)
+            return fd
+
+        def _track_close(fd):
+            closed_fds.append(fd)
+            return real_close(fd)
+
+        class _CancelCloseGen:
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self):
+                raise StopAsyncIteration
+
+            async def aclose(self):
+                raise asyncio.CancelledError()
+
+        async def _run_fd_cancel():
+            with mock.patch.object(
+                resumable_download.FileId, "decode", return_value=mock.Mock()
+            ), mock.patch.object(
+                fast_download,
+                "iter_file_chunks_unordered",
+                return_value=_CancelCloseGen(),
+            ), mock.patch.object(
+                resumable_download.os, "open", side_effect=_track_open
+            ), mock.patch.object(
+                resumable_download.os, "close", side_effect=_track_close
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await resumable_download.download_media_resumable(
+                        mock.Mock(),
+                        media,
+                        target,
+                        expected_size=2 * 1024 * 1024,
+                        use_fast_pool=True,
+                    )
+
+        asyncio.run(_run_fd_cancel())
+        self.assertEqual(len(opened_fds), 1)
+        self.assertIn(opened_fds[0], closed_fds)
+        self.assertNotIn(part_path, disk_reservations.global_disk_reservations._entries)
+
+    # 14. DM origin_download_sources cleanup & weakref cycle breaking
+    def test_14_dm_intake_releases_origin_sources_and_breaks_cycles(self):
+        # (a) download_task pops _origin_download_sources[msg_id] in finally
+        n = TaskNode(chat_id=1401, task_id=1)
+        m = _make_media_msg(15, chat_id=1401)
+        setattr(n, "_origin_download_sources", {15: (mock.Mock(), m)})
+
+        async def _run_dl():
+            with mock.patch(
+                "media_downloader.download_media",
+                new=mock.AsyncMock(return_value=(DownloadStatus.SuccessDownload, None)),
+            ), mock.patch(
+                "media_downloader._run_post_download_upload", new=mock.AsyncMock()
+            ):
+                await media_downloader.download_task(mock.Mock(), m, n)
+
+        asyncio.run(_run_dl())
+        self.assertNotIn(15, getattr(n, "_origin_download_sources"))
+
+        # (b) DMIntakeManager clears origin sources on finish & breaks cycles on eviction
+        mgr = dm_intake.DMIntakeManager()
+        bot_inst = SimpleNamespace(
+            bot=SimpleNamespace(edit_message_text=mock.AsyncMock()),
+            remove_task_node=mock.Mock(),
+        )
+        node = TaskNode(chat_id=1402, task_id=2)
+        node.download_status[21] = DownloadStatus.SuccessDownload
+        setattr(node, "_origin_download_sources", {21: (mock.Mock(), m)})
+        weak_node = weakref.ref(node)
+        tok = mgr._register_group_card(bot_inst, 42, 99, node, [21], "Album")
+        asyncio.run(node.album_card_callback(force=True))
+        self.assertIsNone(getattr(node, "_origin_download_sources"))
+        # Expire group and trigger pruning -> callback cleared, node collectible
+        mgr._groups[tok]["finished_at"] = time.monotonic() - 9999.0
+        with mgr._lock:
+            mgr._prune_groups_locked()
+        self.assertNotIn(tok, mgr._groups)
+        self.assertIsNone(node.album_card_callback)
+        del node
+        gc.collect()
+        self.assertIsNone(weak_node())
+
+    # 15. Web auth _active_sessions capped, old session revoked on re-login, O(1) load_user
+    def test_15_web_auth_sessions_bounded_and_revoked_on_relogin(self):
+        from module.web import auth as web_auth
+
+        web_auth.revoke_all_sessions()
+        with mock.patch.object(web_auth, "MAX_ACTIVE_SESSIONS", 5):
+            issued = [web_auth.create_session_user().get_id() for _ in range(10)]
+            with web_auth._session_lock:  # pylint: disable=protected-access
+                self.assertEqual(len(web_auth._active_sessions), 5)
+                self.assertNotIn(issued[0], web_auth._active_sessions)
+                self.assertIn(issued[-1], web_auth._active_sessions)
+
+        # Re-login via /api/v1/auth/login revokes previous session
+        web_auth.revoke_all_sessions()
+        app = Application("config.yaml", "data.yaml", "test")
+        app.web_login_secret = "s3cret"
+        app.web_host = "127.0.0.1"
+        flask_app = get_flask_app()
+        flask_app.config["TESTING"] = True
+        flask_app.config["LOGIN_DISABLED"] = False
+        flask_app.config[web_auth.AUTH_REQUIRED_KEY] = True
+        flask_app.config[web_auth.LOGIN_SECRET_KEY] = "s3cret"
+        flask_app.config["TMD_APPLICATION"] = app
+        client = flask_app.test_client()
+        headers = {"X-Requested-With": "XMLHttpRequest"}
+        r1 = client.post(
+            "/api/v1/auth/login", json={"password": "s3cret"}, headers=headers
+        )
+        self.assertEqual(r1.status_code, 200)
+        with web_auth._session_lock:  # pylint: disable=protected-access
+            first_sid = next(iter(web_auth._active_sessions))
+        r2 = client.post(
+            "/api/v1/auth/login", json={"password": "s3cret"}, headers=headers
+        )
+        self.assertEqual(r2.status_code, 200)
+        with web_auth._session_lock:  # pylint: disable=protected-access
+            self.assertEqual(len(web_auth._active_sessions), 1)
+            self.assertNotIn(first_sid, web_auth._active_sessions)
+        web_auth.revoke_all_sessions()
+
+    # 16. Web service retry/batch jobs TTL, error cap, concurrency cap, no zombies, excluded cap
+    def test_16_web_service_jobs_ttl_caps_and_excluded_limit(self):
+        from module.web import service as web_service
+
+        with web_service._retry_jobs_lock:  # pylint: disable=protected-access
+            web_service._retry_jobs.clear()
+        with web_service._batch_jobs_lock:  # pylint: disable=protected-access
+            web_service._batch_jobs.clear()
+
+        # Unavailable loop raises BEFORE inserting zombie entry
+        stopped_loop = SimpleNamespace(is_running=lambda: False)
+        bad_app = SimpleNamespace(loop=stopped_loop)
+        with self.assertRaises(RuntimeError):
+            web_service.start_retry_all_failed_job(bad_app)
+        with self.assertRaises(RuntimeError):
+            web_service.start_batch_download_job("retry", ["1:1"], bad_app)
+        with web_service._retry_jobs_lock:  # pylint: disable=protected-access
+            self.assertEqual(len(web_service._retry_jobs), 0)
+        with web_service._batch_jobs_lock:  # pylint: disable=protected-access
+            self.assertEqual(len(web_service._batch_jobs), 0)
+
+        # Retry job caps stored errors and tracks truncation
+        big_errors = [{"key": f"1:{i}", "reason": "fail"} for i in range(50)]
+        with mock.patch.object(
+            web_service, "MAX_RETRY_JOB_ERRORS", 10
+        ), mock.patch.object(
+            task_hub,
+            "retry_all_failed",
+            new=mock.AsyncMock(
+                return_value={"retried": 0, "failed": 50, "errors": big_errors}
+            ),
+        ):
+            job = web_service.start_retry_all_failed_job(SimpleNamespace(loop=None))
+        self.assertEqual(len(job["errors"]), 10)
+        self.assertEqual(job["errors_truncated"], 40)
+
+        # TTL prunes expired finished jobs
+        with web_service._retry_jobs_lock:  # pylint: disable=protected-access
+            web_service._retry_jobs[job["job_id"]]["finished_at"] = (
+                time.time() - web_service.JOB_RESULT_TTL_SECONDS - 10.0
+            )
+        self.assertIsNone(web_service.get_retry_job_status(job["job_id"]))
+
+        # Concurrency cap raises TooManyJobsError -> API returns 429; excluded cap returns 400
+        app = Application("config.yaml", "data.yaml", "test")
+        app.web_login_secret = ""
+        app.web_host = "127.0.0.1"
+        app.loop = SimpleNamespace(is_running=lambda: True)
+        flask_app = get_flask_app()
+        flask_app.config["TESTING"] = True
+        flask_app.config["LOGIN_DISABLED"] = True
+        flask_app.config["TMD_AUTH_REQUIRED"] = False
+        flask_app.config["TMD_APPLICATION"] = app
+        client = flask_app.test_client()
+        headers = {"X-Requested-With": "XMLHttpRequest"}
+
+        with mock.patch.object(web_service, "MAX_EXCLUDED_BATCH_KEYS", 3):
+            resp_excl = client.post(
+                "/api/v1/downloads/batch",
+                json={
+                    "action": "delete",
+                    "filter": {
+                        "tab": "failed",
+                        "excluded_task_keys": ["1:1", "1:2", "1:3", "1:4"],
+                    },
+                },
+                headers=headers,
+            )
+            self.assertEqual(resp_excl.status_code, 400)
+
+        with web_service._batch_jobs_lock:  # pylint: disable=protected-access
+            for idx in range(web_service.MAX_CONCURRENT_BATCH_JOBS):
+                web_service._batch_jobs[f"active-{idx}"] = {
+                    "job_id": f"active-{idx}",
+                    "status": "running",
+                    "finished_at": None,
+                }
+        try:
+            resp_busy = client.post(
+                "/api/v1/downloads/batch",
+                json={"action": "retry", "task_keys": ["1:1"]},
+                headers=headers,
+            )
+            self.assertEqual(resp_busy.status_code, 429)
+            self.assertEqual(resp_busy.get_json()["error"], "too_many_jobs")
+        finally:
+            with web_service._batch_jobs_lock:  # pylint: disable=protected-access
+                web_service._batch_jobs.clear()
+
+    # 17. POST /api/v1/jobs enforces MAX_CONCURRENT_SYNC_JOBS
+    def test_17_web_sync_api_enforces_max_concurrent_sync_jobs(self):
+        app = Application("config.yaml", "data.yaml", "test")
+        app.web_login_secret = ""
+        app.web_host = "127.0.0.1"
+        app.telegram_client = mock.Mock()
+        app.add_download_task_fn = mock.AsyncMock(return_value=True)
+        app.loop = SimpleNamespace(is_running=lambda: True)
+        flask_app = get_flask_app()
+        flask_app.config["TESTING"] = True
+        flask_app.config["LOGIN_DISABLED"] = True
+        flask_app.config["TMD_AUTH_REQUIRED"] = False
+        flask_app.config["TMD_APPLICATION"] = app
+        client = flask_app.test_client()
+        headers = {"X-Requested-With": "XMLHttpRequest"}
+
+        with mock.patch.object(sync_engine, "MAX_CONCURRENT_SYNC_JOBS", 1):
+            self.assertTrue(sync_engine.try_reserve_job_slot("slot-1"))
+            try:
+                resp_full = client.post(
+                    "/api/v1/jobs",
+                    json={"chat_id": "-1001", "kind": "download"},
+                    headers=headers,
+                )
+                self.assertEqual(resp_full.status_code, 429)
+                self.assertEqual(resp_full.get_json()["error"], "too_many_jobs")
+            finally:
+                sync_engine.release_job_slot("slot-1")
+
+    # 18. FastTCP.close, ResilientSession._stop_transport, and _DCSessionPool accounting
+    def test_18_fast_transport_close_session_cleanup_and_pool_in_flight(self):
+        from module import fast_transport
+
+        # (a) FastTCP.close clears reader/writer even if super().close() fails
+        tcp = fast_transport.FastTCP(ipv6=False, proxy=None)
+        tcp.reader = mock.Mock()
+        tcp.writer = mock.Mock()
+        with mock.patch.object(
+            fast_transport.TCP, "close", new=mock.AsyncMock(side_effect=OSError("boom"))
+        ):
+            with self.assertRaises(OSError):
+                asyncio.run(tcp.close())
+        self.assertIsNone(tcp.reader)
+        self.assertIsNone(tcp.writer)
+
+        # (b) ResilientSession._stop_transport clears pending_acks, connection, and cancels update tasks
+        async def _run_session_stop():
+            sess = fast_download.ResilientSession.__new__(
+                fast_download.ResilientSession
+            )
+            sess.client = None
+            sess.is_media = True
+            sess.is_started = asyncio.Event()
+            sess.is_started.set()
+            sess.stored_msg_ids = [1, 2]
+            sess._stored_msg_ids_set = {1, 2}
+            sess.pending_acks = {10, 11}
+            sess.ping_task_event = asyncio.Event()
+            sess.ping_task = None
+            sess.recv_task = None
+            sess._ack_task = None
+            sess._dispatch_task = None
+            sess.results = {}
+            sess.connection = SimpleNamespace(close=mock.AsyncMock())
+            stuck_update = asyncio.create_task(asyncio.sleep(60))
+            sess._update_tasks = {stuck_update}
+
+            await sess._stop_transport()
+            self.assertEqual(sess.pending_acks, set())
+            self.assertIsNone(sess.connection)
+            self.assertTrue(stuck_update.cancelled())
+            self.assertEqual(sess._update_tasks, set())
+
+        asyncio.run(_run_session_stop())
+
+        # (c) _DCSessionPool.release decrements in_flight synchronously even if _retire_slot cancels
+        async def _run_pool_release():
+            class _Cli:
+                media_sessions = {}
+
+            cli = _Cli()
+            pool = fast_download._DCSessionPool(cli, 2, 4)
+            fake_sess = SimpleNamespace(stop=mock.AsyncMock(), _closing=False)
+            slot = fast_download._SessionSlot(fake_sess, is_primary=False)
+            slot.in_flight = 1
+            slot.retiring = True
+            pool._slots.append(slot)
+            with mock.patch.object(
+                pool,
+                "_retire_slot",
+                new=mock.AsyncMock(side_effect=asyncio.CancelledError),
+            ):
+                with self.assertRaises(asyncio.CancelledError):
+                    await pool.release(slot)
+            self.assertEqual(slot.in_flight, 0)
+
+        asyncio.run(_run_pool_release())
+
+    # 19. Bot & scheduler track background tasks and /pull avoids closing over status_msg
+    def test_19_bot_and_scheduler_track_background_tasks_and_pull_closure(self):
+        from module import bot_sync
+        from module import scheduler as scheduler_module
+
+        # (a) DownloadBot.spawn_background_task tracks & stop_download_bot cancels
+        bot = bot_module.DownloadBot()
+        orig_bot = bot_module._bot
+
+        async def _run_bot_bg():
+            bot_module._bot = bot
+            bot.app = SimpleNamespace(loop=asyncio.get_running_loop())
+            bg = bot.spawn_background_task(asyncio.sleep(60))
+            self.assertIn(bg, bot._bg_tasks)
+            await bot_module.stop_download_bot()
+            await asyncio.sleep(0)
+            self.assertTrue(bg.cancelled())
+            self.assertEqual(bot._bg_tasks, set())
+
+        try:
+            asyncio.run(_run_bot_bg())
+        finally:
+            bot_module._bot = orig_bot
+
+        # (b) SubscriptionScheduler.spawn_subscription tracks & stop() cancels
+        async def _run_sched_bg():
+            sched = scheduler_module.SubscriptionScheduler(
+                mock.Mock(), mock.Mock(), mock.AsyncMock()
+            )
+            with mock.patch.object(
+                sched, "run_subscription", side_effect=lambda _sid: asyncio.sleep(60)
+            ):
+                t = sched.spawn_subscription("sub-1")
+                self.assertIn(t, sched._active_tasks)
+                await sched.stop()
+                self.assertTrue(t.cancelled())
+                self.assertEqual(sched._active_tasks, set())
+
+        asyncio.run(_run_sched_bg())
+
+        # (c) handle_pull_command does not close over full status_msg object
+        class _StatusMsg:
+            def __init__(self, msg_id: int):
+                self.id = msg_id
+
+        async def _run_pull_closure():
+            status_obj = _StatusMsg(777)
+            weak_status = weakref.ref(status_obj)
+            captured_coro = []
+            fake_bot = SimpleNamespace(
+                client=mock.Mock(),
+                app=SimpleNamespace(
+                    loop=asyncio.get_running_loop(),
+                    dedup_enabled=False,
+                    ad_filter={},
+                    filter_advertisement_list=[],
+                ),
+                add_download_task=mock.AsyncMock(return_value=True),
+                spawn_background_task=lambda coro: captured_coro.append(coro),
+            )
+            fake_cli = SimpleNamespace(
+                send_message=mock.AsyncMock(return_value=status_obj),
+                edit_message_text=mock.AsyncMock(),
+            )
+            cmd_msg = SimpleNamespace(text="/pull https://t.me/demo")
+            with mock.patch.object(
+                bot_sync,
+                "parse_link",
+                new=mock.AsyncMock(return_value=(-1001, None, 0)),
+            ), mock.patch.object(
+                bot_sync,
+                "resolve_chat",
+                new=mock.AsyncMock(
+                    return_value=SimpleNamespace(
+                        id=-1001, title="Demo", has_protected_content=False
+                    )
+                ),
+            ):
+                await bot_sync.handle_pull_command(fake_bot, fake_cli, cmd_msg, 42)
+            del status_obj
+            fake_cli.send_message.return_value = None
+            fake_cli.send_message.reset_mock()
+            gc.collect()
+            self.assertEqual(len(captured_coro), 1)
+            self.assertIsNone(weak_status())
+            captured_coro[0].close()
+
+        asyncio.run(_run_pull_closure())
+
 
 if __name__ == "__main__":
     unittest.main()

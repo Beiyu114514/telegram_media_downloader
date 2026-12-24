@@ -90,6 +90,8 @@ export const done = reactive<DoneState>({
 
 let stream: StreamHandle | null = null
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+let pollController: AbortController | null = null
+let pollGeneration = 0
 let pollingActive = false
 let lastDoneSignature = ''
 let sessionVersion = 0
@@ -230,6 +232,32 @@ export function statusSupportsBatchAction(
   }
 }
 
+function pruneSelected(validIds: Iterable<string>): void {
+  if (selectAllFiltered.value) return
+  const valid = new Set(validIds)
+  let changed = false
+  for (const key of Object.keys(selectedTaskIds)) {
+    if (!valid.has(key)) {
+      delete selectedTaskIds[key]
+      changed = true
+    }
+  }
+  if (changed) selectionVersion.value++
+}
+
+function dropTaskSelection(taskId: string): void {
+  let changed = false
+  if (selectedTaskIds[taskId]) {
+    delete selectedTaskIds[taskId]
+    changed = true
+  }
+  if (excludedTaskIds[taskId]) {
+    delete excludedTaskIds[taskId]
+    changed = true
+  }
+  if (changed) selectionVersion.value++
+}
+
 function pruneExcluded(validIds: Iterable<string>): void {
   if (!selectAllFiltered.value) return
   const valid = new Set(validIds)
@@ -279,6 +307,11 @@ function syncSelectedTask(): void {
 
 function stopPolling(): void {
   pollingActive = false
+  pollGeneration++
+  if (pollController) {
+    pollController.abort()
+    pollController = null
+  }
   if (pollTimer !== null) {
     clearTimeout(pollTimer)
     pollTimer = null
@@ -289,32 +322,66 @@ function startPolling(): void {
   if (pollingActive) return
   pollingActive = true
   const currentSession = sessionVersion
+  const currentGeneration = ++pollGeneration
 
   const scheduleNext = () => {
-    if (!pollingActive || currentSession !== sessionVersion) return
-    pollTimer = setTimeout(() => void tick(), 2000)
+    if (
+      !pollingActive ||
+      currentGeneration !== pollGeneration ||
+      currentSession !== sessionVersion
+    ) {
+      return
+    }
+    if (pollTimer !== null) {
+      clearTimeout(pollTimer)
+      pollTimer = null
+    }
+    pollTimer = setTimeout(() => {
+      pollTimer = null
+      void tick()
+    }, 2000)
   }
 
   const tick = async () => {
-    if (!pollingActive || currentSession !== sessionVersion) return
+    if (
+      !pollingActive ||
+      currentGeneration !== pollGeneration ||
+      currentSession !== sessionVersion
+    ) {
+      return
+    }
+    if (pollController) {
+      pollController.abort()
+    }
+    const controller = new AbortController()
+    pollController = controller
     try {
       const [nextSummary, list] = await Promise.all([
-        api.getSummary(),
+        api.getSummary({ signal: controller.signal }),
         api.getDownloads({
           tab: 'active',
           page: 1,
           page_size: 50,
           sort: 'updated_at',
           order: 'desc',
+          signal: controller.signal,
         }),
       ])
-      if (!pollingActive || currentSession !== sessionVersion) return
+      if (
+        !pollingActive ||
+        currentGeneration !== pollGeneration ||
+        currentSession !== sessionVersion
+      ) {
+        return
+      }
       summary.value = nextSummary
       activeTasks.value = list.items
       syncSpeedHistory(nextSummary)
       syncSelectedTask()
       if (query.tab === 'active') {
-        pruneExcluded(activeTasks.value.map((task) => task.id))
+        const activeIds = activeTasks.value.map((task) => task.id)
+        pruneExcluded(activeIds)
+        pruneSelected(activeIds)
       }
       if (connection.value !== 'connected') {
         connection.value = 'polling'
@@ -331,7 +398,12 @@ function startPolling(): void {
       lastDoneSignature = sig
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) return
+      if (controller.signal.aborted) return
       // Keep polling; the next tick may recover.
+    } finally {
+      if (pollController === controller) {
+        pollController = null
+      }
     }
     scheduleNext()
   }
@@ -347,7 +419,9 @@ function handleSnapshot(snapshot: LiveSnapshot): void {
   syncSpeedHistory(snapshot.summary)
   syncSelectedTask()
   if (query.tab === 'active') {
-    pruneExcluded(activeTasks.value.map((task) => task.id))
+    const activeIds = activeTasks.value.map((task) => task.id)
+    pruneExcluded(activeIds)
+    pruneSelected(activeIds)
   }
   connection.value = 'connected'
 
@@ -372,6 +446,7 @@ function startLive(): void {
   connection.value = 'connecting'
   stream = createEventStream({
     onSnapshot: handleSnapshot,
+    onUnauthorized: () => api.triggerUnauthorized(),
     onStatus: (status) => {
       if (status === 'connected') {
         connection.value = 'connected'
@@ -664,6 +739,7 @@ export async function pauseTask(taskId: string): Promise<boolean> {
     summary.value = nextSummary
     syncSpeedHistory(nextSummary)
     activeTasks.value = activeTasks.value.filter((item) => item.id !== taskId)
+    dropTaskSelection(taskId)
     if (query.tab === 'queued') {
       done.items = done.items.filter((item) => item.id !== taskId)
     }
@@ -699,6 +775,7 @@ export async function resumeTask(taskId: string, force = false): Promise<boolean
     if (currentSession !== sessionVersion) return false
     summary.value = nextSummary
     syncSpeedHistory(nextSummary)
+    dropTaskSelection(taskId)
     if (query.tab === 'paused') {
       done.items = done.items.filter((item) => item.id !== taskId)
     }
@@ -728,6 +805,7 @@ export async function retryTask(taskId: string, force = false): Promise<boolean>
     if (currentSession !== sessionVersion) return false
     summary.value = nextSummary
     syncSpeedHistory(nextSummary)
+    dropTaskSelection(taskId)
     if (query.tab !== 'active') void loadDone()
     return true
   } catch (err) {
@@ -779,6 +857,7 @@ export async function cancelTask(taskId: string): Promise<boolean> {
     summary.value = nextSummary
     syncSpeedHistory(nextSummary)
     activeTasks.value = activeTasks.value.filter((item) => item.id !== taskId)
+    dropTaskSelection(taskId)
     if (query.tab === 'queued') {
       done.items = done.items.filter((item) => item.id !== taskId)
     }

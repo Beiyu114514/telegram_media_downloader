@@ -459,9 +459,15 @@ class DMIntakeManager:
         if not callable(base_cb):
             return False
 
+        new_node_ref = weakref.ref(new_node)
+        group_node_ref = weakref.ref(group_node)
+
         async def _mirrored_refresh(force: bool = False) -> None:
-            if mid in new_node.download_status:
-                group_node.download_status[mid] = new_node.download_status[mid]
+            cur_new = new_node_ref()
+            cur_group = group_node_ref()
+            if cur_new is not None and cur_group is not None:
+                if mid in cur_new.download_status:
+                    cur_group.download_status[mid] = cur_new.download_status[mid]
             await base_cb(force=force)
 
         new_node.reply_message_id = group_node.reply_message_id
@@ -495,6 +501,21 @@ class DMIntakeManager:
                 return False
         return True
 
+    @staticmethod
+    def _release_group_resources(
+        group: Optional[dict[str, Any]], *, clear_callback: bool = False
+    ) -> None:
+        """Drop retained origin Message graphs and optional callback cycle on a group."""
+        if not isinstance(group, dict):
+            return
+        node = group.get("node")
+        if node is None:
+            return
+        if getattr(node, "_origin_download_sources", None) is not None:
+            setattr(node, "_origin_download_sources", None)
+        if clear_callback:
+            node.album_card_callback = None
+
     def _prune_groups_locked(self) -> None:
         """Evict expired finished groups and enforce ``MAX_GROUPS`` LRU cap."""
         now = time.monotonic()
@@ -507,7 +528,9 @@ class DMIntakeManager:
             ):
                 expired.append(tok)
         for tok in expired:
-            self._groups.pop(tok, None)
+            self._release_group_resources(
+                self._groups.pop(tok, None), clear_callback=True
+            )
 
         while len(self._groups) > MAX_GROUPS:
             evict_tok: Optional[str] = None
@@ -516,9 +539,12 @@ class DMIntakeManager:
                     evict_tok = tok
                     break
             if evict_tok is None:
-                self._groups.popitem(last=False)
+                _, evicted = self._groups.popitem(last=False)
+                self._release_group_resources(evicted, clear_callback=True)
             else:
-                self._groups.pop(evict_tok, None)
+                self._release_group_resources(
+                    self._groups.pop(evict_tok, None), clear_callback=True
+                )
 
     def _register_group_card(
         self,
@@ -553,7 +579,12 @@ class DMIntakeManager:
             self._groups.move_to_end(group_token)
             self._prune_groups_locked()
 
+        node_ref = weakref.ref(node)
+
         async def _refresh_card(force: bool = False) -> None:
+            cur_node = node_ref()
+            if cur_node is None:
+                return
             now = time.monotonic()
             if not force and now - float(group_state["last_edit"]) < 1.0:
                 return
@@ -561,9 +592,10 @@ class DMIntakeManager:
             if self._is_group_finished(group_state):
                 if group_state["finished_at"] is None:
                     group_state["finished_at"] = now
+                self._release_group_resources(group_state, clear_callback=False)
                 remove_node_fn = getattr(bot_inst, "remove_task_node", None)
-                if callable(remove_node_fn) and getattr(node, "task_id", None):
-                    remove_node_fn(node.task_id)
+                if callable(remove_node_fn) and getattr(cur_node, "task_id", None):
+                    remove_node_fn(cur_node.task_id)
             else:
                 group_state["finished_at"] = None
             with self._lock:
@@ -572,7 +604,7 @@ class DMIntakeManager:
                 self._prune_groups_locked()
             card_text, card_kb = _render_album_card(
                 title,
-                node,
+                cur_node,
                 msg_ids,
                 skipped_dups=skipped_dups,
                 ad_notice=ad_notice,
@@ -1029,6 +1061,7 @@ class DMIntakeManager:
                 await task_hub.resume_task(f"{node.chat_id}:{mid}", bot_inst.app)
         elif action == "cancel":
             node.stop_transmission()
+            self._release_group_resources(group, clear_callback=False)
             for mid in msg_ids:
                 task_hub.cancel_task(f"{node.chat_id}:{mid}")
             remove_node_fn = getattr(bot_inst, "remove_task_node", None)

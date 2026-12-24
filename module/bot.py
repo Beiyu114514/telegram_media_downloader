@@ -192,6 +192,36 @@ class DownloadBot:
         self.download_filter: str = ""
         self.task_id: int = 0
         self.reply_task = None
+        self._bg_tasks: set[asyncio.Task] = set()
+
+    def spawn_background_task(
+        self, coro: Any, *, loop: Optional[asyncio.AbstractEventLoop] = None
+    ) -> Any:
+        """Schedule a tracked background task that is discarded on completion."""
+        target_loop = loop or getattr(self.app, "loop", None)
+        if target_loop is None:
+            target_loop = asyncio.get_running_loop()
+        task = target_loop.create_task(coro)
+        tasks_set = getattr(self, "_bg_tasks", None)
+        if not isinstance(tasks_set, set):
+            tasks_set = set()
+            self._bg_tasks = tasks_set
+        if hasattr(task, "add_done_callback"):
+            tasks_set.add(task)
+
+            def _on_bg_done(done_task: Any) -> None:
+                tasks_set.discard(done_task)
+                try:
+                    if hasattr(done_task, "cancelled") and done_task.cancelled():
+                        return
+                    exc = done_task.exception()
+                except (asyncio.CancelledError, AttributeError):
+                    return
+                if exc is not None:
+                    logger.warning(f"Bot background task failed: {exc}")
+
+            task.add_done_callback(_on_bg_done)
+        return task
 
     def _get_state_lock(self) -> threading.RLock:
         """Return the bot state lock, creating it lazily for legacy/cloned instances."""
@@ -721,6 +751,15 @@ async def stop_download_bot():
     bot_sync.dm_intake.cancel_pending()
     if _bot.reply_task:
         _bot.reply_task.cancel()
+    bg_tasks = getattr(_bot, "_bg_tasks", None)
+    if isinstance(bg_tasks, set):
+        for bg_task in list(bg_tasks):
+            try:
+                if not bg_task.done():
+                    bg_task.cancel()
+            except Exception:
+                pass
+        bg_tasks.clear()
     _bot.stop_task("all")
     with _bot._get_state_lock():  # pylint: disable=protected-access
         _bot.task_node.clear()
@@ -1195,8 +1234,14 @@ async def _start_range_download(
         task = _bot.app.loop.create_task(
             _bot.download_chat_task(_bot.client, chat_download_config, node)
         )
+        bg_tasks = getattr(_bot, "_bg_tasks", None)
+        if not isinstance(bg_tasks, set):
+            bg_tasks = set()
+            # pylint: disable=protected-access
+            _bot._bg_tasks = bg_tasks
 
         def _on_download_done(fut):
+            bg_tasks.discard(fut)
             if hasattr(fut, "cancelled") and fut.cancelled():
                 node.stop_transmission()
                 _bot.remove_task_node(node.task_id)
@@ -1215,6 +1260,7 @@ async def _start_range_download(
                 _bot.remove_task_node(node.task_id)
 
         if hasattr(task, "add_done_callback"):
+            bg_tasks.add(task)
             task.add_done_callback(_on_download_done)
     except Exception as e:
         await client.send_message(

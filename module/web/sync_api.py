@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import time
 from typing import Any, Callable, cast
 
 from flask import Blueprint, current_app, jsonify, request
@@ -413,26 +414,41 @@ def jobs_collection():
     if errs or spec is None:
         return _error("invalid_request", "invalid job specification", 400, errs)
 
-    job = sync_engine.create_job(spec)
-    fut = asyncio.run_coroutine_threadsafe(
-        sync_engine.execute_sync_job(
-            client,
-            application,
-            job["id"],
-            spec,
-            add_download_fn=add_fn,
-            forward_fn=forward_fn,
-            wait_for_downloads=True,
-        ),
-        loop,
-    )
-    fut.add_done_callback(
-        lambda f: (
-            logger.warning(f"Sync job {job['id']} failed: {f.exception()}")
-            if not f.cancelled() and f.exception() is not None
-            else None
+    slot_token = f"pending:{id(spec)}:{time.monotonic_ns()}"
+    if not sync_engine.try_reserve_job_slot(slot_token):
+        return _error(
+            "too_many_jobs",
+            (
+                f"at most {sync_engine.MAX_CONCURRENT_SYNC_JOBS} "
+                "concurrent sync jobs are allowed"
+            ),
+            429,
         )
-    )
+
+    try:
+        job = sync_engine.create_job(spec)
+        fut = asyncio.run_coroutine_threadsafe(
+            sync_engine.execute_sync_job(
+                client,
+                application,
+                job["id"],
+                spec,
+                add_download_fn=add_fn,
+                forward_fn=forward_fn,
+                wait_for_downloads=True,
+            ),
+            loop,
+        )
+    except BaseException:
+        sync_engine.release_job_slot(slot_token)
+        raise
+
+    def _on_job_done(done_fut):
+        sync_engine.release_job_slot(slot_token)
+        if not done_fut.cancelled() and done_fut.exception() is not None:
+            logger.warning(f"Sync job {job['id']} failed: {done_fut.exception()}")
+
+    fut.add_done_callback(_on_job_done)
     return jsonify({"item": job}), 201
 
 

@@ -64,6 +64,10 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
   unauthorizedHandler = handler
 }
 
+export function triggerUnauthorized(): void {
+  unauthorizedHandler?.()
+}
+
 interface ErrorPayload {
   code: string
   message: string
@@ -184,8 +188,8 @@ export function logout(): Promise<{ authenticated: boolean }> {
   })
 }
 
-export function getSummary(): Promise<Summary> {
-  return request<Summary>('/api/v1/summary')
+export function getSummary(options?: { signal?: AbortSignal }): Promise<Summary> {
+  return request<Summary>('/api/v1/summary', { signal: options?.signal })
 }
 
 export function getDownloads(params: DownloadQuery): Promise<TaskListResponse> {

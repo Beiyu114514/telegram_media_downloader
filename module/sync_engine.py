@@ -46,9 +46,12 @@ JOB_TYPES = ("history_pull", "subscription_tick", "listen_forward")
 ACTIVE_JOB_STATUSES = ("queued", "running", "paused")
 TERMINAL_JOB_STATUSES = ("completed", "partial", "failed", "cancelled")
 
+MAX_CONCURRENT_SYNC_JOBS = 8
+
 _runtime_lock = threading.RLock()
 _active_nodes: dict[str, TaskNode] = {}
 _active_tasks: dict[str, asyncio.Task] = {}
+_reserved_job_slots: set[str] = set()
 _filter_lock = threading.Lock()
 _shared_filter = Filter()
 
@@ -448,9 +451,34 @@ def delete_job(job_id: str) -> bool:
         return bool(cur.rowcount)
 
 
+def active_job_count() -> int:
+    """Return the number of active or reserved concurrent sync jobs."""
+    with _runtime_lock:
+        return len(set(_active_nodes.keys()) | _reserved_job_slots)
+
+
+def try_reserve_job_slot(slot_key: str) -> bool:
+    """Atomically reserve one sync-job concurrency slot, or return False if full."""
+    with _runtime_lock:
+        if (
+            len(set(_active_nodes.keys()) | _reserved_job_slots)
+            >= MAX_CONCURRENT_SYNC_JOBS
+        ):
+            return False
+        _reserved_job_slots.add(slot_key)
+        return True
+
+
+def release_job_slot(slot_key: str) -> None:
+    """Release a previously reserved sync-job slot."""
+    with _runtime_lock:
+        _reserved_job_slots.discard(slot_key)
+
+
 def register_job_runtime(job_id: str, node: TaskNode, task: Optional[asyncio.Task]):
     """Track an active job's TaskNode and asyncio Task for control calls."""
     with _runtime_lock:
+        _reserved_job_slots.discard(job_id)
         _active_nodes[job_id] = node
         if task is not None:
             _active_tasks[job_id] = task
@@ -459,6 +487,7 @@ def register_job_runtime(job_id: str, node: TaskNode, task: Optional[asyncio.Tas
 def unregister_job_runtime(job_id: str) -> None:
     """Remove runtime tracking handles after a job terminates."""
     with _runtime_lock:
+        _reserved_job_slots.discard(job_id)
         _active_nodes.pop(job_id, None)
         _active_tasks.pop(job_id, None)
 

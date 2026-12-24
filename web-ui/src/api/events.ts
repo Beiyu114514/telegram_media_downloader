@@ -6,6 +6,7 @@ export type StreamStatus = 'connecting' | 'connected' | 'reconnecting' | 'closed
 export interface StreamHandlers {
   onSnapshot: (snapshot: LiveSnapshot) => void
   onStatus: (status: StreamStatus) => void
+  onUnauthorized?: () => void
 }
 
 export interface StreamHandle {
@@ -65,6 +66,16 @@ export function createEventStream(handlers: StreamHandlers): StreamHandle {
       }
     })
 
+    current.addEventListener('unauthorized', () => {
+      if (closed || source !== current) return
+      closed = true
+      clearReconnect()
+      current.close()
+      source = null
+      handlers.onStatus('closed')
+      handlers.onUnauthorized?.()
+    })
+
     current.addEventListener('error', () => {
       if (closed || source !== current) return
       handlers.onStatus('reconnecting')
@@ -97,6 +108,7 @@ export interface LogStreamOptions {
   query?: string
   onBatch: (batch: LogsResponse) => void
   onStatus: (status: StreamStatus) => void
+  onUnauthorized?: () => void
 }
 
 function isValidLogsBatch(value: unknown): value is LogsResponse {
@@ -164,6 +176,16 @@ export function createLogStream(options: LogStreamOptions): StreamHandle {
       }
     })
 
+    current.addEventListener('unauthorized', () => {
+      if (closed || source !== current) return
+      closed = true
+      clearReconnect()
+      current.close()
+      source = null
+      options.onStatus('closed')
+      options.onUnauthorized?.()
+    })
+
     current.addEventListener('error', () => {
       if (closed || source !== current) return
       // Close explicitly; otherwise the browser keeps retrying a 401/429
@@ -171,7 +193,8 @@ export function createLogStream(options: LogStreamOptions): StreamHandle {
       current.close()
       source = null
       consecutiveFailures += 1
-      if (!openedOnce && consecutiveFailures >= 5) {
+      const maxFailures = openedOnce ? 10 : 5
+      if (consecutiveFailures >= maxFailures) {
         closed = true
         options.onStatus('closed')
         return

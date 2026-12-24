@@ -747,6 +747,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         self._min_evicted_msg_id: int = 0
         self._dispatch_task: Optional[asyncio.Task[Any]] = None
         self._ack_task: Optional[asyncio.Task[Any]] = None
+        self._update_tasks: set[asyncio.Task[Any]] = set()
 
     @property
     def client(self) -> Any:
@@ -897,6 +898,33 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         loop = getattr(self, "loop", None) or asyncio.get_running_loop()
         self._restart_task = loop.create_task(self.restart())
 
+    async def _cancel_update_tasks(self, current: Optional[asyncio.Task[Any]]) -> None:
+        """Cancel and await any tracked handle_updates tasks on transport teardown."""
+        update_tasks = getattr(self, "_update_tasks", None)
+        if not isinstance(update_tasks, set) or not update_tasks:
+            return
+        pending_updates = [t for t in list(update_tasks) if t is not current]
+        update_tasks.clear()
+        for utask in pending_updates:
+            if not utask.done():
+                utask.cancel()
+        if pending_updates:
+            await asyncio.gather(*pending_updates, return_exceptions=True)
+
+    def _spawn_update_task(self, body: Any) -> None:
+        """Schedule a tracked client.handle_updates task cleaned up on stop."""
+        if self.client is None:
+            return
+        loop = getattr(self, "loop", None) or asyncio.get_running_loop()
+        utask = loop.create_task(self.client.handle_updates(body))
+        update_tasks = getattr(self, "_update_tasks", None)
+        if not isinstance(update_tasks, set):
+            update_tasks = set()
+            self._update_tasks = update_tasks
+        update_tasks.add(utask)
+        utask.add_done_callback(update_tasks.discard)
+        self._consume_future_exception(utask)
+
     async def _stop_transport(self) -> None:
         """Tear down ping/recv tasks and close the underlying connection."""
         is_started = getattr(self, "is_started", None)
@@ -908,6 +936,9 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         stored_set = getattr(self, "_stored_msg_ids_set", None)
         if stored_set is not None:
             stored_set.clear()
+        pending_acks = getattr(self, "pending_acks", None)
+        if pending_acks is not None:
+            pending_acks.clear()
         self._min_evicted_msg_id = 0
         ping_event = getattr(self, "ping_task_event", None)
         if ping_event is not None:
@@ -934,6 +965,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             ping_event.clear()
 
         connection = getattr(self, "connection", None)
+        self.connection = None
         if connection is not None:
             try:
                 await connection.close()
@@ -953,6 +985,8 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             if not dispatch_task.done():
                 dispatch_task.cancel()
             await asyncio.gather(dispatch_task, return_exceptions=True)
+
+        await self._cancel_update_tasks(current)
 
         if not self.is_media and callable(
             getattr(self.client, "disconnect_handler", None)
@@ -1372,9 +1406,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             elif isinstance(msg.body, raw.types.Pong):
                 msg_id = msg.body.msg_id
             else:
-                if self.client is not None:
-                    loop = getattr(self, "loop", None) or asyncio.get_running_loop()
-                    loop.create_task(self.client.handle_updates(msg.body))
+                self._spawn_update_task(msg.body)
 
             if msg_id in self.results:
                 self.results[msg_id].value = getattr(msg.body, "result", msg.body)
@@ -1453,13 +1485,15 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
     async def recv_worker(self) -> None:
         _session_log.info("NetworkTask started")
         loop = getattr(self, "loop", None) or asyncio.get_running_loop()
-        dispatch_queue: asyncio.Queue[Optional[asyncio.Future[Any]]] = asyncio.Queue()
+        dispatch_queue: asyncio.Queue[Optional[asyncio.Future[Any]]] = asyncio.Queue(
+            maxsize=64
+        )
         dispatch_task = loop.create_task(self._packet_dispatch_worker(dispatch_queue))
         self._dispatch_task = dispatch_task
 
         async def _finish_dispatch(*, drain: bool) -> None:
             if drain:
-                dispatch_queue.put_nowait(None)
+                await dispatch_queue.put(None)
                 if not dispatch_task.done():
                     await asyncio.gather(dispatch_task, return_exceptions=True)
             else:
@@ -1521,7 +1555,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 if getattr(self, "_closing", False):
                     break
 
-                dispatch_queue.put_nowait(self._decrypt_packet(packet))
+                await dispatch_queue.put(self._decrypt_packet(packet))
         finally:
             await _finish_dispatch(drain=False)
 
@@ -1884,13 +1918,18 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
         while True:
             need_primary = False
             spawn_args: Optional[tuple[bytes, bool, int, int]] = None
+            closing_to_retire: list[_SessionSlot] = []
 
             async with self._lock:
-                self._slots = [
-                    slot
-                    for slot in self._slots
-                    if not slot.dead and not getattr(slot.session, "_closing", False)
-                ]
+                kept_slots: list[_SessionSlot] = []
+                for slot in self._slots:
+                    if slot.dead:
+                        continue
+                    if getattr(slot.session, "_closing", False):
+                        closing_to_retire.append(slot)
+                        continue
+                    kept_slots.append(slot)
+                self._slots = kept_slots
                 best = self._pick_slot_locked()
                 if best is None:
                     need_primary = True
@@ -1908,7 +1947,14 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
                     )
                 else:
                     best.in_flight += 1
+                    for stale_slot in closing_to_retire:
+                        task = asyncio.create_task(self._retire_slot(stale_slot))
+                        self._closing_tasks.add(task)
+                        task.add_done_callback(self._closing_tasks.discard)
                     return best
+
+            for stale_slot in closing_to_retire:
+                await self._retire_slot(stale_slot)
 
             if need_primary:
                 base_session = await self._ensure_primary_session_unlocked()
@@ -2044,17 +2090,14 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
 
     async def release(self, slot: _SessionSlot) -> None:
         """Release an in-flight RPC reference back to the slot."""
-        retire = False
-        async with self._lock:
-            slot.in_flight = max(0, slot.in_flight - 1)
-            retire = slot.retiring and slot.in_flight == 0 and not slot.dead
+        slot.in_flight = max(0, slot.in_flight - 1)
+        retire = slot.retiring and slot.in_flight == 0 and not slot.dead
         if retire:
             await self._retire_slot(slot)
 
     async def invalidate(self, slot: _SessionSlot) -> None:
         """Mark a failed session dead, suppress restarts, and recycle it."""
-        async with self._lock:
-            slot.in_flight = max(0, slot.in_flight - 1)
+        slot.in_flight = max(0, slot.in_flight - 1)
         await self._retire_slot(slot)
 
     async def invalidate_auth(self, failed_slot: Optional[_SessionSlot] = None) -> None:

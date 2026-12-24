@@ -194,6 +194,8 @@ def login():
         return _error("invalid_password", "password is incorrect", 401)
 
     _clear_login_failures(remote_ip)
+    if current_user.is_authenticated:
+        revoke_session(current_user.get_id())
     session.clear()
     login_user(create_session_user())
     return jsonify({"authenticated": True})
@@ -462,6 +464,8 @@ def retry_failed_downloads():
             message_ids=message_ids,
             force=bool(body.get("force")),
         )
+    except service.TooManyJobsError as exc:
+        return _error("too_many_jobs", str(exc), 429)
     except RuntimeError:
         return _error("not_ready", "application event loop is unavailable", 503)
     except Exception as exc:  # pylint: disable=broad-except
@@ -551,6 +555,15 @@ def batch_downloads():  # pylint: disable=too-many-return-statements
                 return _error(
                     "invalid_request", "excluded_task_keys must be a list", 400
                 )
+            if len(raw_excluded) > service.MAX_EXCLUDED_BATCH_KEYS:
+                return _error(
+                    "invalid_request",
+                    (
+                        f"at most {service.MAX_EXCLUDED_BATCH_KEYS} "
+                        "excluded_task_keys are allowed"
+                    ),
+                    400,
+                )
             excluded_keys = {str(item) for item in raw_excluded if str(item).strip()}
         resolved_keys = service.list_filtered_download_keys(
             tab=filter_tab,
@@ -614,6 +627,8 @@ def batch_downloads():  # pylint: disable=too-many-return-statements
                 application,
                 force=bool(data.get("force")),
             )
+        except service.TooManyJobsError as exc:
+            return _error("too_many_jobs", str(exc), 429)
         except RuntimeError:
             return _error("not_ready", "application event loop is unavailable", 503)
         result["matched"] = len(task_keys)

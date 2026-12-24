@@ -436,12 +436,26 @@ async def download_media_resumable(
 
     res_id = part_path
     remaining_needed = max(0, expected_size - bytes_written)
-    reservation = await loop.run_in_executor(
-        None,
-        lambda: disk_reservations.global_disk_reservations.reserve(
+    reserve_cancelled = threading.Event()
+
+    def _reserve_with_cancel_guard() -> disk_reservations.ReservationResult:
+        if reserve_cancelled.is_set():
+            return disk_reservations.ReservationResult(
+                False, 0, 0, remaining_needed, None
+            )
+        res = disk_reservations.global_disk_reservations.reserve(
             res_id, directory or ".", remaining_needed
-        ),
-    )
+        )
+        if res.ok and reserve_cancelled.is_set():
+            disk_reservations.global_disk_reservations.release(res_id)
+        return res
+
+    try:
+        reservation = await loop.run_in_executor(None, _reserve_with_cancel_guard)
+    except BaseException:
+        reserve_cancelled.set()
+        disk_reservations.global_disk_reservations.release(res_id)
+        raise
     if not reservation.ok:
         return ResumeOutcome(
             status=ResumableDownloadResult.NO_SPACE,
@@ -869,6 +883,24 @@ async def download_media_resumable(
             await _persist_bitmap()
             flags = os.O_RDWR | os.O_CREAT | getattr(os, "O_BINARY", 0)
             raw_fd = await loop.run_in_executor(None, os.open, part_path, flags, 0o644)
+            fd_closed = False
+
+            async def _close_raw_fd() -> None:
+                nonlocal fd_closed
+                if fd_closed:
+                    return
+                try:
+                    await loop.run_in_executor(None, os.close, raw_fd)
+                    fd_closed = True
+                except BaseException:
+                    if not fd_closed:
+                        try:
+                            os.close(raw_fd)
+                        except OSError:
+                            pass
+                        fd_closed = True
+                    raise
+
             fast_gen = fast_download.iter_file_chunks_unordered(
                 client,
                 file_id_obj,
@@ -876,23 +908,33 @@ async def download_media_resumable(
                 chunk_indices=bitmap.missing_indices(),
             )
             try:
-                early = await _consume_unordered(fast_gen, raw_fd)
-                if early is not None:
-                    return early
-            except fast_download.CdnRedirectError:
-                fallback_needed = True
-            except _EXPECTED_STREAM_ERRORS as exc:
-                stream_error = str(exc) or exc.__class__.__name__
-                file_ref_expired = isinstance(exc, FileReferenceExpired)
-                await _persist_bitmap()
-            finally:
-                await _close_gen(fast_gen)
-                if FSYNC_ON_COMPLETE:
+                try:
+                    early = await _consume_unordered(fast_gen, raw_fd)
+                    if early is not None:
+                        return early
+                except fast_download.CdnRedirectError:
+                    fallback_needed = True
+                except _EXPECTED_STREAM_ERRORS as exc:
+                    stream_error = str(exc) or exc.__class__.__name__
+                    file_ref_expired = isinstance(exc, FileReferenceExpired)
+                    await _persist_bitmap()
+                finally:
                     try:
-                        await loop.run_in_executor(None, os.fsync, raw_fd)
+                        await _close_gen(fast_gen)
+                        if FSYNC_ON_COMPLETE:
+                            try:
+                                await loop.run_in_executor(None, os.fsync, raw_fd)
+                            except OSError:
+                                pass
+                    finally:
+                        await _close_raw_fd()
+            finally:
+                if not fd_closed:
+                    try:
+                        os.close(raw_fd)
                     except OSError:
                         pass
-                await loop.run_in_executor(None, os.close, raw_fd)
+                    fd_closed = True
                 if callable(should_cancel) and should_cancel():
                     remove_resume_part(part_path)
                 elif not bitmap.is_complete():

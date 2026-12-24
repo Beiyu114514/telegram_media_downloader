@@ -80,6 +80,7 @@ def _atomic_dump_yaml(path: str, data) -> None:
 
 _yaml = yaml.YAML()
 _MAX_CAPTION_CACHE_PER_CHAT = 500
+_MAX_CAPTION_CHATS = 256
 # pylint: disable = R0902
 
 
@@ -591,8 +592,8 @@ class Application:  # pylint: disable=too-many-public-methods
         self.session_file_path = os.path.join(os.path.abspath("."), "sessions")
         self.cloud_drive_config = CloudDriveConfig()
         self.hide_file_name = False
-        self.caption_name_dict: dict = {}
-        self.caption_entities_dict: dict = {}
+        self.caption_name_dict: OrderedDict = OrderedDict()
+        self.caption_entities_dict: OrderedDict = OrderedDict()
         self.max_concurrent_transmissions: int = 1
         self.download_speed_limit: int = 0
         self.dc_pool_size_cap: int = fast_download.MAX_DC_POOL_SIZE
@@ -1486,6 +1487,8 @@ class Application:  # pylint: disable=too-many-public-methods
             except Exception:
                 self._restore_chat_state_locked(snap)
                 raise
+            if not has_same_chat_survivor:
+                self.clear_chat_caches(getattr(removed_cfg, "chat_id", None))
             return (
                 cast(ChatDownloadConfig, removed_cfg),
                 str(old_key),
@@ -1762,6 +1765,20 @@ class Application:  # pylint: disable=too-many-public-methods
                     return cached
         return decision
 
+    def clear_chat_caches(self, chat_id: Any) -> None:
+        """Remove cached album captions, entities, and ad decisions for ``chat_id``."""
+        if chat_id is None:
+            return
+        candidates = (chat_id, str(chat_id))
+        for cache_map in (self.caption_name_dict, self.caption_entities_dict):
+            if isinstance(cache_map, dict):
+                for candidate in candidates:
+                    cache_map.pop(candidate, None)
+        ad_cache = getattr(self, "album_ad_cache", None)
+        clear_fn = getattr(ad_cache, "clear_chat", None)
+        if callable(clear_fn):
+            clear_fn(chat_id)
+
     def set_caption_name(
         self,
         chat_id: Union[int, str],
@@ -1788,6 +1805,13 @@ class Application:  # pylint: disable=too-many-public-methods
         if not isinstance(chat_cache, OrderedDict):
             chat_cache = OrderedDict(chat_cache or {})
             self.caption_name_dict[chat_id] = chat_cache
+        elif isinstance(self.caption_name_dict, OrderedDict):
+            self.caption_name_dict.move_to_end(chat_id)
+        while len(self.caption_name_dict) > _MAX_CAPTION_CHATS:
+            if isinstance(self.caption_name_dict, OrderedDict):
+                self.caption_name_dict.popitem(last=False)
+            else:
+                self.caption_name_dict.pop(next(iter(self.caption_name_dict)), None)
         chat_cache[media_group_id] = caption
         chat_cache.move_to_end(media_group_id)
         while len(chat_cache) > _MAX_CAPTION_CACHE_PER_CHAT:
@@ -1813,6 +1837,8 @@ class Application:  # pylint: disable=too-many-public-methods
         ):
             return None
 
+        if isinstance(self.caption_name_dict, OrderedDict):
+            self.caption_name_dict.move_to_end(chat_id)
         return str(self.caption_name_dict[chat_id][media_group_id])
 
     def set_caption_entities(
@@ -1831,6 +1857,15 @@ class Application:  # pylint: disable=too-many-public-methods
         if not isinstance(chat_cache, OrderedDict):
             chat_cache = OrderedDict(chat_cache or {})
             self.caption_entities_dict[chat_id] = chat_cache
+        elif isinstance(self.caption_entities_dict, OrderedDict):
+            self.caption_entities_dict.move_to_end(chat_id)
+        while len(self.caption_entities_dict) > _MAX_CAPTION_CHATS:
+            if isinstance(self.caption_entities_dict, OrderedDict):
+                self.caption_entities_dict.popitem(last=False)
+            else:
+                self.caption_entities_dict.pop(
+                    next(iter(self.caption_entities_dict)), None
+                )
         chat_cache[media_group_id] = caption_entities
         chat_cache.move_to_end(media_group_id)
         while len(chat_cache) > _MAX_CAPTION_CACHE_PER_CHAT:
@@ -1851,6 +1886,8 @@ class Application:  # pylint: disable=too-many-public-methods
         ):
             return None
 
+        if isinstance(self.caption_entities_dict, OrderedDict):
+            self.caption_entities_dict.move_to_end(chat_id)
         return self.caption_entities_dict[chat_id][media_group_id]
 
     def set_download_id(

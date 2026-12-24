@@ -880,19 +880,22 @@ def strip_ad_lines(
 class AlbumDecisionCache:
     """Bounded thread-safe cache propagating ad decisions across album items."""
 
-    def __init__(self, max_per_chat: int = 500):
-        self._max_per_chat = max_per_chat
+    def __init__(self, max_per_chat: int = 500, max_chats: int = 256):
+        self._max_per_chat = max(1, int(max_per_chat))
+        self._max_chats = max(1, int(max_chats))
         self._lock = threading.RLock()
-        self._cache: dict[str, OrderedDict[str, AdDecision]] = {}
+        self._cache: OrderedDict[str, OrderedDict[str, AdDecision]] = OrderedDict()
 
     def get(self, chat_id: Any, media_group_id: Any) -> Optional[AdDecision]:
         """Return cached AdDecision for a media group, if recorded."""
         if not media_group_id:
             return None
         with self._lock:
-            group_map = self._cache.get(str(chat_id))
+            chat_key = str(chat_id)
+            group_map = self._cache.get(chat_key)
             if not group_map:
                 return None
+            self._cache.move_to_end(chat_key)
             return group_map.get(str(media_group_id))
 
     def set(self, chat_id: Any, media_group_id: Any, decision: AdDecision) -> None:
@@ -905,11 +908,20 @@ class AlbumDecisionCache:
             if group_map is None:
                 group_map = OrderedDict()
                 self._cache[chat_key] = group_map
+            else:
+                self._cache.move_to_end(chat_key)
+            while len(self._cache) > self._max_chats:
+                self._cache.popitem(last=False)
             group_key = str(media_group_id)
             group_map[group_key] = decision
             group_map.move_to_end(group_key)
             while len(group_map) > self._max_per_chat:
                 group_map.popitem(last=False)
+
+    def clear_chat(self, chat_id: Any) -> None:
+        """Evict all cached album ad decisions for ``chat_id``."""
+        with self._lock:
+            self._cache.pop(str(chat_id), None)
 
 
 def list_rule_packs() -> list[dict[str, Any]]:

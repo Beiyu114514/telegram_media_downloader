@@ -945,6 +945,9 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
     finally:
         if prefetched_map is not None:
             prefetched_map.pop(message.id, None)
+        origin_sources = getattr(node, "_origin_download_sources", None)
+        if isinstance(origin_sources, dict):
+            origin_sources.pop(message.id, None)
         if lease is not None:
             lease.release()
 
@@ -2293,6 +2296,17 @@ def _record_worker_item_exception(
             node=node,
             error=str(exc),
         )
+        album_cb = getattr(node, "album_card_callback", None)
+        if callable(album_cb):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None and loop.is_running():
+                cb_task = loop.create_task(album_cb(force=True))
+                cb_task.add_done_callback(
+                    lambda f: f.exception() if not f.cancelled() else None
+                )
         job_cb = getattr(node, "job_completion_callback", None)
         if callable(job_cb):
             try:

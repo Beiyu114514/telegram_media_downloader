@@ -672,11 +672,52 @@ def retry_all_failed_downloads(
     )
 
 
+class TooManyJobsError(Exception):
+    """Raised when concurrent background retry/batch jobs hit the configured cap."""
+
+
+JOB_RESULT_TTL_SECONDS = 1800.0
+MAX_RETRY_JOB_ERRORS = 200
+MAX_CONCURRENT_RETRY_JOBS = 2
+MAX_CONCURRENT_BATCH_JOBS = 4
+MAX_EXCLUDED_BATCH_KEYS = 2000
+
+
+def _prune_job_registry_locked(
+    store: OrderedDict[str, dict], max_entries: int, now: Optional[float] = None
+) -> None:
+    """Evict expired finished jobs and enforce ``max_entries`` while holding lock."""
+    cur = time.time() if now is None else now
+    expired = [
+        jid
+        for jid, item in store.items()
+        if item.get("finished_at") is not None
+        and cur - float(item["finished_at"]) >= JOB_RESULT_TTL_SECONDS
+    ]
+    for jid in expired:
+        store.pop(jid, None)
+    while len(store) > max_entries:
+        evict_id: Optional[str] = None
+        for jid, item in store.items():
+            if item.get("finished_at") is not None:
+                evict_id = jid
+                break
+        if evict_id is None:
+            store.popitem(last=False)
+        else:
+            store.pop(evict_id, None)
+
+
 def get_retry_job_status(job_id: str) -> Optional[dict]:
     """Return a snapshot of a background batch-retry job, if known."""
     with _retry_jobs_lock:
+        _prune_job_registry_locked(_retry_jobs, MAX_RETRY_JOBS)
         job = _retry_jobs.get(job_id)
-        return dict(job) if job is not None else None
+        if job is None:
+            return None
+        snapshot = dict(job)
+        snapshot["errors"] = list(job.get("errors") or [])
+        return snapshot
 
 
 def start_retry_all_failed_job(
@@ -690,6 +731,10 @@ def start_retry_all_failed_job(
 ) -> dict:
     """Schedule batch-retry asynchronously so HTTP requests never time out."""
     import asyncio  # pylint: disable=import-outside-toplevel
+
+    loop = getattr(application, "loop", None)
+    if loop is not None and not loop.is_running():
+        raise RuntimeError("application event loop is unavailable")
 
     records = task_store.list_tasks(
         status=task_store.TASK_STATUS_FAILED,
@@ -714,13 +759,21 @@ def start_retry_all_failed_job(
         "retried": 0,
         "failed": 0,
         "errors": [],
+        "errors_truncated": 0,
         "started_at": time.time(),
         "finished_at": None,
     }
     with _retry_jobs_lock:
+        _prune_job_registry_locked(_retry_jobs, MAX_RETRY_JOBS)
+        active_count = sum(
+            1
+            for item in _retry_jobs.values()
+            if item.get("status") in ("queued", "running")
+        )
+        if active_count >= MAX_CONCURRENT_RETRY_JOBS:
+            raise TooManyJobsError("too many active retry jobs")
         _retry_jobs[job_id] = job_state
-        while len(_retry_jobs) > MAX_RETRY_JOBS:
-            _retry_jobs.popitem(last=False)
+        _prune_job_registry_locked(_retry_jobs, MAX_RETRY_JOBS)
 
     async def _runner() -> dict:
         with _retry_jobs_lock:
@@ -735,6 +788,9 @@ def start_retry_all_failed_job(
                 message_ids=message_ids,
                 force=force,
             )
+            raw_errors = list(res.get("errors") or [])
+            capped_errors = raw_errors[:MAX_RETRY_JOB_ERRORS]
+            truncated = max(0, len(raw_errors) - len(capped_errors))
             with _retry_jobs_lock:
                 if job_id in _retry_jobs:
                     _retry_jobs[job_id].update(
@@ -742,7 +798,8 @@ def start_retry_all_failed_job(
                             "status": "done",
                             "retried": int(res.get("retried") or 0),
                             "failed": int(res.get("failed") or 0),
-                            "errors": list(res.get("errors") or []),
+                            "errors": capped_errors,
+                            "errors_truncated": truncated,
                             "finished_at": time.time(),
                         }
                     )
@@ -755,6 +812,7 @@ def start_retry_all_failed_job(
                         {
                             "status": "failed",
                             "errors": [{"key": "*", "reason": str(exc)}],
+                            "errors_truncated": 0,
                             "finished_at": time.time(),
                         }
                     )
@@ -764,13 +822,17 @@ def start_retry_all_failed_job(
                 "errors": [{"key": "*", "reason": str(exc)}],
             }
 
-    loop = getattr(application, "loop", None)
-    if loop is not None and loop.is_running():
-        asyncio.run_coroutine_threadsafe(_runner(), loop)
-    elif loop is None:
-        asyncio.run(_runner())
-    else:
-        raise RuntimeError("application event loop is unavailable")
+    try:
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(_runner(), loop)
+        elif loop is None:
+            asyncio.run(_runner())
+        else:
+            raise RuntimeError("application event loop is unavailable")
+    except BaseException:
+        with _retry_jobs_lock:
+            _retry_jobs.pop(job_id, None)
+        raise
     return get_retry_job_status(job_id) or job_state
 
 
@@ -845,12 +907,32 @@ def batch_download_action(
 def get_batch_job_status(job_id: str) -> Optional[dict]:
     """Return a snapshot of an async batch download job, if known."""
     with _batch_jobs_lock:
+        _prune_job_registry_locked(_batch_jobs, MAX_BATCH_JOBS)
         job = _batch_jobs.get(job_id)
         if job is None:
             return None
         snapshot = dict(job)
         snapshot["results"] = list(job.get("results") or [])
         return snapshot
+
+
+async def _execute_async_batch_key(
+    action: str, key: str, application, *, force: bool = False
+) -> Tuple[bool, str]:
+    """Run one async resume/retry key with normalized error mapping."""
+    try:
+        if action == "resume":
+            ok, reason = await task_hub.resume_task(key, application, force=force)
+        else:
+            ok, reason = await task_hub.retry_task(key, application, force=force)
+    except TimeoutError:
+        return False, "timeout"
+    except RuntimeError:
+        return False, "not_ready"
+    except Exception as exc:  # pylint: disable=broad-except
+        logger.warning(f"batch {action} failed for {key}: {exc}")
+        return False, "internal_error"
+    return bool(ok), ("ok" if ok else reason)
 
 
 def start_batch_download_job(
@@ -865,15 +947,11 @@ def start_batch_download_job(
 
     if action not in ("resume", "retry"):
         raise ValueError("async batch jobs support resume and retry only")
-    unique_keys: List[str] = []
-    seen: set[str] = set()
-    for raw_key in task_keys:
-        key = str(raw_key)
-        if key in seen:
-            continue
-        seen.add(key)
-        unique_keys.append(key)
+    loop = getattr(application, "loop", None)
+    if loop is not None and not loop.is_running():
+        raise RuntimeError("application event loop is unavailable")
 
+    unique_keys = list(dict.fromkeys(str(raw_key) for raw_key in task_keys))
     job_id = secrets.token_hex(6)
     job_state = {
         "job_id": job_id,
@@ -887,67 +965,60 @@ def start_batch_download_job(
         "finished_at": None,
     }
     with _batch_jobs_lock:
+        _prune_job_registry_locked(_batch_jobs, MAX_BATCH_JOBS)
+        active_count = sum(
+            1
+            for item in _batch_jobs.values()
+            if item.get("status") in ("queued", "running")
+        )
+        if active_count >= MAX_CONCURRENT_BATCH_JOBS:
+            raise TooManyJobsError("too many active batch jobs")
         _batch_jobs[job_id] = job_state
-        while len(_batch_jobs) > MAX_BATCH_JOBS:
-            _batch_jobs.popitem(last=False)
+        _prune_job_registry_locked(_batch_jobs, MAX_BATCH_JOBS)
 
     async def _runner() -> None:
         with _batch_jobs_lock:
             if job_id in _batch_jobs:
                 _batch_jobs[job_id]["status"] = "running"
-        results: List[dict] = []
         succeeded = 0
-        for key in unique_keys:
-            ok = False
-            reason = "invalid_request"
-            try:
-                if action == "resume":
-                    ok, reason = await task_hub.resume_task(
-                        key, application, force=force
-                    )
-                else:
-                    ok, reason = await task_hub.retry_task(
-                        key, application, force=force
-                    )
-            except TimeoutError:
-                ok, reason = False, "timeout"
-            except RuntimeError:
-                ok, reason = False, "not_ready"
-            except Exception as exc:  # pylint: disable=broad-except
-                logger.warning(f"batch {action} failed for {key}: {exc}")
-                ok, reason = False, "internal_error"
-            if ok:
-                succeeded += 1
-                reason = "ok"
-            results.append({"key": key, "ok": bool(ok), "reason": reason})
-            with _batch_jobs_lock:
-                if job_id in _batch_jobs:
-                    _batch_jobs[job_id].update(
-                        {
-                            "succeeded": succeeded,
-                            "failed": len(results) - succeeded,
-                            "results": list(results),
-                        }
-                    )
-        with _batch_jobs_lock:
-            if job_id in _batch_jobs:
-                _batch_jobs[job_id].update(
-                    {
-                        "status": "done",
-                        "succeeded": succeeded,
-                        "failed": len(results) - succeeded,
-                        "results": results,
-                        "finished_at": time.time(),
-                    }
+        processed = 0
+        try:
+            for key in unique_keys:
+                ok, reason = await _execute_async_batch_key(
+                    action, key, application, force=force
                 )
+                if ok:
+                    succeeded += 1
+                processed += 1
+                entry = {"key": key, "ok": ok, "reason": reason}
+                with _batch_jobs_lock:
+                    job = _batch_jobs.get(job_id)
+                    if job is not None:
+                        job["results"].append(entry)
+                        job["succeeded"] = succeeded
+                        job["failed"] = processed - succeeded
+            with _batch_jobs_lock:
+                job = _batch_jobs.get(job_id)
+                if job is not None:
+                    job["status"] = "done"
+                    job["finished_at"] = time.time()
+        except Exception as exc:  # pylint: disable=broad-except
+            logger.warning(f"Background batch job {job_id} failed: {exc}")
+            with _batch_jobs_lock:
+                job = _batch_jobs.get(job_id)
+                if job is not None:
+                    job["status"] = "failed"
+                    job["finished_at"] = time.time()
 
-    loop = getattr(application, "loop", None)
-    if loop is not None and loop.is_running():
-        asyncio.run_coroutine_threadsafe(_runner(), loop)
-    elif loop is None:
-        asyncio.run(_runner())
-    else:
-        raise RuntimeError("application event loop is unavailable")
+    try:
+        if loop is not None and loop.is_running():
+            asyncio.run_coroutine_threadsafe(_runner(), loop)
+        else:
+            asyncio.run(_runner())
+    except BaseException:
+        with _batch_jobs_lock:
+            _batch_jobs.pop(job_id, None)
+        raise
     return get_batch_job_status(job_id) or job_state
 
 

@@ -125,6 +125,27 @@ class SubscriptionScheduler:  # pylint: disable=too-many-instance-attributes
                 return
         event.set()
 
+    def spawn_subscription(
+        self, sub_id: str, *, loop: Optional[asyncio.AbstractEventLoop] = None
+    ) -> asyncio.Task:
+        """Schedule a tracked subscription run that is cancelled cleanly on stop()."""
+        target_loop = loop or self._loop
+        if target_loop is None or target_loop.is_closed():
+            target_loop = asyncio.get_running_loop()
+        task = target_loop.create_task(self.run_subscription(sub_id))
+        self._active_tasks.add(task)
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            self._active_tasks.discard(done_task)
+            if done_task.cancelled():
+                return
+            exc = done_task.exception()
+            if exc is not None:
+                logger.warning(f"Manual subscription run {sub_id} failed: {exc}")
+
+        task.add_done_callback(_on_done)
+        return task
+
     def start(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> asyncio.Task:
         """Start the background scheduler loop on the active event loop."""
         target_loop = loop or asyncio.get_running_loop()

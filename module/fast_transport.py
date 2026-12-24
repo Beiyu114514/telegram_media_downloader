@@ -350,6 +350,14 @@ class FastTCP(TCP):
             log.info("Send exception: %s %s", type(exc).__name__, exc)
             raise OSError(exc) from exc
 
+    async def close(self) -> None:
+        """Close the socket and release StreamReader/StreamWriter buffers."""
+        try:
+            await super().close()
+        finally:
+            self.reader = None
+            self.writer = None
+
     async def recv(self, length: int = 0) -> Optional[bytes]:
         if self.reader is None or length <= 0:
             return None

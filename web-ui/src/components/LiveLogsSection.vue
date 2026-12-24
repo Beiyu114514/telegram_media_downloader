@@ -14,7 +14,7 @@ import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { clearLogs, ApiError } from '../api/client'
+import { clearLogs, ApiError, triggerUnauthorized } from '../api/client'
 import { createLogStream, type StreamHandle, type StreamStatus } from '../api/events'
 import { t } from '../i18n'
 import type { LogEntry, LogsResponse } from '../types/diagnostics'
@@ -124,6 +124,7 @@ function openStream(resetList = false): void {
     level: levelFilter.value || undefined,
     query: activeQuery.value || undefined,
     onBatch: appendBatch,
+    onUnauthorized: () => triggerUnauthorized(),
     onStatus: (status) => {
       streamStatus.value = status
     },

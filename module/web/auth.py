@@ -11,7 +11,8 @@ import ipaddress
 import secrets
 import threading
 import time
-from typing import Dict, Optional
+from collections import OrderedDict
+from typing import Optional
 from urllib.parse import urlparse
 
 from flask import current_app, request
@@ -21,13 +22,16 @@ AUTH_REQUIRED_KEY = "TMD_AUTH_REQUIRED"
 LOGIN_SECRET_KEY = "TMD_LOGIN_SECRET"
 WEB_HOST_KEY = "TMD_WEB_HOST"
 SESSION_TTL_SECONDS = 7 * 24 * 3600
+MAX_ACTIVE_SESSIONS = 256
+_SESSION_SWEEP_INTERVAL_SECONDS = 60.0
 MAX_PASSWORD_LENGTH = 1024
 CSRF_HEADER = "X-Requested-With"
 CSRF_HEADER_VALUE = "XMLHttpRequest"
 
 login_manager = LoginManager()
 _session_lock = threading.Lock()
-_active_sessions: Dict[str, float] = {}
+_active_sessions: OrderedDict[str, float] = OrderedDict()
+_last_session_sweep: float = 0.0
 
 
 class User(UserMixin):
@@ -42,9 +46,11 @@ class User(UserMixin):
 
 def _prune_sessions_locked(now: float) -> None:
     """Remove expired sessions while holding ``_session_lock``."""
+    global _last_session_sweep  # pylint: disable=global-statement
     expired = [sid for sid, exp in _active_sessions.items() if exp <= now]
     for sid in expired:
         _active_sessions.pop(sid, None)
+    _last_session_sweep = now
 
 
 def create_session_user() -> User:
@@ -54,6 +60,9 @@ def create_session_user() -> User:
     with _session_lock:
         _prune_sessions_locked(now)
         _active_sessions[sid] = now + SESSION_TTL_SECONDS
+        _active_sessions.move_to_end(sid)
+        while len(_active_sessions) > MAX_ACTIVE_SESSIONS:
+            _active_sessions.popitem(last=False)
     return User(sid)
 
 
@@ -78,9 +87,11 @@ def load_user(user_id: str) -> Optional[User]:
         return None
     now = time.monotonic()
     with _session_lock:
-        _prune_sessions_locked(now)
+        if now - _last_session_sweep >= _SESSION_SWEEP_INTERVAL_SECONDS:
+            _prune_sessions_locked(now)
         expires_at = _active_sessions.get(user_id)
         if expires_at is None or expires_at <= now:
+            _active_sessions.pop(user_id, None)
             return None
         return User(user_id)
 

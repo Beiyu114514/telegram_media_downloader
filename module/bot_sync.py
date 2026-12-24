@@ -270,17 +270,20 @@ async def handle_pull_command(  # pylint: disable=too-many-locals,too-many-state
         ),
     )
 
+    status_msg_id = status_msg.id
+    job_id = job["id"]
+
     async def _run() -> None:
         try:
             await sync_engine.execute_sync_job(
                 bot_inst.client,
                 bot_inst.app,
-                job["id"],
+                job_id,
                 spec,
                 add_download_fn=bot_inst.add_download_task,
                 wait_for_downloads=True,
             )
-            done_job = sync_engine.get_job(job["id"]) or {}
+            done_job = sync_engine.get_job(job_id) or {}
             job_status = str(done_job.get("status", "done"))
             status_icon = (
                 "✅"
@@ -293,7 +296,7 @@ async def handle_pull_command(  # pylint: disable=too-many-locals,too-many-state
             )
             await client.edit_message_text(
                 user_id,
-                status_msg.id,
+                status_msg_id,
                 f"{status_icon} <b>{html.escape(title)}</b> · <code>{job_status}</code>\n"
                 f"• Scanned: {done_job.get('scanned_count', 0)} · "
                 f"Downloaded: {done_job.get('downloaded_count', 0)} "
@@ -305,9 +308,13 @@ async def handle_pull_command(  # pylint: disable=too-many-locals,too-many-state
                 parse_mode=pyrogram.enums.ParseMode.HTML,
             )
         except Exception as exc:
-            logger.warning(f"Bot /pull job {job['id']} failed: {exc}")
+            logger.warning(f"Bot /pull job {job_id} failed: {exc}")
 
-    bot_inst.app.loop.create_task(_run())
+    spawn_fn = getattr(bot_inst, "spawn_background_task", None)
+    if callable(spawn_fn):
+        spawn_fn(_run())
+    else:
+        bot_inst.app.loop.create_task(_run())
 
 
 async def handle_sub_command(  # pylint: disable=too-many-locals,too-many-statements,too-many-return-statements
@@ -349,7 +356,11 @@ async def handle_sub_command(  # pylint: disable=too-many-locals,too-many-statem
         elif action == "del":
             subscriptions.delete_subscription(sub_id)
         elif action == "run" and scheduler is not None:
-            bot_inst.app.loop.create_task(scheduler.run_subscription(sub_id))
+            spawn_sub = getattr(scheduler, "spawn_subscription", None)
+            if callable(spawn_sub):
+                spawn_sub(sub_id, loop=getattr(bot_inst.app, "loop", None))
+            else:
+                bot_inst.app.loop.create_task(scheduler.run_subscription(sub_id))
         if scheduler is not None:
             scheduler.wake()
         card, markup = build_subscriptions_card()
@@ -510,7 +521,13 @@ async def handle_sync_callback(
     elif data.startswith("sub:run:"):
         sub_id = data.split(":", 2)[2]
         if scheduler is not None:
-            asyncio.get_running_loop().create_task(scheduler.run_subscription(sub_id))
+            spawn_sub = getattr(scheduler, "spawn_subscription", None)
+            if callable(spawn_sub):
+                spawn_sub(sub_id, loop=asyncio.get_running_loop())
+            else:
+                asyncio.get_running_loop().create_task(
+                    scheduler.run_subscription(sub_id)
+                )
 
     if scheduler is not None:
         scheduler.wake()
