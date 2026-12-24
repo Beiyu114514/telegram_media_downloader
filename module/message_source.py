@@ -7,6 +7,7 @@ local and timezone-aware datetimes accurately to UTC Unix epoch seconds.
 
 from __future__ import annotations
 
+import heapq
 import math
 import re
 from collections import deque
@@ -321,50 +322,14 @@ async def iter_history_messages(
         if media_policy is not None
         else enums.MessagesFilter.EMPTY
     )
-    seen_ids: set[int] = set()
     yielded = 0
     cap = limit if limit and limit > 0 else (1 << 31) - 1
 
     if tags:
         # Query each tag (or first tag for 'all'), then verify entities client-side.
         query_tags = [tags[0]] if tag_mode == "all" else tags
-        if len(query_tags) > 1 and limit and limit > 0:
-            merged: dict[int, Any] = {}
-            for tag in query_tags:
-                tag_count = 0
-                async for message in search_messages_raw(
-                    client,
-                    chat_id,
-                    query=f"#{tag}",
-                    msg_filter=search_filter,
-                    min_date_ts=start_ts,
-                    max_date_ts=end_ts,
-                    top_msg_id=source_topic_id,
-                    min_id=min_id,
-                    max_id=max_id,
-                    node=node,
-                ):
-                    msg_id = int(getattr(message, "id", 0) or 0)
-                    if msg_id in merged:
-                        continue
-                    if not _in_bounds(
-                        message,
-                        start_ts=start_ts,
-                        end_ts=end_ts,
-                        min_id=min_id,
-                        max_id=max_id,
-                    ):
-                        continue
-                    if not message_matches_hashtags(message, tags, tag_mode):
-                        continue
-                    merged[msg_id] = message
-                    tag_count += 1
-                    if tag_count >= cap:
-                        break
-            for msg_id in sorted(merged.keys(), reverse=True)[:cap]:
-                yield merged[msg_id]
-            return
-        for tag in query_tags:
+
+        async def _iter_tag_matches(tag: str) -> AsyncGenerator[Any, None]:
             async for message in search_messages_raw(
                 client,
                 chat_id,
@@ -377,9 +342,6 @@ async def iter_history_messages(
                 max_id=max_id,
                 node=node,
             ):
-                msg_id = int(getattr(message, "id", 0) or 0)
-                if msg_id in seen_ids:
-                    continue
                 if not _in_bounds(
                     message,
                     start_ts=start_ts,
@@ -390,11 +352,54 @@ async def iter_history_messages(
                     continue
                 if not message_matches_hashtags(message, tags, tag_mode):
                     continue
-                seen_ids.add(msg_id)
+                yield message
+
+        if len(query_tags) == 1:
+            last_yielded_id: Optional[int] = None
+            async for message in _iter_tag_matches(query_tags[0]):
+                msg_id = int(getattr(message, "id", 0) or 0)
+                if last_yielded_id is not None and msg_id == last_yielded_id:
+                    continue
+                last_yielded_id = msg_id
                 yield message
                 yielded += 1
                 if yielded >= cap:
                     return
+            return
+
+        # Streaming k-way max-heap merge across tag streams: holds at most
+        # O(len(query_tags)) Message objects in memory and deduplicates in O(1)
+        # because search_messages_raw yields strictly descending message IDs.
+        streams = [_iter_tag_matches(tag) for tag in query_tags]
+        heap: list[tuple[int, int, Any]] = []
+        last_yielded_id = None
+        try:
+            for idx, stream in enumerate(streams):
+                first_msg = await anext(stream, None)
+                if first_msg is None:
+                    continue
+                msg_id = int(getattr(first_msg, "id", 0) or 0)
+                heapq.heappush(heap, (-msg_id, idx, first_msg))
+
+            while heap and yielded < cap:
+                neg_id, idx, message = heapq.heappop(heap)
+                msg_id = -neg_id
+                nxt = await anext(streams[idx], None)
+                if nxt is not None:
+                    nxt_id = int(getattr(nxt, "id", 0) or 0)
+                    heapq.heappush(heap, (-nxt_id, idx, nxt))
+
+                if last_yielded_id is not None and msg_id == last_yielded_id:
+                    continue
+                last_yielded_id = msg_id
+                yield message
+                yielded += 1
+        finally:
+            for stream in streams:
+                try:
+                    await stream.aclose()
+                except Exception:
+                    pass
         return
 
     # Use messages.Search when topic filter or server-side media filter helps.

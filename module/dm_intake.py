@@ -826,7 +826,7 @@ class DMIntakeManager:
             reply_to_message_id=int(first.id),
             reply_markup=markup,
         )
-        self._register_group_card(
+        group_key = self._register_group_card(
             bot_inst,
             user_id,
             status_msg.id,
@@ -838,21 +838,46 @@ class DMIntakeManager:
         )
         bot_inst.add_task_node(node)
 
-        for msg in queued_msgs:
-            if shared_caption and not getattr(msg, "caption", None):
-                msg.caption = cast(Any, shared_caption)
-            _, media_obj = resolve_media_info(msg)
-            uid = str(getattr(media_obj, "file_unique_id", None) or "")
-            await bot_inst.add_download_task(msg, node)
-            if uid or ad_notice:
-                task_store.update_resume_progress(
-                    node.chat_id,
-                    int(msg.id),
-                    "",
-                    0,
-                    file_unique_id=uid,
-                    ad_notice=ad_notice,
-                )
+        enqueued = 0
+        try:
+            for msg in queued_msgs:
+                if shared_caption and not getattr(msg, "caption", None):
+                    msg.caption = cast(Any, shared_caption)
+                _, media_obj = resolve_media_info(msg)
+                uid = str(getattr(media_obj, "file_unique_id", None) or "")
+                added = await bot_inst.add_download_task(msg, node)
+                if added is not False:
+                    enqueued += 1
+                    if uid or ad_notice:
+                        task_store.update_resume_progress(
+                            node.chat_id,
+                            int(msg.id),
+                            "",
+                            0,
+                            file_unique_id=uid,
+                            ad_notice=ad_notice,
+                        )
+        except BaseException:
+            if enqueued == 0:
+                node.stop_transmission()
+                rm_fn = getattr(bot_inst, "remove_task_node", None)
+                if callable(rm_fn):
+                    rm_fn(node.task_id)
+                with self._lock:
+                    self._groups.pop(group_key, None)
+            else:
+                node.is_running = True
+            raise
+        if enqueued == 0:
+            node.stop_transmission()
+            rm_fn = getattr(bot_inst, "remove_task_node", None)
+            if callable(rm_fn):
+                rm_fn(node.task_id)
+            with self._lock:
+                entry_state = self._groups.get(group_key)
+                if entry_state is not None:
+                    entry_state["finished_at"] = time.monotonic()
+            return
         node.is_running = True
 
     async def handle_callback(  # pylint: disable=too-many-locals,too-many-statements
@@ -923,15 +948,7 @@ class DMIntakeManager:
                 # pylint: disable=protected-access
                 force_node._origin_download_sources = force_origin_sources  # type: ignore[attr-defined]
             force_msg_ids = [int(entry["message_id"])]
-            self._register_group_card(
-                bot_inst,
-                user_id,
-                query.message.id,
-                force_node,
-                force_msg_ids,
-                entry["title"],
-                ad_notice=force_node.ad_notice,
-            )
+            force_node.media_group_id = f"{force_node.chat_id}:{force_msg_ids[0]}"
             card_text, card_kb = _render_album_card(
                 entry["title"],
                 force_node,
@@ -945,19 +962,47 @@ class DMIntakeManager:
                 parse_mode=pyrogram.enums.ParseMode.HTML,
                 reply_markup=card_kb,
             )
+            force_group_key = self._register_group_card(
+                bot_inst,
+                user_id,
+                query.message.id,
+                force_node,
+                force_msg_ids,
+                entry["title"],
+                ad_notice=force_node.ad_notice,
+            )
             bot_inst.add_task_node(force_node)
             _, media_obj = resolve_media_info(msg)
             uid = str(getattr(media_obj, "file_unique_id", None) or "")
-            await bot_inst.add_download_task(msg, force_node)
-            if uid or force_node.ad_notice:
-                task_store.update_resume_progress(
-                    force_node.chat_id,
-                    int(entry["message_id"]),
-                    "",
-                    0,
-                    file_unique_id=uid,
-                    ad_notice=force_node.ad_notice,
-                )
+            try:
+                added = await bot_inst.add_download_task(msg, force_node)
+                if added is not False and (uid or force_node.ad_notice):
+                    task_store.update_resume_progress(
+                        force_node.chat_id,
+                        int(entry["message_id"]),
+                        "",
+                        0,
+                        file_unique_id=uid,
+                        ad_notice=force_node.ad_notice,
+                    )
+            except BaseException:
+                force_node.stop_transmission()
+                rm_fn = getattr(bot_inst, "remove_task_node", None)
+                if callable(rm_fn):
+                    rm_fn(force_node.task_id)
+                with self._lock:
+                    self._groups.pop(force_group_key, None)
+                raise
+            if added is False:
+                force_node.stop_transmission()
+                rm_fn = getattr(bot_inst, "remove_task_node", None)
+                if callable(rm_fn):
+                    rm_fn(force_node.task_id)
+                with self._lock:
+                    entry_state = self._groups.get(force_group_key)
+                    if entry_state is not None:
+                        entry_state["finished_at"] = time.monotonic()
+                return True
             force_node.is_running = True
             return True
 

@@ -748,6 +748,27 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         self._dispatch_task: Optional[asyncio.Task[Any]] = None
         self._ack_task: Optional[asyncio.Task[Any]] = None
 
+    @property
+    def client(self) -> Any:
+        """Return the owning Pyrogram client via weak reference when available."""
+        ref = getattr(self, "_client_ref", None)
+        if ref is not None:
+            return ref()
+        return getattr(self, "_client_strong", None)
+
+    @client.setter
+    def client(self, value: Any) -> None:
+        if value is None:
+            self._client_ref = None
+            self._client_strong = None
+            return
+        try:
+            self._client_ref = weakref.ref(value)
+            self._client_strong = None
+        except TypeError:
+            self._client_ref = None
+            self._client_strong = value
+
     def _get_close_event(self) -> asyncio.Event:
         """Lazily bind the close event to the active event loop."""
         event = getattr(self, "_close_event", None)
@@ -944,29 +965,32 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
     async def start(self) -> None:
         start_failures = 0
         while not getattr(self, "_closing", False):
-            raw_proto_factory = getattr(self.client, "protocol_factory", None)
+            if (client := self.client) is None:
+                self._closing = True
+                return
+            raw_proto_factory = getattr(client, "protocol_factory", None)
             proto_factory = (
                 fast_transport.wrap_protocol_factory(raw_proto_factory)
                 if raw_proto_factory is not None
                 else None
             )
-            conn_factory = getattr(self.client, "connection_factory", None)
+            conn_factory = getattr(client, "connection_factory", None)
             if conn_factory is _STOCK_CONNECTION:
                 self.connection = fast_transport.FastConnection(
                     dc_id=self.dc_id,
                     test_mode=self.test_mode,
-                    ipv6=bool(self.client.ipv6),
-                    proxy=cast(Any, self.client.proxy),
+                    ipv6=bool(client.ipv6),
+                    proxy=cast(Any, client.proxy),
                     media=self.is_media,
                     protocol_factory=proto_factory,
                     is_cdn=self.is_cdn,
                 )
             else:
-                self.connection = self.client.connection_factory(
+                self.connection = client.connection_factory(
                     dc_id=self.dc_id,
                     test_mode=self.test_mode,
-                    ipv6=bool(self.client.ipv6),
-                    proxy=cast(Any, self.client.proxy),
+                    ipv6=bool(client.ipv6),
+                    proxy=cast(Any, client.proxy),
                     media=self.is_media,
                     protocol_factory=cast(Any, proto_factory),
                 )
@@ -1523,7 +1547,12 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
     def __init__(
         self, client: Any, dc_id: int, max_size: int, *, is_cdn: bool = False
     ) -> None:
-        self._client = client
+        try:
+            self._client_ref: Optional[weakref.ReferenceType[Any]] = weakref.ref(client)
+            self._client_strong: Any = None
+        except TypeError:
+            self._client_ref = None
+            self._client_strong = client
         self._dc_id = dc_id
         self._max_size = max(1, int(max_size))
         self._is_cdn = bool(is_cdn)
@@ -1540,13 +1569,23 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
         self._base_auth_task: Optional[asyncio.Task[Any]] = None
         self._closing_tasks: set[asyncio.Task[Any]] = set()
 
+    @property
+    def _client(self) -> Any:
+        """Return the owning client without holding a strong reference cycle."""
+        if self._client_ref is not None:
+            return self._client_ref()
+        return self._client_strong
+
     def record_transport_flood(self, delay: float) -> None:
         """Pause extra-session spawning and notify AIMD after transport ``-429``."""
         wait_s = max(0.0, float(delay or 0.0))
         self._flood_until = max(self._flood_until, time.monotonic() + wait_s)
         self._flood_episodes += 1
-        with _pool_registry_lock:
-            ctrl = _client_aimd.get(self._client)
+        client = self._client
+        ctrl = None
+        if client is not None:
+            with _pool_registry_lock:
+                ctrl = _client_aimd.get(client)
         if ctrl is not None:
             ctrl.on_flood_wait(wait_s)
 
@@ -2025,12 +2064,14 @@ class _DCSessionPool:  # pylint: disable=too-many-instance-attributes
             if failed_slot is not None
             else self._test_mode
         )
-        fast_transport.delete_cached_dc_auth_key(
-            self._client,
-            self._dc_id,
-            test_mode,
-            is_cdn=self._is_cdn,
-        )
+        client = self._client
+        if client is not None:
+            fast_transport.delete_cached_dc_auth_key(
+                client,
+                self._dc_id,
+                test_mode,
+                is_cdn=self._is_cdn,
+            )
         async with self._lock:
             if failed_slot is not None:
                 failed_slot.in_flight = max(0, failed_slot.in_flight - 1)
@@ -2129,6 +2170,15 @@ def _get_pool_and_semaphore(
     with _pool_registry_lock:
         prev_loop = _client_loops.get(client)
         if prev_loop is not loop:
+            stale_pools: list[_DCSessionPool] = []
+            prev_media = _client_pools.get(client)
+            if prev_media:
+                stale_pools.extend(prev_media.values())
+            prev_cdn = _client_cdn_pools.get(client)
+            if prev_cdn:
+                stale_pools.extend(prev_cdn.values())
+            for stale_pool in stale_pools:
+                stale_pool.mark_closing()
             _client_pools[client] = {}
             _client_cdn_pools[client] = {}
             _client_sems[client] = (sem_limit, asyncio.Semaphore(sem_limit))
@@ -2143,6 +2193,50 @@ def _get_pool_and_semaphore(
             sem_entry = (sem_limit, asyncio.Semaphore(sem_limit))
             _client_sems[client] = sem_entry
         return pool, sem_entry[1]
+
+
+def mark_client_pools_closing(client: Any) -> None:
+    """Synchronously suppress auto-restart on all pooled sessions for ``client``."""
+    if client is None:
+        return
+    pools: list[_DCSessionPool] = []
+    with _pool_registry_lock:
+        media_map = _client_pools.get(client)
+        if media_map:
+            pools.extend(media_map.values())
+        cdn_map = _client_cdn_pools.get(client)
+        if cdn_map:
+            pools.extend(cdn_map.values())
+    for pool in pools:
+        pool.mark_closing()
+
+
+async def close_client_pools(client: Any) -> None:
+    """Close and evict all pooled media/CDN sessions and registries for ``client``."""
+    if client is None:
+        return
+    pools: list[_DCSessionPool] = []
+    budget: Optional[DownloadByteBudget] = None
+    with _pool_registry_lock:
+        media_map = _client_pools.pop(client, None)
+        if media_map:
+            pools.extend(media_map.values())
+        cdn_map = _client_cdn_pools.pop(client, None)
+        if cdn_map:
+            pools.extend(cdn_map.values())
+        _client_active_files.pop(client, None)
+        _client_sems.pop(client, None)
+        _client_loops.pop(client, None)
+        _client_aimd.pop(client, None)
+        budget = _client_budgets.pop(client, None)
+        _client_speed.pop(client, None)
+    if budget is not None:
+        budget.wake_waiters_untracked()
+    for pool in pools:
+        try:
+            await pool.close()
+        except Exception:
+            pass
 
 
 def mark_all_pools_closing() -> None:

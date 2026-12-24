@@ -102,6 +102,12 @@ def events():
             403,
         )
 
+    if request.method == "HEAD":
+        head_resp = Response("", mimetype="text/event-stream")
+        head_resp.headers["Cache-Control"] = "no-cache"
+        head_resp.headers["X-Accel-Buffering"] = "no"
+        return head_resp
+
     application = current_app.config.get("TMD_APPLICATION")
     flask_app = current_app._get_current_object()  # pylint: disable=protected-access
     initial_auth_required = auth_required()
@@ -120,8 +126,18 @@ def events():
             )
         _active_streams += 1
 
-    def generate():
+    released = False
+
+    def _release_slot() -> None:
         global _active_streams  # pylint: disable=global-statement
+        nonlocal released
+        with _stream_lock:
+            if released:
+                return
+            released = True
+            _active_streams = max(0, _active_streams - 1)
+
+    def generate():
         last_payload = None
         last_heartbeat = time.monotonic()
         try:
@@ -158,10 +174,10 @@ def events():
                     yield ": heartbeat\n\n"
                 time.sleep(POLL_INTERVAL_SECONDS)
         finally:
-            with _stream_lock:
-                _active_streams = max(0, _active_streams - 1)
+            _release_slot()
 
     response = Response(generate(), mimetype="text/event-stream")
+    response.call_on_close(_release_slot)
     response.headers["Cache-Control"] = "no-cache"
     response.headers["X-Accel-Buffering"] = "no"
     return response
@@ -203,6 +219,12 @@ def log_stream_events():
             400,
         )
 
+    if request.method == "HEAD":
+        head_resp = Response("", mimetype="text/event-stream")
+        head_resp.headers["Cache-Control"] = "no-cache"
+        head_resp.headers["X-Accel-Buffering"] = "no"
+        return head_resp
+
     application = current_app.config.get("TMD_APPLICATION")
     flask_app = current_app._get_current_object()  # pylint: disable=protected-access
     initial_auth_required = auth_required()
@@ -220,8 +242,18 @@ def log_stream_events():
             )
         _active_log_streams += 1
 
-    def generate():
+    released = False
+
+    def _release_log_slot() -> None:
         global _active_log_streams  # pylint: disable=global-statement
+        nonlocal released
+        with _stream_lock:
+            if released:
+                return
+            released = True
+            _active_log_streams = max(0, _active_log_streams - 1)
+
+    def generate():
         local_cursor = max(0, cursor)
         last_heartbeat = time.monotonic()
         try:
@@ -271,10 +303,10 @@ def log_stream_events():
                     last_heartbeat = now
                     yield ": heartbeat\n\n"
         finally:
-            with _stream_lock:
-                _active_log_streams = max(0, _active_log_streams - 1)
+            _release_log_slot()
 
     response = Response(generate(), mimetype="text/event-stream")
+    response.call_on_close(_release_log_slot)
     response.headers["Cache-Control"] = "no-cache"
     response.headers["X-Accel-Buffering"] = "no"
     return response

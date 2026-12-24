@@ -156,6 +156,8 @@ def _build_sync_spec(  # pylint: disable=too-many-locals
         limit = max(int(payload.get("limit") or 0), 0)
     except (TypeError, ValueError):
         return None, {"payload": "topic IDs and limit must be integers"}
+    if limit > 1_000_000:
+        return None, {"limit": "limit must be <= 1000000"}
 
     spec = sync_engine.SyncSpec(
         job_type="history_pull",

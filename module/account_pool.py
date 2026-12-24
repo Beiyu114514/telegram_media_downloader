@@ -8,6 +8,7 @@ source chat across healthy, non-cooling accounts with known access priority.
 
 from __future__ import annotations
 
+import asyncio
 import re
 import threading
 import time
@@ -207,9 +208,23 @@ class AccountPool:
             )
 
     def unregister(self, account_id: str) -> None:
-        """Remove an account from the pool."""
+        """Remove an account from the pool and release any fast_download pools."""
         with self._lock:
-            self._entries.pop(str(account_id), None)
+            removed = self._entries.pop(str(account_id), None)
+        if removed is None or removed.client is None:
+            return
+        try:
+            from module import fast_download  # pylint: disable=import-outside-toplevel
+
+            fast_download.mark_client_pools_closing(removed.client)
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                loop = None
+            if loop is not None and loop.is_running():
+                loop.create_task(fast_download.close_client_pools(removed.client))
+        except Exception:  # pylint: disable=broad-except
+            pass
 
     def has_client(self, client: Any) -> bool:
         """Return True when ``client`` is registered in this account pool."""

@@ -83,6 +83,49 @@ _MAX_CAPTION_CACHE_PER_CHAT = 500
 # pylint: disable = R0902
 
 
+_MAX_COUNTED_MESSAGE_IDS = 4096
+_MAX_TERMINAL_DOWNLOAD_STATUS = 2048
+
+
+class _BoundedIdSet:
+    """FIFO-bounded set of message IDs preventing unbounded TaskNode growth."""
+
+    __slots__ = ("_max_size", "_items")
+
+    def __init__(self, max_size: int = _MAX_COUNTED_MESSAGE_IDS):
+        self._max_size = max(1, int(max_size))
+        self._items: OrderedDict = OrderedDict()
+
+    def add(self, item: Any) -> None:
+        """Insert ``item`` and evict the oldest ID when exceeding capacity."""
+        if item in self._items:
+            self._items.move_to_end(item)
+            return
+        self._items[item] = None
+        while len(self._items) > self._max_size:
+            self._items.popitem(last=False)
+
+    def discard(self, item: Any) -> None:
+        """Remove ``item`` if present."""
+        self._items.pop(item, None)
+
+    def clear(self) -> None:
+        """Remove all tracked IDs."""
+        self._items.clear()
+
+    def __contains__(self, item: Any) -> bool:
+        return item in self._items
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def __iter__(self):
+        return iter(self._items)
+
+    def __bool__(self) -> bool:
+        return bool(self._items)
+
+
 class DownloadStatus(Enum):
     """Download status"""
 
@@ -244,7 +287,7 @@ class TaskNode:
         self.last_skip_reason: str = ""
         self.download_errors: dict = {}
         self.skip_reasons: dict = {}
-        self._counted_message_ids: set = set()
+        self._counted_message_ids: Any = _BoundedIdSet(_MAX_COUNTED_MESSAGE_IDS)
         self.reply_to_message = None
         self.cloud_drive_upload_stat_dict: dict = {}
         self.job_id: Optional[str] = None
@@ -297,6 +340,43 @@ class TaskNode:
     def stop_transmission(self):
         """Stop task"""
         self.is_stop_transmission = True
+
+    def prune_terminal_download_status(
+        self,
+        *,
+        keep_ids: Optional[set] = None,
+        max_terminal: int = _MAX_TERMINAL_DOWNLOAD_STATUS,
+    ) -> int:
+        """Evict terminal Success/Skip entries from ``download_status``.
+
+        Preserves IDs referenced by active ``media_group_ids`` or ``keep_ids``.
+        """
+        statuses = getattr(self, "download_status", None)
+        if not isinstance(statuses, dict) or not statuses:
+            return 0
+        limit = max(0, int(max_terminal))
+        if limit > 0 and len(statuses) <= limit:
+            return 0
+        protected: set = set(keep_ids) if keep_ids else set()
+        groups = getattr(self, "media_group_ids", None)
+        if isinstance(groups, dict):
+            for group_map in list(groups.values()):
+                if isinstance(group_map, dict):
+                    protected.update(group_map.keys())
+        terminal_keys = [
+            msg_id
+            for msg_id, status in list(statuses.items())
+            if status in (DownloadStatus.SuccessDownload, DownloadStatus.SkipDownload)
+            and msg_id not in protected
+        ]
+        excess = len(terminal_keys) - limit
+        if excess <= 0:
+            return 0
+        removed = 0
+        for msg_id in terminal_keys[:excess]:
+            if statuses.pop(msg_id, None) is not None:
+                removed += 1
+        return removed
 
     def stat(self, status: DownloadStatus):
         """
@@ -1548,6 +1628,9 @@ class Application:  # pylint: disable=too-many-public-methods
                     unfinished_ids.add(_idx)
 
             self.chat_download_config[key].ids_to_retry = list(unfinished_ids)
+            prune_fn = getattr(node, "prune_terminal_download_status", None)
+            if callable(prune_fn):
+                prune_fn(keep_ids=unfinished_ids, max_terminal=0)
 
             cfg_idx = config_index_by_key.get(key)
             if value.finish_task and cfg_idx is not None:
@@ -1794,9 +1877,13 @@ class Application:  # pylint: disable=too-many-public-methods
 
             counted = getattr(node, "_counted_message_ids", None)
             if counted is None:
-                counted = set()
+                counted = _BoundedIdSet(_MAX_COUNTED_MESSAGE_IDS)
                 node._counted_message_ids = counted  # pylint: disable=protected-access
             counted.add(message_id)
+            if isinstance(counted, set) and len(counted) > _MAX_COUNTED_MESSAGE_IDS:
+                overflow = len(counted) - _MAX_COUNTED_MESSAGE_IDS
+                for old_id in list(counted)[:overflow]:
+                    counted.discard(old_id)
 
             self.chat_download_config[config_key].last_read_message_id = max(
                 self.chat_download_config[config_key].last_read_message_id, message_id

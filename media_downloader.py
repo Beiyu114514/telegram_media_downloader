@@ -103,7 +103,9 @@ queue: asyncio.Queue = asyncio.Queue()
 _queue_lock = threading.RLock()
 _task_generations: dict[Tuple[str, str], int] = {}
 _queued_entries: dict[Tuple[str, str], Tuple[int, int]] = {}
+_queued_counts: dict[Tuple[str, str], int] = {}
 _active_worker_tasks: set[Tuple[str, str]] = set()
+_active_worker_node_ids: dict[Tuple[str, str], int] = {}
 _active_worker_loops: int = 0
 _upload_queue: Optional[asyncio.Queue] = None
 _active_upload_workers: int = 0
@@ -194,8 +196,9 @@ def invalidate_queued_task(chat_id: Any, message_id: Any) -> None:
     """Bump generation so any queued copy of ``(chat_id, message_id)`` is dropped."""
     key = _queue_key(chat_id, message_id)
     with _queue_lock:
-        _task_generations[key] = _task_generations.get(key, 0) + 1
-        _queued_entries.pop(key, None)
+        was_queued = _queued_entries.pop(key, None) is not None
+        if was_queued or _queued_counts.get(key, 0) > 0 or key in _task_generations:
+            _task_generations[key] = _task_generations.get(key, 0) + 1
 
 
 def invalidate_queued_tasks(pairs: list[Tuple[Any, Any]]) -> None:
@@ -205,8 +208,39 @@ def invalidate_queued_tasks(pairs: list[Tuple[Any, Any]]) -> None:
     with _queue_lock:
         for chat_id, message_id in pairs:
             key = _queue_key(chat_id, message_id)
-            _task_generations[key] = _task_generations.get(key, 0) + 1
-            _queued_entries.pop(key, None)
+            was_queued = _queued_entries.pop(key, None) is not None
+            if was_queued or _queued_counts.get(key, 0) > 0 or key in _task_generations:
+                _task_generations[key] = _task_generations.get(key, 0) + 1
+
+
+_MAX_NODE_NOTE_ENTRIES = 2048
+
+
+def _prune_bounded_note_dict(store: dict) -> None:
+    """Bound per-node error/skip-reason maps against orphaned writes."""
+    while len(store) > _MAX_NODE_NOTE_ENTRIES:
+        try:
+            store.pop(next(iter(store)), None)
+        except StopIteration:
+            break
+
+
+def _clear_node_transient_notes(
+    node: Any, message_id: Any, *, clear_last: bool = True
+) -> None:
+    """Remove per-message error/skip entries without inserting empty keys."""
+    if node is None:
+        return
+    if message_id is not None:
+        errors = getattr(node, "download_errors", None)
+        if isinstance(errors, dict):
+            errors.pop(message_id, None)
+        reasons = getattr(node, "skip_reasons", None)
+        if isinstance(reasons, dict):
+            reasons.pop(message_id, None)
+    if clear_last:
+        node.last_download_error = ""
+        node.last_skip_reason = ""
 
 
 def _set_node_error(node: Any, message_id: Any, error: str) -> None:
@@ -215,7 +249,11 @@ def _set_node_error(node: Any, message_id: Any, error: str) -> None:
         return
     errors = getattr(node, "download_errors", None)
     if isinstance(errors, dict) and message_id is not None:
-        errors[message_id] = error
+        if error:
+            errors[message_id] = error
+            _prune_bounded_note_dict(errors)
+        else:
+            errors.pop(message_id, None)
     node.last_download_error = error
 
 
@@ -225,7 +263,11 @@ def _set_node_skip_reason(node: Any, message_id: Any, reason: str) -> None:
         return
     reasons = getattr(node, "skip_reasons", None)
     if isinstance(reasons, dict) and message_id is not None:
-        reasons[message_id] = reason
+        if reason:
+            reasons[message_id] = reason
+            _prune_bounded_note_dict(reasons)
+        else:
+            reasons.pop(message_id, None)
     node.last_skip_reason = reason
 
 
@@ -701,10 +743,28 @@ async def add_download_task(
         gen = _task_generations.get(qkey, 0) + 1
         _task_generations[qkey] = gen
         _queued_entries[qkey] = (gen, id(node))
+        _queued_counts[qkey] = _queued_counts.get(qkey, 0) + 1
         same_node_replaced = prev_entry is not None and prev_entry[1] == id(node)
     node.download_status[message.id] = DownloadStatus.Downloading
-    task_store.mark_pending(node.chat_id, message.id, node=node)
-    await queue.put((message, node, gen))
+    try:
+        task_store.mark_pending(node.chat_id, message.id, node=node)
+        await queue.put((message, node, gen))
+    except BaseException:
+        with _queue_lock:
+            rem = _queued_counts.get(qkey, 0) - 1
+            if rem > 0:
+                _queued_counts[qkey] = rem
+            else:
+                _queued_counts.pop(qkey, None)
+            cur_entry = _queued_entries.get(qkey)
+            if cur_entry is not None and cur_entry[0] == gen:
+                if prev_entry is not None:
+                    _queued_entries[qkey] = prev_entry
+                else:
+                    _queued_entries.pop(qkey, None)
+            if _queued_counts.get(qkey, 0) <= 0 and qkey not in _queued_entries:
+                _task_generations.pop(qkey, None)
+        raise
     if not same_node_replaced:
         node.total_task += 1
     return True
@@ -801,10 +861,15 @@ async def _run_post_download_upload(  # pylint: disable=too-many-arguments
         ui_file_name = file_name
         if app.hide_file_name:
             ui_file_name = f"****{os.path.splitext(file_name)[-1]}"
-        if await app.upload_file(
-            file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
-        ):
-            node.upload_success_count += 1
+        try:
+            if await app.upload_file(
+                file_name, update_cloud_upload_stat, (node, message.id, ui_file_name)
+            ):
+                node.upload_success_count += 1
+        finally:
+            cloud_stats = getattr(node, "cloud_drive_upload_stat_dict", None)
+            if isinstance(cloud_stats, dict):
+                cloud_stats.pop(message.id, None)
 
     await report_bot_download_status(
         node.bot,
@@ -884,6 +949,7 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
             lease.release()
 
     if getattr(node, "_config_deleted", False):
+        _clear_node_transient_notes(node, message.id, clear_last=False)
         rec = task_store.get_task(node.chat_id, message.id)
         if rec and rec.get("resume_path"):
             resumable_download.remove_resume_part(str(rec["resume_path"]))
@@ -899,6 +965,7 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
 
     node.download_status[message.id] = download_status
     if download_status is DownloadStatus.Paused:
+        _clear_node_transient_notes(node, message.id, clear_last=False)
         album_cb = getattr(node, "album_card_callback", None)
         if callable(album_cb):
             try:
@@ -1031,6 +1098,11 @@ async def download_task(  # pylint: disable=too-many-statements,too-many-locals
             )
         )
 
+    _clear_node_transient_notes(node, message.id, clear_last=False)
+    prune_status = getattr(node, "prune_terminal_download_status", None)
+    if callable(prune_status):
+        prune_status()
+
     album_cb = getattr(node, "album_card_callback", None)
     if callable(album_cb):
         try:
@@ -1132,8 +1204,7 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
     temp_file_name: Optional[str] = None
     backup_path: Optional[str] = None
     orig_msg_id = message.id
-    _set_node_error(node, orig_msg_id, "")
-    _set_node_skip_reason(node, orig_msg_id, "")
+    _clear_node_transient_notes(node, orig_msg_id)
 
     if getattr(node, "is_stop_transmission", False):
         _set_node_error(node, orig_msg_id, "stopped")
@@ -1381,6 +1452,13 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                         download_stat.get_task_pause_reason(node.chat_id, message_id)
                         or "global"
                     )
+                    download_stat.mark_download_paused(
+                        node.chat_id,
+                        message_id,
+                        paused_by=reason,
+                        down_byte=outcome.bytes_written,
+                        total_size=media_size,
+                    )
                     task_store.mark_paused(
                         node.chat_id,
                         message_id,
@@ -1388,13 +1466,6 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                         resume_path=outcome.path,
                         resume_bytes=outcome.bytes_written,
                         node=node,
-                    )
-                    download_stat.mark_download_paused(
-                        node.chat_id,
-                        message_id,
-                        paused_by=reason,
-                        down_byte=outcome.bytes_written,
-                        total_size=media_size,
                     )
                     _restore_backup_file()
                     return DownloadStatus.Paused, None
@@ -1537,14 +1608,14 @@ async def download_media(  # pylint: disable=too-many-return-statements,too-many
                     download_stat.get_task_pause_reason(node.chat_id, message_id)
                     or "global"
                 )
-                task_store.mark_paused(
-                    node.chat_id, message_id, paused_by=reason, node=node
-                )
                 download_stat.mark_download_paused(
                     node.chat_id,
                     message_id,
                     paused_by=reason,
                     total_size=media_size,
+                )
+                task_store.mark_paused(
+                    node.chat_id, message_id, paused_by=reason, node=node
                 )
                 _restore_backup_file()
                 return DownloadStatus.Paused, None
@@ -2136,6 +2207,7 @@ async def _finalize_skipped_worker_item(
         if rec and rec.get("resume_path"):
             resumable_download.remove_resume_part(str(rec["resume_path"]))
     node.download_status[message.id] = DownloadStatus.SkipDownload
+    _clear_node_transient_notes(node, message.id, clear_last=False)
     counted = getattr(node, "_counted_message_ids", None)
     if counted is None:
         counted = set()
@@ -2147,6 +2219,9 @@ async def _finalize_skipped_worker_item(
             app.set_download_id(node, message.id, DownloadStatus.SkipDownload)
         else:
             counted.add(message.id)
+    prune_status = getattr(node, "prune_terminal_download_status", None)
+    if callable(prune_status):
+        prune_status()
     mark_download_finished(
         node.chat_id,
         message.id,
@@ -2272,32 +2347,91 @@ async def worker(
                 drop_stale = False
                 orphan_candidate = False
                 drop_active = False
+                notify_dropped_job = False
                 with _queue_lock:
                     current_gen = _task_generations.get(qkey)
+                    remaining = _queued_counts.get(qkey, 0)
+                    if remaining > 1:
+                        _queued_counts[qkey] = remaining - 1
+                        remaining_after = remaining - 1
+                    else:
+                        _queued_counts.pop(qkey, None)
+                        remaining_after = 0
                     if (
                         gen is not None
                         and current_gen is not None
                         and gen != current_gen
                     ):
                         drop_stale = True
+                        queued_now = _queued_entries.get(qkey)
                         orphan_candidate = (
-                            qkey not in _queued_entries
-                            and qkey not in _active_worker_tasks
+                            queued_now is None and qkey not in _active_worker_tasks
                         )
+                        notify_dropped_job = queued_now is None or queued_now[1] != id(
+                            node
+                        )
+                        if remaining_after == 0 and queued_now is None:
+                            _task_generations.pop(qkey, None)
                     else:
                         queued = _queued_entries.get(qkey)
                         if queued is not None and (gen is None or queued[0] == gen):
                             _queued_entries.pop(qkey, None)
+                        if remaining_after == 0 and qkey not in _queued_entries:
+                            _task_generations.pop(qkey, None)
                         if qkey in _active_worker_tasks:
                             drop_active = True
+                            notify_dropped_job = _active_worker_node_ids.get(
+                                qkey
+                            ) != id(node)
                         else:
                             _active_worker_tasks.add(qkey)
+                            _active_worker_node_ids[qkey] = id(node)
                             active_key = qkey
                 if drop_stale:
                     logger.debug(
                         f"Dropping stale queued task {qkey} "
                         f"(gen={gen}, current={current_gen})"
                     )
+                    if notify_dropped_job:
+                        is_cancelled = download_stat.is_task_cancelled(
+                            node.chat_id, message.id
+                        )
+                        is_paused = download_stat.is_task_paused(
+                            node.chat_id, message.id
+                        )
+                        if is_cancelled:
+                            counted = getattr(node, "_counted_message_ids", None)
+                            if counted is None:
+                                counted = set()
+                                # pylint: disable=protected-access
+                                node._counted_message_ids = counted
+                            if message.id not in counted:
+                                node.stat(DownloadStatus.SkipDownload)
+                                counted.add(message.id)
+                        job_cb = getattr(node, "job_completion_callback", None)
+                        if callable(job_cb):
+                            drop_status = (
+                                DownloadStatus.Paused
+                                if is_paused and not is_cancelled
+                                else DownloadStatus.SkipDownload
+                            )
+                            drop_reason = (
+                                "cancelled"
+                                if is_cancelled
+                                else ("paused" if is_paused else "stale")
+                            )
+                            try:
+                                job_cb(
+                                    node,
+                                    message,
+                                    drop_status,
+                                    file_name="",
+                                    file_size=0,
+                                    skip_reason=drop_reason,
+                                    error="",
+                                )
+                            except Exception:
+                                pass
                     if (
                         orphan_candidate
                         and not download_stat.is_task_cancelled(
@@ -2320,6 +2454,21 @@ async def worker(
                     logger.debug(
                         f"Skipping duplicate queued task {qkey} already active in worker"
                     )
+                    if notify_dropped_job:
+                        job_cb = getattr(node, "job_completion_callback", None)
+                        if callable(job_cb):
+                            try:
+                                job_cb(
+                                    node,
+                                    message,
+                                    DownloadStatus.SkipDownload,
+                                    file_name="",
+                                    file_size=0,
+                                    skip_reason="duplicate_active",
+                                    error="",
+                                )
+                            except Exception:
+                                pass
                     continue
 
                 if getattr(node, "_config_deleted", False):
@@ -2344,11 +2493,11 @@ async def worker(
                         if per_task_paused
                         else "global"
                     ) or "global"
-                    task_store.mark_paused(
-                        node.chat_id, message.id, paused_by=reason, node=node
-                    )
                     download_stat.mark_download_paused(
                         node.chat_id, message.id, paused_by=reason
+                    )
+                    task_store.mark_paused(
+                        node.chat_id, message.id, paused_by=reason, node=node
                     )
                     node.download_status[message.id] = DownloadStatus.Paused
                     album_cb = getattr(node, "album_card_callback", None)
@@ -2402,6 +2551,7 @@ async def worker(
                             if key_to_release is not None:
                                 with _queue_lock:
                                     _active_worker_tasks.discard(key_to_release)
+                                    _active_worker_node_ids.pop(key_to_release, None)
 
                     bg = asyncio.create_task(
                         _run_small_item(target_client, message, node, handed_key)
@@ -2419,6 +2569,7 @@ async def worker(
                 if active_key is not None:
                     with _queue_lock:
                         _active_worker_tasks.discard(active_key)
+                        _active_worker_node_ids.pop(active_key, None)
     finally:
         _active_worker_loops = max(0, _active_worker_loops - 1)
 
@@ -2540,7 +2691,10 @@ async def download_chat_task(
                 reason = (
                     "advertisement" if legacy_ad else f"ad:{ad_decision.primary_rule}"
                 )
-                node.download_status[message.id] = DownloadStatus.SkipDownload
+                if (
+                    message.media_group_id and node.upload_telegram_chat_id
+                ) or message.id in chat_download_config.ids_to_retry:
+                    node.download_status[message.id] = DownloadStatus.SkipDownload
                 node.last_skip_reason = reason
                 mark_download_finished(
                     node.chat_id,
@@ -2568,9 +2722,13 @@ async def download_chat_task(
 
             if app.exec_filter(chat_download_config, meta_data):
                 await _wait_for_scan_queue_capacity(node)
-                await add_download_task(message, node)
+                if not await add_download_task(message, node):
+                    _clear_node_transient_notes(node, message.id, clear_last=False)
             else:
-                node.download_status[message.id] = DownloadStatus.SkipDownload
+                if (
+                    message.media_group_id and node.upload_telegram_chat_id
+                ) or message.id in chat_download_config.ids_to_retry:
+                    node.download_status[message.id] = DownloadStatus.SkipDownload
                 mark_download_finished(
                     node.chat_id,
                     message.id,

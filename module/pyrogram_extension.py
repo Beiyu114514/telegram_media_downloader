@@ -40,7 +40,7 @@ from module.app import (
 from module.download_stat import get_chat_download_stats, get_download_result
 
 _STOCK_GET_DOWNLOAD_RESULT = get_download_result
-from module.fast_download import ResilientSession
+from module.fast_download import ResilientSession, close_client_pools
 from module.flood_wait import record_flood_wait, sleep_with_stop, wait_for_cooldown
 from module.language import Language, _t
 from module.media_filter import resolve_media_info
@@ -326,7 +326,9 @@ async def upload_telegram_chat(
     """Upload telegram chat"""
     # upload telegram
     if node.upload_telegram_chat_id:
-        if download_status is DownloadStatus.SkipDownload and message.media:
+        if download_status is DownloadStatus.FailedDownload or (
+            download_status is DownloadStatus.SkipDownload and message.media
+        ):
             if message.media_group_id:
                 await proc_cache_forward(client, node, message, True, app)
             return
@@ -436,6 +438,37 @@ async def upload_telegram_chat_message(
 
 # pylint: disable=R0912
 async def _upload_signal_message(
+    client: pyrogram.Client,
+    upload_user: pyrogram.Client,
+    app: Application,
+    node: TaskNode,
+    upload_telegram_chat_id: Union[int, str, None],
+    message: pyrogram.types.Message,
+    file_name: Optional[str],
+    caption: Optional[str] = None,
+    text: Optional[str] = None,
+):
+    """Upload a single media/text message and release its upload progress entry."""
+    try:
+        return await _upload_signal_message_impl(
+            client,
+            upload_user,
+            app,
+            node,
+            upload_telegram_chat_id,
+            message,
+            file_name,
+            caption=caption,
+            text=text,
+        )
+    finally:
+        upload_stats = getattr(node, "upload_stat_dict", None)
+        if isinstance(upload_stats, dict):
+            upload_stats.pop(message.id, None)
+
+
+# pylint: disable=R0912
+async def _upload_signal_message_impl(
     client: pyrogram.Client,
     upload_user: pyrogram.Client,
     app: Application,
@@ -965,6 +998,70 @@ async def _upload_telegram_chat_message(
     )
 
 
+_MAX_PENDING_MEDIA_GROUPS = 256
+_MEDIA_GROUP_CACHE_TTL_SECONDS = 3600.0
+_MAX_UPLOAD_STATUS_ENTRIES = 4096
+
+
+def _cleanup_media_group_members_locked(
+    node: TaskNode, group_map: Any, *, preserve_failed: bool = False
+) -> None:
+    """Release per-message upload_status entries belonging to a finalized/evicted album."""
+    upload_status = getattr(node, "upload_status", None)
+    if isinstance(upload_status, dict) and isinstance(group_map, dict):
+        for key in list(group_map.keys()):
+            if preserve_failed and upload_status.get(key) == UploadStatus.FailedUpload:
+                continue
+            upload_status.pop(key, None)
+
+
+def _prune_stale_media_groups_locked(
+    node: TaskNode, now: Optional[float] = None
+) -> None:
+    """Evict expired or overflowing pending media groups so InputSingleMedia cannot leak."""
+    groups = getattr(node, "media_group_ids", None)
+    if not isinstance(groups, dict):
+        return
+    ts_map = getattr(node, "_media_group_timestamps", None)
+    if not isinstance(ts_map, dict):
+        ts_map = {}
+        setattr(node, "_media_group_timestamps", ts_map)
+    cur = time.monotonic() if now is None else now
+    for gid in list(ts_map.keys()):
+        if gid not in groups:
+            ts_map.pop(gid, None)
+    for gid in list(groups.keys()):
+        created_at = ts_map.get(gid)
+        if created_at is None:
+            ts_map[gid] = cur
+            continue
+        if cur - created_at >= _MEDIA_GROUP_CACHE_TTL_SECONDS:
+            evicted = groups.pop(gid, None)
+            ts_map.pop(gid, None)
+            _cleanup_media_group_members_locked(node, evicted)
+    while len(groups) > _MAX_PENDING_MEDIA_GROUPS:
+        oldest_gid = next(iter(groups))
+        evicted = groups.pop(oldest_gid, None)
+        ts_map.pop(oldest_gid, None)
+        _cleanup_media_group_members_locked(node, evicted)
+    upload_status = getattr(node, "upload_status", None)
+    if (
+        isinstance(upload_status, dict)
+        and len(upload_status) > _MAX_UPLOAD_STATUS_ENTRIES
+    ):
+        active_keys: set = set()
+        for gmap in groups.values():
+            if isinstance(gmap, dict):
+                active_keys.update(gmap.keys())
+        excess = len(upload_status) - _MAX_UPLOAD_STATUS_ENTRIES
+        for key in list(upload_status.keys()):
+            if excess <= 0:
+                break
+            if key not in active_keys:
+                upload_status.pop(key, None)
+                excess -= 1
+
+
 # pylint: disable=R0912
 async def forward_multi_media(
     client: pyrogram.Client,
@@ -1018,7 +1115,13 @@ async def forward_multi_media(
                     node.media_group_ids.pop(message.media_group_id, None)
                 return ForwardStatus.FailedForward
             async with node.media_group_ids_lock:
+                _prune_stale_media_groups_locked(node)
                 group_map = node.media_group_ids.setdefault(message.media_group_id, {})
+                ts_map = getattr(node, "_media_group_timestamps", None)
+                if not isinstance(ts_map, dict):
+                    ts_map = {}
+                    setattr(node, "_media_group_timestamps", ts_map)
+                ts_map.setdefault(message.media_group_id, time.monotonic())
                 if not group_map:
                     for it in media_group:
                         group_map[it.id] = None
@@ -1078,6 +1181,9 @@ async def forward_multi_media(
         except Exception as e:
             logger.exception(f"{e}")
         finally:
+            upload_stats = getattr(node, "upload_stat_dict", None)
+            if isinstance(upload_stats, dict):
+                upload_stats.pop(message.id, None)
             if (
                 file_name
                 and message.video
@@ -1163,15 +1269,15 @@ async def proc_cache_forward(
                         item.entities = None
 
         node.media_group_ids.pop(message.media_group_id)
+        ts_map = getattr(node, "_media_group_timestamps", None)
+        if isinstance(ts_map, dict):
+            ts_map.pop(message.media_group_id, None)
         removed_group = media_group
+        _cleanup_media_group_members_locked(
+            node, removed_group, preserve_failed=not multi_media
+        )
 
     forward_status = ForwardStatus.SuccessForward
-
-    async def _restore_group() -> None:
-        if removed_group is None:
-            return
-        async with node.media_group_ids_lock:
-            node.media_group_ids.setdefault(message.media_group_id, removed_group)
 
     reply_to_message_id = None
     message_thread_id = node.topic_id
@@ -1212,15 +1318,10 @@ async def proc_cache_forward(
             if attempt > 0 or not await wait_for_cooldown(
                 node, sleep_func=sleep_with_stop
             ):
-                await _restore_group()
                 node.stat_forward(ForwardStatus.FailedForward, len(multi_media))
                 return ForwardStatus.FailedForward
-        except BaseException:
-            await _restore_group()
-            raise
 
     if not sent:
-        await _restore_group()
         forward_status = ForwardStatus.FailedForward
 
     node.stat_forward(forward_status, len(multi_media))
@@ -2024,6 +2125,14 @@ class HookClient(pyrogram.Client):
         self.is_connected = True
 
         return bool(await self.storage.user_id())
+
+    async def disconnect(self):
+        """Disconnect client and release all pooled fast_download sessions."""
+        try:
+            await close_client_pools(self)
+        except Exception as exc:
+            logger.debug(f"HookClient close_client_pools failed: {exc}")
+        return await super().disconnect()
 
     async def start(self):
         """

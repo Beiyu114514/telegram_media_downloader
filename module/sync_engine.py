@@ -6,6 +6,7 @@ import asyncio
 import json
 import secrets
 import sqlite3
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
@@ -789,6 +790,16 @@ def _safe_record_job_item(*args: Any, **kwargs: Any) -> None:
         pass
 
 
+async def _wait_for_queue_backpressure(node: TaskNode) -> None:
+    """Apply soft queue backpressure when download workers are active."""
+    md = sys.modules.get("media_downloader")
+    wait_fn = (
+        getattr(md, "_wait_for_scan_queue_capacity", None) if md is not None else None
+    )
+    if callable(wait_fn):
+        await wait_fn(node)
+
+
 def _make_completion_callback(  # pylint: disable=too-many-arguments
     job_id: str,
     scope: str,
@@ -796,8 +807,11 @@ def _make_completion_callback(  # pylint: disable=too-many-arguments
     uid_by_msg: dict[int, str],
     failed_ids: set[int],
     paused_ids: set[int],
-    pending_events: dict[int, asyncio.Event],
+    pending_ids: set[int],
+    all_done_event: asyncio.Event,
     queued_inflight: dict[int, str],
+    *,
+    preserve_uid_on_success: bool = False,
 ) -> Callable[..., None]:
     """Build the worker completion hook updating job items and dedup state."""
 
@@ -812,9 +826,16 @@ def _make_completion_callback(  # pylint: disable=too-many-arguments
         error: str = "",
     ) -> None:
         msg_id = int(getattr(message, "id", 0) or 0)
+        keep_uid = (
+            preserve_uid_on_success
+            and download_status is DownloadStatus.SuccessDownload
+        )
+        stored_uid = (
+            uid_by_msg.get(msg_id, "") if keep_uid else uid_by_msg.pop(msg_id, "")
+        )
         file_uid = (
             queued_inflight.pop(msg_id, "")
-            or uid_by_msg.get(msg_id)
+            or stored_uid
             or dedup.extract_file_unique_id(message)
         )
         media_type, _ = resolve_media_info(message)
@@ -877,9 +898,9 @@ def _make_completion_callback(  # pylint: disable=too-many-arguments
                 status="skipped",
                 skip_reason=skip_reason or "skipped",
             )
-        ev = pending_events.pop(msg_id, None)
-        if ev is not None:
-            ev.set()
+        pending_ids.discard(msg_id)
+        if not pending_ids:
+            all_done_event.set()
 
     return _on_done
 
@@ -975,8 +996,17 @@ async def execute_sync_job(
     uid_by_msg: dict[int, str] = {}
     failed_ids: set[int] = set()
     paused_ids: set[int] = set()
-    pending_events: dict[int, asyncio.Event] = {}
+    pending_ids: set[int] = set()
+    all_done_event = asyncio.Event()
+    all_done_event.set()
     queued_inflight: dict[int, str] = {}
+    has_forward_cb = bool(
+        spec.upload_telegram_chat_id
+        and (
+            spec.kind == "both"
+            or (spec.kind == "forward" and spec.has_protected_content)
+        )
+    )
     active_node.job_completion_callback = _make_completion_callback(
         job_id,
         scope,
@@ -984,17 +1014,19 @@ async def execute_sync_job(
         uid_by_msg,
         failed_ids,
         paused_ids,
-        pending_events,
+        pending_ids,
+        all_done_event,
         queued_inflight,
+        preserve_uid_on_success=has_forward_cb,
     )
-    if spec.upload_telegram_chat_id and (
-        spec.kind == "both" or (spec.kind == "forward" and spec.has_protected_content)
-    ):
+    if has_forward_cb:
         fwd_scope = dedup.forward_scope(spec.upload_telegram_chat_id)
 
         def _on_forward_done(_node: TaskNode, message: Any, fwd_status: Any) -> None:
             msg_id = int(getattr(message, "id", 0) or 0)
-            file_uid = uid_by_msg.get(msg_id) or dedup.extract_file_unique_id(message)
+            file_uid = uid_by_msg.pop(msg_id, "") or dedup.extract_file_unique_id(
+                message
+            )
             status_name = getattr(fwd_status, "name", None)
             if status_name == "FailedForward":
                 failed_ids.add(msg_id)
@@ -1204,7 +1236,6 @@ async def execute_sync_job(
                         continue
                     inflight_held.append(file_uid)
 
-                uid_by_msg[msg_id] = file_uid
                 increment_job_counters(job_id, matched_count=1)
 
                 if (
@@ -1280,8 +1311,19 @@ async def execute_sync_job(
                             if file_uid in inflight_held:
                                 inflight_held.remove(file_uid)
                 else:
+                    await _wait_for_queue_backpressure(active_node)
+                    if active_node.is_stop_transmission:
+                        if spec.dedup_enabled and file_uid:
+                            dedup.release_inflight(scope, file_uid)
+                            if file_uid in inflight_held:
+                                inflight_held.remove(file_uid)
+                        final_status = "cancelled"
+                        break
+                    if file_uid:
+                        uid_by_msg[msg_id] = file_uid
                     if wait_for_downloads:
-                        pending_events[msg_id] = asyncio.Event()
+                        pending_ids.add(msg_id)
+                        all_done_event.clear()
                     added = await add_download_fn(item, active_node)
                     if added:
                         if spec.dedup_enabled and file_uid:
@@ -1298,7 +1340,10 @@ async def execute_sync_job(
                             status="queued",
                         )
                     else:
-                        pending_events.pop(msg_id, None)
+                        uid_by_msg.pop(msg_id, None)
+                        pending_ids.discard(msg_id)
+                        if not pending_ids:
+                            all_done_event.set()
                         if spec.dedup_enabled and file_uid:
                             dedup.release_inflight(scope, file_uid)
                             if file_uid in inflight_held:
@@ -1328,11 +1373,15 @@ async def execute_sync_job(
                         )
 
         active_node.is_running = True
-        if wait_for_downloads and pending_events:
-            await asyncio.gather(
-                *(event.wait() for event in list(pending_events.values())),
-                return_exceptions=True,
-            )
+        if wait_for_downloads and pending_ids:
+            while pending_ids and not active_node.is_stop_transmission:
+                try:
+                    await asyncio.wait_for(all_done_event.wait(), timeout=1.0)
+                    break
+                except asyncio.TimeoutError:
+                    if getattr(app, "is_running", True) is False:
+                        break
+                    continue
         if final_status == "completed":
             if failed_ids:
                 final_status = "partial"
@@ -1351,6 +1400,15 @@ async def execute_sync_job(
                 dedup.release_inflight(scope, file_uid)
             for file_uid in list(queued_inflight.values()):
                 dedup.release_inflight(scope, file_uid)
+        inflight_held.clear()
+        seen_ids.clear()
+        if wait_for_downloads or final_status in ("failed", "cancelled"):
+            active_node.job_completion_callback = None
+            if not has_forward_cb or final_status in ("failed", "cancelled"):
+                active_node.forward_completion_callback = None
+            pending_ids.clear()
+            uid_by_msg.clear()
+            queued_inflight.clear()
         unregister_job_runtime(job_id)
         update_job_status(
             job_id, final_status, error=final_error, finished_at=time.time()

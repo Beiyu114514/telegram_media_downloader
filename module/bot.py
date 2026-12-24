@@ -209,6 +209,7 @@ class DownloadBot:
     def add_task_node(self, node: TaskNode):
         """Add task node"""
         with self._get_state_lock():
+            setattr(node, "_bot_registered_at", time.monotonic())
             self.task_node[node.task_id] = node
 
     def remove_task_node(self, task_id: int):
@@ -385,19 +386,62 @@ class DownloadBot:
                 except Exception:
                     pass
 
+    _ORPHAN_UNSTARTED_NODE_TTL = 600.0
+    _STALE_NODE_TTL = 6 * 3600.0
+
+    def _is_orphan_or_stale_node(self, value: TaskNode, now_mono: float) -> bool:
+        """Return True if a non-ListenForward node is permanently stalled/orphaned."""
+        if getattr(value, "task_type", None) is TaskType.ListenForward:
+            return False
+        registered_at = getattr(value, "_bot_registered_at", None)
+        if registered_at is None:
+            setattr(value, "_bot_registered_at", now_mono)
+            return False
+        if (
+            not value.is_running
+            and now_mono - float(registered_at) >= self._ORPHAN_UNSTARTED_NODE_TTL
+        ):
+            return True
+        if value.is_running and now_mono - float(registered_at) >= self._STALE_NODE_TTL:
+            last_reply = float(getattr(value, "last_reply_time", 0.0) or 0.0)
+            if time.time() - last_reply >= self._STALE_NODE_TTL:
+                return True
+        return False
+
+    async def _reap_task_node(self, key: Any, value: TaskNode) -> None:
+        """Flush final status (if running) and remove a finished/orphaned node."""
+        if value.is_running:
+            # Bypass the 1s throttle so the terminal card is not lost
+            # right before the node is removed.
+            try:
+                await report_bot_status(self.bot, value, immediate_reply=True)
+            except Exception as exc:
+                logger.debug(f"Final report_bot_status failed for task {key}: {exc}")
+        self.remove_task_node(key)
+
     async def update_reply_message(self):
         """Update reply message"""
         while self.is_running:
-            for _, value in self.task_node.copy().items():
-                if value.is_running and not value.is_finish():
-                    await report_bot_status(self.bot, value)
+            try:
+                with self._get_state_lock():
+                    snapshot = list(self.task_node.items())
+                for _, value in snapshot:
+                    if value.is_running and not value.is_finish():
+                        await report_bot_status(self.bot, value)
 
-            for key, value in self.task_node.copy().items():
-                if value.is_running and value.is_finish():
-                    # Bypass the 1s throttle so the terminal card is not lost
-                    # right before the node is removed.
-                    await report_bot_status(self.bot, value, immediate_reply=True)
-                    self.remove_task_node(key)
+                now_mono = time.monotonic()
+                with self._get_state_lock():
+                    snapshot = list(self.task_node.items())
+                for key, value in snapshot:
+                    should_reap = (
+                        value.is_stop_transmission
+                        or (value.is_running and value.is_finish())
+                        or self._is_orphan_or_stale_node(value, now_mono)
+                    )
+                    if should_reap:
+                        await self._reap_task_node(key, value)
+            except Exception as exc:
+                logger.warning(f"update_reply_message iteration failed: {exc}")
             await asyncio.sleep(3)
 
     def assign_config(self, _config: dict):
@@ -486,6 +530,8 @@ class DownloadBot:
             f"max_concurrent_transmissions={bot_transmissions}"
         )
 
+        self.is_running = True
+        self.allowed_user_ids = []
         self.app = app
         self.client = client
         self.add_download_task = add_download_task
@@ -645,6 +691,12 @@ class DownloadBot:
         except Exception:
             pass
 
+        if self.reply_task is not None:
+            try:
+                if not self.reply_task.done():
+                    self.reply_task.cancel()
+            except Exception:
+                pass
         self.reply_task = _bot.app.loop.create_task(_bot.update_reply_message())
 
 
@@ -670,6 +722,8 @@ async def stop_download_bot():
     if _bot.reply_task:
         _bot.reply_task.cancel()
     _bot.stop_task("all")
+    with _bot._get_state_lock():  # pylint: disable=protected-access
+        _bot.task_node.clear()
     if _bot.bot:
         await _bot.bot.stop()
     if _bot.monitor_task:
@@ -975,7 +1029,16 @@ async def direct_download(
     node.client = client
 
     _bot.add_task_node(node)
-    await _bot.add_download_task(download_message, node)
+    try:
+        added = await _bot.add_download_task(download_message, node)
+    except BaseException:
+        node.stop_transmission()
+        _bot.remove_task_node(node.task_id)
+        raise
+    if added is False:
+        node.stop_transmission()
+        _bot.remove_task_node(node.task_id)
+        return
     node.is_running = True
 
 
@@ -1134,9 +1197,17 @@ async def _start_range_download(
         )
 
         def _on_download_done(fut):
+            if hasattr(fut, "cancelled") and fut.cancelled():
+                node.stop_transmission()
+                _bot.remove_task_node(node.task_id)
+                return
             try:
                 exc = fut.exception()
-            except (asyncio.CancelledError, AttributeError):
+            except asyncio.CancelledError:
+                node.stop_transmission()
+                _bot.remove_task_node(node.task_id)
+                return
+            except AttributeError:
                 return
             if exc:
                 logger.error(f"Bot download task {node.task_id} failed: {exc}")
@@ -1305,8 +1376,6 @@ async def get_forward_task_node(
         except Exception as exc:
             logger.warning(f"Failed to fetch discussion message: {exc}")
 
-    _bot.add_task_node(node)
-
     node.upload_user = _bot.client
     if not dst_chat.type is pyrogram.enums.ChatType.BOT:
         has_permission = await check_user_permission(_bot.client, me.id, dst_chat.id)
@@ -1321,6 +1390,7 @@ async def get_forward_task_node(
             " use the user account to forward",
         )
 
+    _bot.add_task_node(node)
     return node
 
 
@@ -1460,7 +1530,12 @@ async def forward_msg(node: TaskNode, message_id: int):
     chat_download_config = ChatDownloadConfig()
     chat_download_config.last_read_message_id = message_id
     chat_download_config.download_filter = node.download_filter  # type: ignore
-    await _bot.download_chat_task(_bot.client, chat_download_config, node)
+    try:
+        await _bot.download_chat_task(_bot.client, chat_download_config, node)
+    except BaseException:
+        node.stop_transmission()
+        _bot.remove_task_node(node.task_id)
+        raise
 
 
 async def check_new_messages(
