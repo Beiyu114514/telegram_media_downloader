@@ -754,6 +754,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
     ``mark_closing()``.
     """
 
+    connection: Optional[Any]
     ping_task: Any
     recv_task: Any
 
@@ -1040,41 +1041,45 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             except Exception as exc:
                 _session_log.exception(exc)
 
+    def _build_connection(self, client: Any) -> Any:
+        """Instantiate the MTProto connection for the current client settings."""
+        raw_proto_factory = getattr(client, "protocol_factory", None)
+        proto_factory = (
+            fast_transport.wrap_protocol_factory(raw_proto_factory)
+            if raw_proto_factory is not None
+            else None
+        )
+        conn_factory = getattr(client, "connection_factory", None)
+        if conn_factory is _STOCK_CONNECTION:
+            return fast_transport.FastConnection(
+                dc_id=self.dc_id,
+                test_mode=self.test_mode,
+                ipv6=bool(client.ipv6),
+                proxy=cast(Any, client.proxy),
+                media=self.is_media,
+                protocol_factory=proto_factory,
+                is_cdn=self.is_cdn,
+            )
+        return client.connection_factory(
+            dc_id=self.dc_id,
+            test_mode=self.test_mode,
+            ipv6=bool(client.ipv6),
+            proxy=cast(Any, client.proxy),
+            media=self.is_media,
+            protocol_factory=cast(Any, proto_factory),
+        )
+
     async def start(self) -> None:
         start_failures = 0
         while not getattr(self, "_closing", False):
             if (client := self.client) is None:
                 self._closing = True
                 return
-            raw_proto_factory = getattr(client, "protocol_factory", None)
-            proto_factory = (
-                fast_transport.wrap_protocol_factory(raw_proto_factory)
-                if raw_proto_factory is not None
-                else None
-            )
-            conn_factory = getattr(client, "connection_factory", None)
-            if conn_factory is _STOCK_CONNECTION:
-                self.connection = fast_transport.FastConnection(
-                    dc_id=self.dc_id,
-                    test_mode=self.test_mode,
-                    ipv6=bool(client.ipv6),
-                    proxy=cast(Any, client.proxy),
-                    media=self.is_media,
-                    protocol_factory=proto_factory,
-                    is_cdn=self.is_cdn,
-                )
-            else:
-                self.connection = client.connection_factory(
-                    dc_id=self.dc_id,
-                    test_mode=self.test_mode,
-                    ipv6=bool(client.ipv6),
-                    proxy=cast(Any, client.proxy),
-                    media=self.is_media,
-                    protocol_factory=cast(Any, proto_factory),
-                )
+            connection = self._build_connection(client)
+            self.connection = connection
 
             try:
-                await self.connection.connect()
+                await connection.connect()
                 if getattr(self, "_closing", False):
                     await self._stop_transport()
                     return

@@ -262,6 +262,9 @@ class FastTCP(TCP):
     READ_TIMEOUT = FAST_TCP_READ_TIMEOUT
     STREAM_LIMIT = FAST_TCP_STREAM_LIMIT
 
+    reader: Optional[asyncio.StreamReader]
+    writer: Optional[asyncio.StreamWriter]
+
     async def _connect_via_proxy(self, destination: Tuple[str, int]) -> None:
         scheme = self.proxy.get("scheme")
         if scheme is None:
