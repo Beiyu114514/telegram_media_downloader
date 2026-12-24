@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onDeactivated, reactive, ref, watch } from 'vue'
 import {
   Eye,
   LoaderCircle,
@@ -70,6 +70,7 @@ const errorMessage = ref('')
 const globalAdPolicy = ref<Partial<AdFilterPolicy> | null>(null)
 let previewReqId = 0
 let previewController: AbortController | null = null
+let configController: AbortController | null = null
 
 function abortPreview(): void {
   if (previewController) {
@@ -78,17 +79,32 @@ function abortPreview(): void {
   }
 }
 
+function abortConfig(): void {
+  if (configController) {
+    configController.abort()
+    configController = null
+  }
+}
+
+function cleanupPending(): void {
+  abortPreview()
+  abortConfig()
+  previewReqId++
+  previewLoading.value = false
+}
+
 watch(
   () => props.open,
   (isOpen) => {
-    abortPreview()
-    previewReqId++
-    previewLoading.value = false
+    cleanupPending()
     if (isOpen) {
       errorMessage.value = ''
       preview.value = null
-      void getConfig()
+      const controller = new AbortController()
+      configController = controller
+      void getConfig(controller.signal)
         .then((cfg) => {
+          if (controller.signal.aborted) return
           const ad = cfg.values.ad_filter
           if (ad) {
             globalAdPolicy.value = { ...ad, enabled_packs: [...ad.enabled_packs] }
@@ -97,9 +113,17 @@ watch(
           }
         })
         .catch(() => {})
+        .finally(() => {
+          if (configController === controller) {
+            configController = null
+          }
+        })
     }
   },
 )
+
+onDeactivated(cleanupPending)
+onBeforeUnmount(cleanupPending)
 
 function parseList(raw: string): string[] {
   return raw

@@ -101,6 +101,21 @@ class SubscriptionScheduler:  # pylint: disable=too-many-instance-attributes
             self._sub_locks[sub_id] = lock
         return lock
 
+    def discard_subscription(self, sub_id: str) -> None:
+        """Remove the cached lock for a deleted or obsolete subscription if idle."""
+        lock = self._sub_locks.get(sub_id)
+        if lock is not None and not lock.locked():
+            self._sub_locks.pop(sub_id, None)
+
+    def _prune_stale_locks(self) -> None:
+        """Drop idle locks for subscriptions that no longer exist in SQLite."""
+        if not self._sub_locks:
+            return
+        active_ids = {str(sub["id"]) for sub in subscriptions.list_subscriptions()}
+        for sub_id in list(self._sub_locks.keys()):
+            if str(sub_id) not in active_ids:
+                self.discard_subscription(sub_id)
+
     def is_subscription_running(self, sub_id: str) -> bool:
         """Thread-safely report whether ``sub_id`` is currently executing a tick."""
         with self._running_subs_lock:
@@ -171,6 +186,7 @@ class SubscriptionScheduler:  # pylint: disable=too-many-instance-attributes
         if to_cancel:
             await asyncio.gather(*to_cancel, return_exceptions=True)
         self._active_tasks.clear()
+        self._sub_locks.clear()
         self._task = None
 
     def _coalesce_overdue_on_start(self) -> None:
@@ -222,6 +238,7 @@ class SubscriptionScheduler:  # pylint: disable=too-many-instance-attributes
                         state_db.get_db().prune_history()
                     except Exception as exc:
                         logger.warning(f"DB prune failed: {exc}")
+                    self._prune_stale_locks()
 
                 if (
                     get_download_state() is not DownloadState.StopDownload
@@ -265,6 +282,9 @@ class SubscriptionScheduler:  # pylint: disable=too-many-instance-attributes
         self, sub_id: str
     ) -> Optional[dict[str, Any]]:
         """Execute one subscription tick under a per-subscription non-overlap lock."""
+        if subscriptions.get_subscription(sub_id) is None:
+            self.discard_subscription(sub_id)
+            return None
         lock = self._get_lock(sub_id)
         if lock.locked():
             return None

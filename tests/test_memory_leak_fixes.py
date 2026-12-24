@@ -23,6 +23,7 @@ from module.app import (
     ChatDownloadConfig,
     DownloadStatus,
     TaskNode,
+    TaskType,
     UploadStatus,
     _BoundedIdSet,
 )
@@ -1323,6 +1324,236 @@ class MemoryLeakFixesTestCase(unittest.TestCase):
             captured_coro[0].close()
 
         asyncio.run(_run_pull_closure())
+
+    # 20. SubscriptionScheduler._sub_locks prunes deleted/missing subscriptions
+    def test_20_scheduler_sub_locks_pruned_and_not_allocated_for_missing(self):
+        from module import scheduler as scheduler_module
+        from module import subscriptions
+
+        sched = scheduler_module.SubscriptionScheduler(
+            mock.Mock(), mock.Mock(), mock.AsyncMock()
+        )
+        # Running a nonexistent subscription must NOT allocate a lock
+        res = asyncio.run(sched.run_subscription("nonexistent-sub"))
+        self.assertIsNone(res)
+        self.assertNotIn("nonexistent-sub", sched._sub_locks)
+
+        # Creating & discarding / pruning removes idle locks
+        sub = subscriptions.create_subscription(
+            {
+                "name": "Temp Sub",
+                "chat_id": "-1001",
+                "kind": "download",
+                "schedule": {"type": "interval", "seconds": 3600},
+            }
+        )
+        sched._get_lock(sub["id"])
+        sched._get_lock("orphan-lock")
+        subscriptions.delete_subscription(sub["id"])
+        sched.discard_subscription(sub["id"])
+        self.assertNotIn(sub["id"], sched._sub_locks)
+        sched._prune_stale_locks()
+        self.assertEqual(sched._sub_locks, {})
+
+    # 21. CloudDriveConfig.dir_cache and AccountPool.source_access are LRU-bounded
+    def test_21_dir_cache_and_source_access_lru_bounded(self):
+        from module import cloud_drive
+
+        cfg = cloud_drive.CloudDriveConfig()
+        with mock.patch.object(cloud_drive, "MAX_DIR_CACHE_SIZE", 4):
+            for idx in range(10):
+                cloud_drive._cache_dir_entry(cfg, f"remote:dir/{idx}/", True)
+        self.assertEqual(len(cfg.dir_cache), 4)
+        self.assertNotIn("remote:dir/0/", cfg.dir_cache)
+        self.assertIn("remote:dir/9/", cfg.dir_cache)
+
+        pool = account_pool.AccountPool()
+        pool.register("acc1", mock.Mock())
+        with mock.patch.object(account_pool, "MAX_SOURCE_ACCESS_CACHE", 4):
+            for idx in range(10):
+                pool.record_source_access(
+                    "acc1", f"-100{1000 + idx}", account_pool.ACCESS_ALLOWED
+                )
+        entry = pool._entries["acc1"]
+        self.assertEqual(len(entry.source_access), 4)
+        self.assertNotIn("1000", entry.source_access)
+        self.assertIn("1009", entry.source_access)
+
+    # 22. log_stream replaces app secrets on reload, caches sorted tuple & bounds seeded paths
+    def test_22_log_stream_replaces_app_secrets_and_bounds_seeded_paths(self):
+        from module import log_stream
+
+        log_stream.reset_for_tests()
+        try:
+            log_stream.register_secret("manual_secret_999")
+            app1 = SimpleNamespace(
+                api_hash="old_api_hash_1234",
+                bot_token="",
+                web_login_secret="old_web_secret_1234",
+                proxy={},
+                extra_accounts=[],
+            )
+            log_stream.register_app_secrets(app1)
+            self.assertIn(
+                "[REDACTED]", log_stream.scrub_secrets("val=old_api_hash_1234")
+            )
+            # Rotating app secrets removes old app secrets while preserving manual secrets
+            app2 = SimpleNamespace(
+                api_hash="new_api_hash_5678",
+                bot_token="",
+                web_login_secret="new_web_secret_5678",
+                proxy={},
+                extra_accounts=[],
+            )
+            log_stream.register_app_secrets(app2)
+            self.assertNotIn("old_api_hash_1234", log_stream._sorted_secrets_cache)
+            self.assertIn("new_api_hash_5678", log_stream._sorted_secrets_cache)
+            self.assertIn("manual_secret_999", log_stream._sorted_secrets_cache)
+
+            # Seeded paths capped at MAX_SEEDED_PATHS
+            with mock.patch.object(log_stream, "MAX_SEEDED_PATHS", 3):
+                for idx in range(6):
+                    p = os.path.join(self.tmp.name, f"tdl_{idx}.log")
+                    with open(p, "w", encoding="utf-8") as fh:
+                        fh.write("hello\n")
+                    log_stream.seed_from_file(p)
+                self.assertEqual(len(log_stream._seeded_paths), 3)
+        finally:
+            log_stream.reset_for_tests()
+
+    # 23. start_message_monitor prunes last_message_ids for rules popped externally
+    def test_23_bot_message_monitor_prunes_removed_rule_cursors(self):
+        orig_bot = bot_module._bot
+        bot = bot_module.DownloadBot()
+        bot.is_running = True
+        bot.client = mock.Mock()
+        node1 = TaskNode(chat_id=2301, task_id=1, task_type=TaskType.ListenForward)
+        node1.is_running = True
+        node2 = TaskNode(chat_id=2302, task_id=2, task_type=TaskType.ListenForward)
+        node2.is_running = True
+        bot.listen_forward_chat = {2301: node1, 2302: node2}
+
+        seen_calls: list[tuple[int, int]] = []
+        tick = {"n": 0}
+
+        async def _fake_check(_cli, cid, _node, last_id):
+            seen_calls.append((cid, last_id))
+            return last_id + 10
+
+        async def _fake_sleep(_s):
+            tick["n"] += 1
+            if tick["n"] == 1:
+                # Externally remove chat 2302 (e.g. stop_listen_rule)
+                bot.listen_forward_chat.pop(2302, None)
+            elif tick["n"] == 2:
+                # Re-add chat 2302: must start fresh from 0 (stale cursor was pruned!)
+                bot.listen_forward_chat[2302] = node2
+            else:
+                bot.is_running = False
+
+        try:
+            bot_module._bot = bot
+            with mock.patch.object(
+                bot_module, "check_new_messages", side_effect=_fake_check
+            ), mock.patch.object(bot_module.asyncio, "sleep", side_effect=_fake_sleep):
+                asyncio.run(bot_module.start_message_monitor())
+        finally:
+            bot_module._bot = orig_bot
+
+        # On tick 3, re-added chat 2302 receives last_id=0 (proving stale cursor was purged)
+        calls_2302 = [last_id for cid, last_id in seen_calls if cid == 2302]
+        self.assertEqual(calls_2302, [0, 0])
+
+    # 24. Crypto/proxy executors shut down cleanly & ephemeral DC key cache uses weakref
+    def test_24_executors_shutdown_and_ephemeral_dc_key_cache_weakref(self):
+        import pyrogram
+
+        from module import fast_transport
+
+        # (a) Replacing managed crypto_executor shuts down prior managed executor,
+        # and shutdown_crypto_executor shuts down current & restores original
+        orig_exec = getattr(pyrogram, "crypto_executor", None)
+        orig_workers = fast_download._configured_crypto_workers
+        orig_managed = fast_download._managed_crypto_executor
+        orig_saved = fast_download._original_crypto_executor
+        try:
+            fast_download._configured_crypto_workers = None
+            fast_download._managed_crypto_executor = None
+            fast_download._original_crypto_executor = None
+            fast_download.configure_pyrogram_crypto_executor(2)
+            exec_a = pyrogram.crypto_executor
+            self.assertIsNot(exec_a, orig_exec)
+            fast_download.configure_pyrogram_crypto_executor(3)
+            exec_b = pyrogram.crypto_executor
+            self.assertIsNot(exec_b, exec_a)
+            self.assertTrue(getattr(exec_a, "_shutdown", False))
+            fast_download.shutdown_crypto_executor()
+            self.assertTrue(getattr(exec_b, "_shutdown", False))
+            self.assertIsNone(fast_download._configured_crypto_workers)
+            self.assertIs(pyrogram.crypto_executor, orig_exec)
+            self.assertFalse(getattr(orig_exec, "_shutdown", False))
+        finally:
+            pyrogram.crypto_executor = orig_exec
+            fast_download._configured_crypto_workers = orig_workers
+            fast_download._managed_crypto_executor = orig_managed
+            fast_download._original_crypto_executor = orig_saved
+
+        # (b) Proxy connect executor shuts down and resets cleanly
+        ex = fast_transport._get_proxy_connect_executor()
+        self.assertIsNotNone(ex)
+        fast_transport.shutdown_proxy_connect_executor(wait=False)
+        self.assertIsNone(fast_transport._proxy_connect_executor)
+
+        # (c) Ephemeral in-memory client DC keys do NOT pin client and auto-evict on GC
+        class _MemClient:
+            in_memory = True
+
+        fast_transport.clear_dc_auth_key_cache()
+        mc = _MemClient()
+        weak_mc = weakref.ref(mc)
+        key_bytes = b"k" * 256
+        fast_transport.put_cached_dc_auth_key(mc, 2, False, key_bytes)
+        self.assertEqual(fast_transport.get_cached_dc_auth_key(mc, 2, False), key_bytes)
+        self.assertEqual(len(fast_transport._dc_key_mem_cache), 0)
+        del mc
+        gc.collect()
+        self.assertIsNone(weak_mc())
+        self.assertEqual(len(fast_transport._dc_key_ephemeral_cache), 0)
+
+    # 25. SSE _cache_payload cleared when 0 streams active and not stored for 1 stream
+    def test_25_web_sse_cache_payload_cleared_at_zero_streams(self):
+        app = Application("config.yaml", "data.yaml", "test")
+        app.web_login_secret = ""
+        app.web_host = "127.0.0.1"
+        app.is_running = True
+        flask_app = get_flask_app()
+        flask_app.config["TESTING"] = True
+        flask_app.config["LOGIN_DISABLED"] = True
+        flask_app.config["TMD_AUTH_REQUIRED"] = False
+        flask_app.config["TMD_APPLICATION"] = app
+
+        with web_events._stream_lock:  # pylint: disable=protected-access
+            web_events._active_streams = 1
+            web_events._cache_payload = "stale"
+        web_events._snapshot_payload(hide_file_name=False, application=app)
+        with web_events._stream_lock:  # pylint: disable=protected-access
+            self.assertIsNone(web_events._cache_payload)
+
+            web_events._active_streams = 2
+        web_events._snapshot_payload(hide_file_name=False, application=app)
+        with web_events._stream_lock:  # pylint: disable=protected-access
+            self.assertIsNotNone(web_events._cache_payload)
+            web_events._active_streams = 0
+
+        # Closing last real stream clears _cache_payload
+        with flask_app.test_request_context("/api/v1/events", method="GET"):
+            resp = web_events.events()
+            with web_events._stream_lock:  # pylint: disable=protected-access
+                web_events._cache_payload = '{"cached":true}'
+            resp.close()
+        with web_events._stream_lock:  # pylint: disable=protected-access
+            self.assertEqual(web_events._active_streams, 0)
+            self.assertIsNone(web_events._cache_payload)
 
 
 if __name__ == "__main__":

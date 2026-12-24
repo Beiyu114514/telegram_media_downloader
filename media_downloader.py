@@ -28,6 +28,7 @@ from module import (
     dedup,
     download_stat,
     fast_download,
+    fast_transport,
     resumable_download,
     speed_limiter,
     subscriptions,
@@ -3169,6 +3170,8 @@ def main():
             app.executor.shutdown(wait=False)
         except Exception:
             pass
+        fast_transport.shutdown_proxy_connect_executor(wait=False)
+        fast_download.shutdown_crypto_executor()
         _upload_queue = None
         _pending_uploads = 0
         logger.success(

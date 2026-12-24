@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import {
   ArrowDownToLine,
   Check,
@@ -27,7 +27,7 @@ const props = defineProps<{
 
 const MAX_RENDERED_LINES = 1000
 
-const entries = ref<LogEntry[]>([])
+const entries = shallowRef<LogEntry[]>([])
 const latestId = ref(0)
 const bufferedCount = ref(0)
 const maxBufferSize = ref(1000)
@@ -207,6 +207,12 @@ watch(
       openStream(entries.value.length === 0)
     } else {
       closeStream()
+      clearTimers()
+      if (!isActive) {
+        entries.value = []
+        latestId.value = 0
+        droppedNotice.value = false
+      }
     }
   },
   { immediate: true },

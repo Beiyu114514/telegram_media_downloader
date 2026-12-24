@@ -12,8 +12,11 @@ import asyncio
 import re
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Iterable, Optional
+
+MAX_SOURCE_ACCESS_CACHE = 4096
 
 HEALTH_HEALTHY = "healthy"
 HEALTH_DEGRADED = "degraded"
@@ -125,7 +128,7 @@ class _PoolAccountEntry:  # pylint: disable=too-many-instance-attributes
     max_connections: int = 5
     is_premium: bool = False
     last_selected: float = 0.0
-    source_access: dict[str, str] = field(default_factory=dict)
+    source_access: OrderedDict[str, str] = field(default_factory=OrderedDict)
 
 
 class AccountLease:
@@ -259,6 +262,13 @@ class AccountPool:
             entry = self._entries.get(str(account_id))
             if entry is not None:
                 entry.source_access[norm] = state
+                if isinstance(entry.source_access, OrderedDict):
+                    entry.source_access.move_to_end(norm)
+                while len(entry.source_access) > MAX_SOURCE_ACCESS_CACHE:
+                    if isinstance(entry.source_access, OrderedDict):
+                        entry.source_access.popitem(last=False)
+                    else:
+                        entry.source_access.pop(next(iter(entry.source_access)), None)
 
     def mark_flood_wait(
         self, account_id: str, seconds: float, *, now: Optional[float] = None

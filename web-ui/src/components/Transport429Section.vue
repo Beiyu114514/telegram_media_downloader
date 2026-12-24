@@ -63,7 +63,17 @@ const noticeMsg = ref('')
 let pollTimer: ReturnType<typeof setInterval> | null = null
 let noticeTimer: ReturnType<typeof setTimeout> | null = null
 
+let statusController: AbortController | null = null
+
+function abortStatusFetch(): void {
+  if (statusController) {
+    statusController.abort()
+    statusController = null
+  }
+}
+
 function stopPolling(): void {
+  abortStatusFetch()
   if (pollTimer !== null) {
     clearInterval(pollTimer)
     pollTimer = null
@@ -79,11 +89,17 @@ function clearNoticeTimer(): void {
 
 async function fetchStatus(): Promise<void> {
   if (loading.value) return
+  abortStatusFetch()
+  const controller = new AbortController()
+  statusController = controller
   loading.value = true
   errorMsg.value = ''
   try {
-    status.value = await getTransportStatus()
+    const next = await getTransportStatus(controller.signal)
+    if (controller.signal.aborted) return
+    status.value = next
   } catch (err) {
+    if (controller.signal.aborted) return
     if (!(err instanceof ApiError && err.status === 401)) {
       errorMsg.value =
         err instanceof ApiError && err.status === 403 && err.code === 'auth_required'
@@ -91,6 +107,9 @@ async function fetchStatus(): Promise<void> {
           : t('transport.load_error')
     }
   } finally {
+    if (statusController === controller) {
+      statusController = null
+    }
     loading.value = false
   }
 }

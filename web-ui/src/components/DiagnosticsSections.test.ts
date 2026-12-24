@@ -193,9 +193,17 @@ describe('LiveLogsSection', () => {
     expect(mockedApi.clearLogs).toHaveBeenCalledTimes(1)
     expect(wrapper.text()).not.toContain('429 (transport flood)')
 
-    // Switching tab off closes the active SSE stream.
+    // Switching tab off closes the active SSE stream and releases rendered entries.
     await wrapper.setProps({ active: false })
     expect(closeSpy).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).not.toContain('429 (transport flood)')
+
+    // Re-activating tab opens a fresh stream from afterId=0.
+    await wrapper.setProps({ active: true })
+    expect(mockedEvents.createLogStream).toHaveBeenCalledTimes(3)
+    expect(mockedEvents.createLogStream).toHaveBeenLastCalledWith(
+      expect.objectContaining({ afterId: 0 }),
+    )
     wrapper.unmount()
   })
 })

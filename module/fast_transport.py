@@ -28,11 +28,12 @@ import struct
 import sys
 import threading
 import time
+import weakref
 from binascii import crc32
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from io import BytesIO
-from typing import Any, Dict, List, Optional, Tuple, Type, cast
+from typing import Any, Callable, Dict, List, Optional, Tuple, Type, cast
 
 import pyrogram
 import socks
@@ -156,6 +157,19 @@ def _get_proxy_connect_executor() -> ThreadPoolExecutor:
         return _proxy_connect_executor
 
 
+def shutdown_proxy_connect_executor(*, wait: bool = False) -> None:
+    """Shut down and clear the SOCKS5 proxy connect thread pool cleanly."""
+    global _proxy_connect_executor  # pylint: disable=global-statement
+    with _proxy_exec_lock:
+        executor = _proxy_connect_executor
+        _proxy_connect_executor = None
+    if executor is not None:
+        try:
+            executor.shutdown(wait=wait)
+        except Exception:
+            pass
+
+
 def create_event_loop() -> asyncio.AbstractEventLoop:
     """Create a ``uvloop`` event loop on POSIX when available, else stdlib."""
     if sys.platform != "win32":
@@ -229,6 +243,18 @@ def tune_socket(sock: Any) -> None:
             pass
 
 
+def _consume_proxy_connect_future(
+    done_fut: asyncio.Future[Any],
+    aborted: threading.Event,
+    close_fn: Callable[[], None],
+) -> None:
+    """Consume executor future exceptions and close aborted proxy sockets."""
+    if not done_fut.cancelled():
+        done_fut.exception()
+    if aborted.is_set():
+        close_fn()
+
+
 class FastTCP(TCP):
     """Drop-in ``TCP`` base using 4 MiB ``StreamReader`` and single ``readexactly``."""
 
@@ -298,7 +324,9 @@ class FastTCP(TCP):
         loop = asyncio.get_running_loop()
         fut = loop.run_in_executor(_get_proxy_connect_executor(), _connect_blocking)
         fut.add_done_callback(
-            lambda _done: _close_sock_once() if aborted.is_set() else None
+            lambda done_fut: _consume_proxy_connect_future(
+                done_fut, aborted, _close_sock_once
+            )
         )
         try:
             await fut
@@ -763,6 +791,9 @@ class FastConnection(Connection):  # pylint: disable=too-many-instance-attribute
 
 _dc_key_lock = threading.RLock()
 _dc_key_mem_cache: Dict[Tuple[str, int, bool, bool], bytes] = {}
+_dc_key_ephemeral_cache: (
+    "weakref.WeakKeyDictionary[Any, Dict[Tuple[int, bool, bool], bytes]]"
+) = weakref.WeakKeyDictionary()
 
 
 def _dc_key_db_path(client: Any) -> Optional[str]:
@@ -777,12 +808,54 @@ def _dc_key_db_path(client: Any) -> Optional[str]:
     return os.path.join(str(workdir), f"{safe_name}.dc_keys.sqlite")
 
 
-def _dc_key_namespace(client: Any) -> str:
-    """Return a stable cache namespace key for ``client``."""
+def _dc_key_namespace(client: Any) -> Optional[str]:
+    """Return a stable cache namespace key for disk-backed clients, or None."""
     path = _dc_key_db_path(client)
     if path:
         return os.path.abspath(path)
-    return f"mem:{id(client)}"
+    return None
+
+
+def _ephemeral_get_locked(
+    client: Any, subkey: Tuple[int, bool, bool]
+) -> Optional[bytes]:
+    """Read an in-memory client DC auth key from the WeakKeyDictionary cache."""
+    if client is None:
+        return None
+    try:
+        bucket = _dc_key_ephemeral_cache.get(client)
+    except TypeError:
+        return _dc_key_mem_cache.get((f"mem:{id(client)}", *subkey))
+    return bucket.get(subkey) if bucket is not None else None
+
+
+def _ephemeral_put_locked(
+    client: Any, subkey: Tuple[int, bool, bool], auth_key: bytes
+) -> None:
+    """Store an in-memory client DC auth key without pinning ``client``."""
+    if client is None:
+        return
+    try:
+        bucket = _dc_key_ephemeral_cache.get(client)
+        if bucket is None:
+            bucket = {}
+            _dc_key_ephemeral_cache[client] = bucket
+        bucket[subkey] = auth_key
+    except TypeError:
+        _dc_key_mem_cache[(f"mem:{id(client)}", *subkey)] = auth_key
+
+
+def _ephemeral_delete_locked(client: Any, subkey: Tuple[int, bool, bool]) -> None:
+    """Remove an in-memory client DC auth key from the WeakKeyDictionary cache."""
+    if client is None:
+        return
+    try:
+        bucket = _dc_key_ephemeral_cache.get(client)
+    except TypeError:
+        _dc_key_mem_cache.pop((f"mem:{id(client)}", *subkey), None)
+        return
+    if bucket is not None:
+        bucket.pop(subkey, None)
 
 
 def _ensure_dc_key_table(conn: sqlite3.Connection) -> None:
@@ -803,9 +876,12 @@ def get_cached_dc_auth_key(
     client: Any, dc_id: int, test_mode: bool, *, is_cdn: bool = False
 ) -> Optional[bytes]:
     """Look up a previously exported cross-DC/CDN ``auth_key``."""
+    subkey = (int(dc_id), bool(test_mode), bool(is_cdn))
     ns = _dc_key_namespace(client)
-    key = (ns, int(dc_id), bool(test_mode), bool(is_cdn))
     with _dc_key_lock:
+        if ns is None:
+            return _ephemeral_get_locked(client, subkey)
+        key = (ns, *subkey)
         cached = _dc_key_mem_cache.get(key)
         if cached is not None:
             return cached
@@ -859,9 +935,13 @@ def put_cached_dc_auth_key(
     """Persist an exported cross-DC/CDN ``auth_key`` inside ``sessions/`` (0600)."""
     if not auth_key or len(auth_key) != 256:
         return
+    subkey = (int(dc_id), bool(test_mode), bool(is_cdn))
     ns = _dc_key_namespace(client)
-    key = (ns, int(dc_id), bool(test_mode), bool(is_cdn))
     with _dc_key_lock:
+        if ns is None:
+            _ephemeral_put_locked(client, subkey, bytes(auth_key))
+            return
+        key = (ns, *subkey)
         _dc_key_mem_cache[key] = bytes(auth_key)
         db_path = _dc_key_db_path(client)
         if not db_path:
@@ -900,10 +980,13 @@ def delete_cached_dc_auth_key(
     client: Any, dc_id: int, test_mode: bool, *, is_cdn: bool = False
 ) -> None:
     """Evict an invalidated cross-DC/CDN ``auth_key`` (e.g. after 404 Unauthorized)."""
+    subkey = (int(dc_id), bool(test_mode), bool(is_cdn))
     ns = _dc_key_namespace(client)
-    key = (ns, int(dc_id), bool(test_mode), bool(is_cdn))
     with _dc_key_lock:
-        _dc_key_mem_cache.pop(key, None)
+        if ns is None:
+            _ephemeral_delete_locked(client, subkey)
+            return
+        _dc_key_mem_cache.pop((ns, *subkey), None)
         db_path = _dc_key_db_path(client)
         if not db_path or not os.path.exists(db_path):
             return
@@ -927,6 +1010,7 @@ def clear_dc_auth_key_cache() -> None:
     """Clear in-memory cross-DC auth key cache (tests/shutdown)."""
     with _dc_key_lock:
         _dc_key_mem_cache.clear()
+        _dc_key_ephemeral_cache.clear()
 
 
 def _decode_tl_bytes_slice(

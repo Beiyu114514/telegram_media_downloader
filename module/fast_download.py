@@ -116,6 +116,8 @@ _FATAL_FILE_ERRORS = (FileReferenceExpired, BadRequest, VolumeLocNotFound)
 
 _crypto_lock = threading.Lock()
 _configured_crypto_workers: Optional[int] = None
+_managed_crypto_executor: Optional[ThreadPoolExecutor] = None
+_original_crypto_executor: Optional[Any] = None
 _pool_registry_lock = threading.Lock()
 _client_pools: "weakref.WeakKeyDictionary[Any, dict[int, _DCSessionPool]]" = (
     weakref.WeakKeyDictionary()
@@ -596,21 +598,63 @@ def effective_dc_pool_size(max_concurrent_transmissions: int) -> int:
 
 def configure_pyrogram_crypto_executor(max_workers: Optional[int] = None) -> int:
     """Upgrade Pyrogram's single-threaded ``crypto_executor`` to a worker pool."""
-    global _configured_crypto_workers  # pylint: disable=global-statement
+    # pylint: disable=global-statement
+    global _configured_crypto_workers, _managed_crypto_executor
+    global _original_crypto_executor
     target = (
         int(max_workers)
         if max_workers is not None and int(max_workers) >= 1
         else min(max(os.cpu_count() or 2, 2), 8)
     )
+    old_managed: Optional[ThreadPoolExecutor] = None
     with _crypto_lock:
-        if _configured_crypto_workers == target:
+        current = getattr(pyrogram, "crypto_executor", None)
+        if (
+            _configured_crypto_workers == target
+            and _managed_crypto_executor is not None
+            and current is _managed_crypto_executor
+        ):
             return target
-        pyrogram.crypto_executor = ThreadPoolExecutor(
+        if (
+            _original_crypto_executor is None
+            and current is not _managed_crypto_executor
+        ):
+            _original_crypto_executor = current
+        old_managed = _managed_crypto_executor
+        new_executor = ThreadPoolExecutor(
             max_workers=target,
             thread_name_prefix="PyrogramCrypto",
         )
+        pyrogram.crypto_executor = new_executor
+        _managed_crypto_executor = new_executor
         _configured_crypto_workers = target
-        return target
+    if old_managed is not None:
+        try:
+            old_managed.shutdown(wait=False)
+        except Exception:
+            pass
+    return target
+
+
+def shutdown_crypto_executor() -> None:
+    """Shut down the managed Pyrogram crypto executor and restore the original."""
+    # pylint: disable=global-statement
+    global _configured_crypto_workers, _managed_crypto_executor
+    with _crypto_lock:
+        old_managed = _managed_crypto_executor
+        _managed_crypto_executor = None
+        _configured_crypto_workers = None
+        if (
+            old_managed is not None
+            and _original_crypto_executor is not None
+            and getattr(pyrogram, "crypto_executor", None) is old_managed
+        ):
+            pyrogram.crypto_executor = _original_crypto_executor
+    if old_managed is not None:
+        try:
+            old_managed.shutdown(wait=False)
+        except Exception:
+            pass
 
 
 def build_input_file_location(file_id: FileId) -> Any:
@@ -2318,6 +2362,7 @@ async def close_all_pools() -> None:
             await pool.close()
         except Exception:
             pass
+    fast_transport.clear_dc_auth_key_cache()
 
 
 def _adjust_active_files(client: Any, delta: int) -> int:

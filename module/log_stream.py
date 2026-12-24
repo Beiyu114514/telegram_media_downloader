@@ -12,7 +12,7 @@ import os
 import re
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from typing import Any, Deque, Dict, List, Optional, Tuple
 
 MAX_BUFFERED_LINES = 1000
@@ -36,11 +36,14 @@ _lock = threading.Lock()
 _condition = threading.Condition(_lock)
 _buffer: Deque[Dict[str, Any]] = deque(maxlen=MAX_BUFFERED_LINES)
 _next_id = 1
+MAX_SEEDED_PATHS = 32
 _installed_loguru_id: Optional[int] = None
 _installed_loguru_level: str = "DEBUG"
 _installed_stdlib_handler: Optional[logging.Handler] = None
-_seeded_paths: set[str] = set()
+_seeded_paths: OrderedDict[str, None] = OrderedDict()
 _registered_secrets: set[str] = set()
+_app_secrets: set[str] = set()
+_sorted_secrets_cache: Tuple[str, ...] = ()
 _tls = threading.local()
 
 _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
@@ -73,6 +76,13 @@ _SECRET_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
 )
 
 
+def _rebuild_sorted_secrets_locked() -> None:
+    """Recompute cached descending-length secret tuple while holding ``_lock``."""
+    global _sorted_secrets_cache  # pylint: disable=global-statement
+    combined = _registered_secrets | _app_secrets
+    _sorted_secrets_cache = tuple(sorted(combined, key=len, reverse=True))
+
+
 def register_secret(value: Any) -> None:
     """Register a runtime secret literal to be masked out of all log entries."""
     if not isinstance(value, str):
@@ -81,27 +91,47 @@ def register_secret(value: Any) -> None:
     if len(cleaned) < 6:
         return
     with _lock:
-        _registered_secrets.add(cleaned)
+        if cleaned not in _registered_secrets:
+            _registered_secrets.add(cleaned)
+            _rebuild_sorted_secrets_locked()
 
 
-def register_app_secrets(app: Any) -> None:
-    """Register known sensitive credentials from an Application instance."""
-    if app is None:
-        return
+def _collect_app_secrets(app: Any) -> set[str]:
+    """Extract sanitized secret strings currently configured on ``app``."""
+    collected: set[str] = set()
+
+    def _add(val: Any) -> None:
+        if isinstance(val, str):
+            cleaned = val.strip()
+            if len(cleaned) >= 6:
+                collected.add(cleaned)
+
     for attr in ("api_hash", "bot_token", "web_login_secret"):
-        register_secret(getattr(app, attr, None))
+        _add(getattr(app, attr, None))
     proxy = getattr(app, "proxy", None)
     if isinstance(proxy, dict):
-        register_secret(proxy.get("password"))
+        _add(proxy.get("password"))
     extra_accounts = getattr(app, "extra_accounts", None)
     if isinstance(extra_accounts, list):
         for acc in extra_accounts:
             if isinstance(acc, dict):
                 for key in ("api_hash", "bot_token", "session_string"):
-                    register_secret(acc.get(key))
+                    _add(acc.get(key))
                 acc_proxy = acc.get("proxy")
                 if isinstance(acc_proxy, dict):
-                    register_secret(acc_proxy.get("password"))
+                    _add(acc_proxy.get("password"))
+    return collected
+
+
+def register_app_secrets(app: Any) -> None:
+    """Replace application-scoped secrets from an Application instance."""
+    if app is None:
+        return
+    fresh = _collect_app_secrets(app)
+    with _lock:
+        _app_secrets.clear()
+        _app_secrets.update(fresh)
+        _rebuild_sorted_secrets_locked()
 
 
 def scrub_secrets(text: str) -> str:
@@ -109,7 +139,7 @@ def scrub_secrets(text: str) -> str:
     if not text:
         return text
     with _lock:
-        secrets_snapshot = sorted(_registered_secrets, key=len, reverse=True)
+        secrets_snapshot = _sorted_secrets_cache
     result = text
     for secret in secrets_snapshot:
         if secret in result:
@@ -257,7 +287,10 @@ def seed_from_file(log_path: str, max_lines: int = 200) -> int:
             return 0
         if not os.path.isfile(real):
             return 0
-        _seeded_paths.add(real)
+        _seeded_paths[real] = None
+        _seeded_paths.move_to_end(real)
+        while len(_seeded_paths) > MAX_SEEDED_PATHS:
+            _seeded_paths.popitem(last=False)
     try:
         file_size = os.path.getsize(real)
         offset = max(0, file_size - SEED_TAIL_BYTES)
@@ -377,9 +410,11 @@ def stats() -> Dict[str, int]:
 
 def reset_for_tests() -> None:
     """Clear buffer contents and reset sequence ID (for unit tests only)."""
-    global _next_id  # pylint: disable=global-statement
+    global _next_id, _sorted_secrets_cache  # pylint: disable=global-statement
     with _lock:
         _buffer.clear()
         _next_id = 1
         _seeded_paths.clear()
         _registered_secrets.clear()
+        _app_secrets.clear()
+        _sorted_secrets_cache = ()

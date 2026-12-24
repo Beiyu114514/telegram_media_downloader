@@ -1622,17 +1622,30 @@ async def start_message_monitor():
     last_message_ids: dict = {}
     while _bot.is_running:
         try:
-            for chat_id, node in list(_bot.listen_forward_chat.items()):
+            with _bot._get_state_lock():  # pylint: disable=protected-access
+                active_items = list(_bot.listen_forward_chat.items())
+            active_chat_ids = {cid for cid, _ in active_items}
+            for stale_cid in [
+                cid for cid in last_message_ids if cid not in active_chat_ids
+            ]:
+                last_message_ids.pop(stale_cid, None)
+            for chat_id, node in active_items:
                 if not node.is_running or node.is_stop_transmission:
-                    _bot.listen_forward_chat.pop(chat_id, None)
+                    with _bot._get_state_lock():  # pylint: disable=protected-access
+                        if _bot.listen_forward_chat.get(chat_id) is node:
+                            _bot.listen_forward_chat.pop(chat_id, None)
                     last_message_ids.pop(chat_id, None)
                     continue
                 last_id = last_message_ids.get(chat_id, 0)
                 new_last_id = await check_new_messages(
                     _bot.client, chat_id, node, last_id
                 )
-                if _bot.listen_forward_chat.get(chat_id) is node:
+                with _bot._get_state_lock():  # pylint: disable=protected-access
+                    still_active = _bot.listen_forward_chat.get(chat_id) is node
+                if still_active:
                     last_message_ids[chat_id] = new_last_id
+                else:
+                    last_message_ids.pop(chat_id, None)
         except Exception as e:
             logger.exception(f"Error in message monitor: {e}")
         await asyncio.sleep(60)
@@ -1640,13 +1653,14 @@ async def start_message_monitor():
 
 def _register_listen_node(node: TaskNode):
     """Persist ListenForward rule into SQLite subscriptions and wake scheduler."""
-    if node.chat_id in _bot.listen_forward_chat:
-        existing_node = _bot.listen_forward_chat[node.chat_id]
-        existing_node.stop_transmission()
-        _bot.remove_task_node(existing_node.task_id)
+    with _bot._get_state_lock():  # pylint: disable=protected-access
+        if node.chat_id in _bot.listen_forward_chat:
+            existing_node = _bot.listen_forward_chat[node.chat_id]
+            existing_node.stop_transmission()
+            _bot.remove_task_node(existing_node.task_id)
 
-    node.is_running = True
-    _bot.listen_forward_chat[node.chat_id] = node
+        node.is_running = True
+        _bot.listen_forward_chat[node.chat_id] = node
 
     scheduler = getattr(_bot.app, "scheduler", None)
     if scheduler is not None and node.upload_telegram_chat_id is not None:
@@ -1661,7 +1675,9 @@ def _register_listen_node(node: TaskNode):
                 ),
                 custom_filter=str(getattr(node, "download_filter", "") or ""),
             )
-            _bot.listen_forward_chat.pop(node.chat_id, None)
+            with _bot._get_state_lock():  # pylint: disable=protected-access
+                if _bot.listen_forward_chat.get(node.chat_id) is node:
+                    _bot.listen_forward_chat.pop(node.chat_id, None)
             _bot.remove_task_node(node.task_id)
             scheduler.wake()
             return

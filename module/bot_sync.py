@@ -355,6 +355,10 @@ async def handle_sub_command(  # pylint: disable=too-many-locals,too-many-statem
             subscriptions.update_subscription(sub_id, {"enabled": True})
         elif action == "del":
             subscriptions.delete_subscription(sub_id)
+            if scheduler is not None:
+                discard_fn = getattr(scheduler, "discard_subscription", None)
+                if callable(discard_fn):
+                    discard_fn(sub_id)
         elif action == "run" and scheduler is not None:
             spawn_sub = getattr(scheduler, "spawn_subscription", None)
             if callable(spawn_sub):
@@ -517,7 +521,12 @@ async def handle_sync_callback(
                 sub_id, {"enabled": not existing["enabled"]}
             )
     elif data.startswith("sub:del:"):
-        subscriptions.delete_subscription(data.split(":", 2)[2])
+        del_id = data.split(":", 2)[2]
+        subscriptions.delete_subscription(del_id)
+        if scheduler is not None:
+            discard_fn = getattr(scheduler, "discard_subscription", None)
+            if callable(discard_fn):
+                discard_fn(del_id)
     elif data.startswith("sub:run:"):
         sub_id = data.split(":", 2)[2]
         if scheduler is not None:

@@ -10,6 +10,7 @@ import re
 import tempfile
 import threading
 from asyncio import subprocess
+from collections import OrderedDict
 from typing import Any, Callable, Optional
 from zipfile import ZIP_DEFLATED, ZipFile
 
@@ -90,6 +91,24 @@ def _strip_aligo_path(remote_dir: str) -> str:
     return "/" + "/".join(parts) if parts else "/"
 
 
+MAX_DIR_CACHE_SIZE = 2048
+
+
+def _cache_dir_entry(
+    drive_config: "CloudDriveConfig", remote_dir: str, value: Any
+) -> None:
+    """Insert a remote directory cache entry while enforcing LRU size cap."""
+    cache = drive_config.dir_cache
+    cache[remote_dir] = value
+    if isinstance(cache, OrderedDict):
+        cache.move_to_end(remote_dir)
+    while len(cache) > MAX_DIR_CACHE_SIZE:
+        if isinstance(cache, OrderedDict):
+            cache.popitem(last=False)
+        else:
+            cache.pop(next(iter(cache)), None)
+
+
 # pylint: disable = R0902
 class CloudDriveConfig:
     """Rclone Config"""
@@ -115,7 +134,7 @@ class CloudDriveConfig:
         )
         self.remote_dir = remote_dir
         self.upload_adapter = upload_adapter
-        self.dir_cache: dict = {}  # for remote mkdir
+        self.dir_cache: OrderedDict = OrderedDict()  # for remote mkdir
         self.total_upload_success_file_count = 0
         self.aligo = None
         self._state_lock = threading.Lock()
@@ -276,10 +295,10 @@ class CloudDrive:
                 if not ok:
                     return False
                 if lock is None:
-                    drive_config.dir_cache[remote_dir] = True
+                    _cache_dir_entry(drive_config, remote_dir, True)
                 else:
                     with lock:
-                        drive_config.dir_cache[remote_dir] = True
+                        _cache_dir_entry(drive_config, remote_dir, True)
 
             file_path = local_file_path
             if drive_config.before_upload_file_zip:
@@ -375,10 +394,10 @@ class CloudDrive:
                     logger.error(f"failed to create or locate aligo dir: {remote_dir}")
                     return False
                 if lock is None:
-                    drive_config.dir_cache[remote_dir] = folder_id
+                    _cache_dir_entry(drive_config, remote_dir, folder_id)
                 else:
                     with lock:
-                        drive_config.dir_cache[remote_dir] = folder_id
+                        _cache_dir_entry(drive_config, remote_dir, folder_id)
 
             file_paths = []
             if drive_config.before_upload_file_zip:

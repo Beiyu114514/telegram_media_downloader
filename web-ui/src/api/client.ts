@@ -215,8 +215,8 @@ export function control(action: 'pause' | 'resume'): Promise<Summary> {
   })
 }
 
-export function getConfig(): Promise<ConfigResponse> {
-  return request<ConfigResponse>('/api/v1/config')
+export function getConfig(signal?: AbortSignal): Promise<ConfigResponse> {
+  return request<ConfigResponse>('/api/v1/config', { signal })
 }
 
 export function updateConfig(

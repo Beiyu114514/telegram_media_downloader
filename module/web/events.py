@@ -1,9 +1,10 @@
 """Server-Sent Events stream for live download updates."""
 
+import hashlib
 import json
 import threading
 import time
-from typing import Optional
+from typing import Any, Optional, Tuple
 
 from flask import Blueprint, Response, current_app, jsonify, request
 from flask_login import current_user, login_required
@@ -79,11 +80,51 @@ def _snapshot_payload(
         sort_keys=True,
     )
     with _stream_lock:
-        _cache_payload = payload
-        _cache_time = now
-        _cache_hide_flag = hide_file_name
-        _cache_app_id = app_id
+        if _active_streams > 1:
+            _cache_payload = payload
+            _cache_time = now
+            _cache_hide_flag = hide_file_name
+            _cache_app_id = app_id
+        else:
+            _cache_payload = None
+            _cache_time = 0.0
     return payload
+
+
+def _make_sse_response(body: Any, on_close: Any = None) -> Response:
+    """Build an SSE response with standard no-cache/no-buffering headers."""
+    resp = Response(body, mimetype="text/event-stream")
+    if on_close is not None:
+        resp.call_on_close(on_close)
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["X-Accel-Buffering"] = "no"
+    return resp
+
+
+def _parse_log_stream_params() -> (
+    Tuple[Optional[Tuple[int, str, str]], Optional[Tuple[Any, int]]]
+):
+    """Validate and parse query/header filters for the live log SSE stream."""
+    raw_after = request.args.get("after_id") or request.headers.get("Last-Event-ID")
+    level = request.args.get("level", "").strip().upper()
+    query = request.args.get("q", "")[:256]
+    try:
+        cursor = int(raw_after) if raw_after not in (None, "") else 0
+    except ValueError:
+        return None, (
+            jsonify(
+                {"error": "invalid_request", "message": "after_id must be an integer"}
+            ),
+            400,
+        )
+    if level and level not in log_stream.VALID_LOG_LEVELS:
+        return None, (
+            jsonify(
+                {"error": "invalid_request", "message": "unsupported log level filter"}
+            ),
+            400,
+        )
+    return (cursor, level, query), None
 
 
 @events_bp.route("/events")
@@ -103,10 +144,7 @@ def events():
         )
 
     if request.method == "HEAD":
-        head_resp = Response("", mimetype="text/event-stream")
-        head_resp.headers["Cache-Control"] = "no-cache"
-        head_resp.headers["X-Accel-Buffering"] = "no"
-        return head_resp
+        return _make_sse_response("")
 
     application = current_app.config.get("TMD_APPLICATION")
     flask_app = current_app._get_current_object()  # pylint: disable=protected-access
@@ -129,16 +167,20 @@ def events():
     released = False
 
     def _release_slot() -> None:
-        global _active_streams  # pylint: disable=global-statement
+        # pylint: disable=global-statement
+        global _active_streams, _cache_payload, _cache_time
         nonlocal released
         with _stream_lock:
             if released:
                 return
             released = True
             _active_streams = max(0, _active_streams - 1)
+            if _active_streams == 0:
+                _cache_payload = None
+                _cache_time = 0.0
 
     def generate():
-        last_payload = None
+        last_digest: Optional[bytes] = None
         last_heartbeat = time.monotonic()
         try:
             while True:
@@ -165,8 +207,11 @@ def events():
                     time.sleep(POLL_INTERVAL_SECONDS)
                     continue
 
-                if payload != last_payload:
-                    last_payload = payload
+                digest = hashlib.blake2b(
+                    payload.encode("utf-8"), digest_size=16
+                ).digest()
+                if digest != last_digest:
+                    last_digest = digest
                     last_heartbeat = now
                     yield f"event: snapshot\ndata: {payload}\n\n"
                 elif now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
@@ -176,11 +221,7 @@ def events():
         finally:
             _release_slot()
 
-    response = Response(generate(), mimetype="text/event-stream")
-    response.call_on_close(_release_slot)
-    response.headers["Cache-Control"] = "no-cache"
-    response.headers["X-Accel-Buffering"] = "no"
-    return response
+    return _make_sse_response(generate(), _release_slot)
 
 
 @events_bp.route("/logs/stream")
@@ -199,31 +240,13 @@ def log_stream_events():
             403,
         )
 
-    raw_after = request.args.get("after_id") or request.headers.get("Last-Event-ID")
-    level = request.args.get("level", "").strip().upper()
-    query = request.args.get("q", "")[:256]
-    try:
-        cursor = int(raw_after) if raw_after not in (None, "") else 0
-    except ValueError:
-        return (
-            jsonify(
-                {"error": "invalid_request", "message": "after_id must be an integer"}
-            ),
-            400,
-        )
-    if level and level not in log_stream.VALID_LOG_LEVELS:
-        return (
-            jsonify(
-                {"error": "invalid_request", "message": "unsupported log level filter"}
-            ),
-            400,
-        )
+    params, error_response = _parse_log_stream_params()
+    if error_response is not None or params is None:
+        return error_response
+    cursor, level, query = params
 
     if request.method == "HEAD":
-        head_resp = Response("", mimetype="text/event-stream")
-        head_resp.headers["Cache-Control"] = "no-cache"
-        head_resp.headers["X-Accel-Buffering"] = "no"
-        return head_resp
+        return _make_sse_response("")
 
     application = current_app.config.get("TMD_APPLICATION")
     flask_app = current_app._get_current_object()  # pylint: disable=protected-access
@@ -299,14 +322,12 @@ def log_stream_events():
                         )
                         yield f"id: {local_cursor}\nevent: logs\ndata: {data}\n\n"
                         continue
+                    if level or query:
+                        time.sleep(0.05)
                 if now - last_heartbeat >= HEARTBEAT_INTERVAL_SECONDS:
                     last_heartbeat = now
                     yield ": heartbeat\n\n"
         finally:
             _release_log_slot()
 
-    response = Response(generate(), mimetype="text/event-stream")
-    response.call_on_close(_release_log_slot)
-    response.headers["Cache-Control"] = "no-cache"
-    response.headers["X-Accel-Buffering"] = "no"
-    return response
+    return _make_sse_response(generate(), _release_log_slot)

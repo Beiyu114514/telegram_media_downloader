@@ -599,6 +599,9 @@ def subscription_detail(sub_id: str):  # pylint: disable=too-many-return-stateme
             return _error("not_found", "subscription not found", 404)
         scheduler = getattr(application, "scheduler", None)
         if scheduler is not None:
+            discard_fn = getattr(scheduler, "discard_subscription", None)
+            if callable(discard_fn):
+                discard_fn(sub_id)
             scheduler.wake()
         return jsonify({"deleted": sub_id, "items": subscriptions.list_subscriptions()})
 

@@ -167,4 +167,26 @@ describe('PullDrawer', () => {
     expect(wrapper.emitted('created')).toHaveLength(1)
     expect(wrapper.emitted('close')).toHaveLength(1)
   })
+
+  it('aborts in-flight history preview request on unmount', async () => {
+    let previewSignal: AbortSignal | undefined
+    mockedApi.previewHistory.mockImplementation((_payload, signal) => {
+      previewSignal = signal
+      return new Promise(() => {})
+    })
+
+    const wrapper = mount(PullDrawer, {
+      props: { open: true, presets: samplePresets },
+    })
+    await wrapper.find('#pull-chat').setValue('@demo')
+    const previewBtn = wrapper
+      .findAll('button')
+      .find((btn) => btn.text().includes('Preview') || btn.text().includes('预览'))!
+    await previewBtn.trigger('click')
+
+    expect(previewSignal).toBeDefined()
+    expect(previewSignal?.aborted).toBe(false)
+    wrapper.unmount()
+    expect(previewSignal?.aborted).toBe(true)
+  })
 })
