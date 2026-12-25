@@ -757,6 +757,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
     connection: Optional[Any]
     ping_task: Any
     recv_task: Any
+    ACK_FLUSH_DELAY = 0.5
 
     def __init__(  # pylint: disable=too-many-arguments
         self,
@@ -792,6 +793,7 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         self._min_evicted_msg_id: int = 0
         self._dispatch_task: Optional[asyncio.Task[Any]] = None
         self._ack_task: Optional[asyncio.Task[Any]] = None
+        self._ack_flush_event: Optional[asyncio.Event] = None
         self._update_tasks: set[asyncio.Task[Any]] = set()
 
     @property
@@ -846,6 +848,12 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         if event is not None:
             try:
                 event.set()
+            except RuntimeError:
+                pass
+        ack_event = getattr(self, "_ack_flush_event", None)
+        if ack_event is not None:
+            try:
+                ack_event.set()
             except RuntimeError:
                 pass
         task = getattr(self, "_restart_task", None)
@@ -984,6 +992,9 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
         pending_acks = getattr(self, "pending_acks", None)
         if pending_acks is not None:
             pending_acks.clear()
+        ack_flush_event = getattr(self, "_ack_flush_event", None)
+        if ack_flush_event is not None:
+            ack_flush_event.clear()
         self._min_evicted_msg_id = 0
         ping_event = getattr(self, "ping_task_event", None)
         if ping_event is not None:
@@ -1225,6 +1236,9 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             if getattr(self, "_closing", False):
                 break
 
+            if self.pending_acks:
+                self._schedule_ack_flush(immediate=True)
+
             try:
                 await self.send(
                     raw.functions.PingDelayDisconnect(
@@ -1338,26 +1352,65 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
 
         return result
 
-    async def _flush_pending_acks(self) -> None:
-        """Send batched MsgsAck off the packet-dispatch critical path."""
-        while not getattr(self, "_closing", False) and self.pending_acks:
-            ack_ids = list(self.pending_acks)
-            self.pending_acks.clear()
-            try:
-                await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
-            except OSError:
-                if not getattr(self, "_closing", False):
-                    self.pending_acks.update(ack_ids)
-                return
-            except Exception:  # pylint: disable=broad-except
-                return
-            if len(self.pending_acks) < self.ACKS_THRESHOLD:
-                return
+    def _get_ack_flush_event(self) -> asyncio.Event:
+        """Lazily bind the immediate-ACK wakeup event to the active event loop."""
+        event = getattr(self, "_ack_flush_event", None)
+        if event is None:
+            event = asyncio.Event()
+            self._ack_flush_event = event
+        return event
 
-    def _schedule_ack_flush(self) -> None:
-        """Launch a single-flight MsgsAck flush task if none is running."""
-        if getattr(self, "_closing", False):
+    async def _flush_pending_acks(self) -> None:
+        """Send batched MsgsAck off the packet-dispatch critical path.
+
+        Flushes immediately when ``pending_acks`` reaches ``ACKS_THRESHOLD`` or
+        when an immediate flush is requested (e.g. stale replayed messages or
+        periodic ping).  Smaller batches coalesce for up to ``ACK_FLUSH_DELAY``
+        seconds before flushing so unacknowledged messages do not linger across
+        idle periods and trigger stale replay loops on reconnect.
+        """
+        flush_event = self._get_ack_flush_event()
+        try:
+            while not getattr(self, "_closing", False) and self.pending_acks:
+                if (
+                    len(self.pending_acks) < self.ACKS_THRESHOLD
+                    and not flush_event.is_set()
+                ):
+                    delay = float(getattr(self, "ACK_FLUSH_DELAY", 0.5) or 0.0)
+                    if delay > 0:
+                        try:
+                            await asyncio.wait_for(flush_event.wait(), timeout=delay)
+                        except asyncio.TimeoutError:
+                            pass
+                flush_event.clear()
+
+                if getattr(self, "_closing", False) or not self.pending_acks:
+                    return
+
+                ack_ids = list(self.pending_acks)
+                self.pending_acks.clear()
+                try:
+                    await self.send(raw.types.MsgsAck(msg_ids=ack_ids), False)
+                except OSError:
+                    if not getattr(self, "_closing", False):
+                        self.pending_acks.update(ack_ids)
+                    return
+                except Exception:  # pylint: disable=broad-except
+                    return
+        finally:
+            try:
+                current = asyncio.current_task()
+            except RuntimeError:
+                current = None
+            if current is not None and getattr(self, "_ack_task", None) is current:
+                self._ack_task = None
+
+    def _schedule_ack_flush(self, *, immediate: bool = False) -> None:
+        """Launch or wake the single-flight MsgsAck flush task."""
+        if getattr(self, "_closing", False) or not self.pending_acks:
             return
+        if immediate or len(self.pending_acks) >= self.ACKS_THRESHOLD:
+            self._get_ack_flush_event().set()
         existing = getattr(self, "_ack_task", None)
         if existing is not None and not existing.done():
             return
@@ -1377,6 +1430,68 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             self.auth_key_id,
         )
 
+    def _validate_incoming_msg_id(
+        self,
+        msg: Any,
+        stored_set: set[int],
+        *,
+        is_content_related: bool,
+    ) -> bool:
+        """Validate replay/timestamp guards for one message.
+
+        Returns ``True`` when the message should be stored and dispatched, or
+        ``False`` when it is a stale replayed content-related message that
+        should only be acknowledged and ignored.
+        """
+        if len(self.stored_msg_ids) > Session.STORED_MSG_IDS_MAX_SIZE:
+            evict = Session.STORED_MSG_IDS_MAX_SIZE // 2
+            evicted_slice = self.stored_msg_ids[:evict]
+            if evicted_slice:
+                self._min_evicted_msg_id = max(
+                    int(self._min_evicted_msg_id),
+                    int(evicted_slice[-1]),
+                )
+                for old_id in evicted_slice:
+                    stored_set.discard(old_id)
+            del self.stored_msg_ids[:evict]
+
+        min_evicted = int(self._min_evicted_msg_id)
+        if self.stored_msg_ids or min_evicted:
+            if min_evicted and msg.msg_id <= min_evicted:
+                raise SecurityCheckMismatch(
+                    "The msg_id is lower than the evicted replay watermark"
+                )
+            if msg.msg_id in stored_set:
+                raise SecurityCheckMismatch(
+                    "The msg_id is equal to any of the stored values"
+                )
+
+        time_diff = (msg.msg_id - MsgId()) / 2**32
+        if is_content_related and time_diff < -300:
+            # Telegram replays unacknowledged content-related messages when a
+            # connection is re-established on the same session.  If the prior
+            # connection stayed idle past the 300s window, acknowledge and
+            # ignore them instead of closing the fresh connection forever.
+            _session_log.debug(
+                "Ignoring stale replayed message %s (age=%.1fs)",
+                msg.msg_id,
+                -time_diff,
+            )
+            return False
+
+        if self.stored_msg_ids or min_evicted:
+            if time_diff > 30:
+                raise SecurityCheckMismatch(
+                    "The msg_id belongs to over 30 seconds in the future. "
+                    "Most likely the client time has to be synchronized."
+                )
+            if time_diff < -300:
+                raise SecurityCheckMismatch(
+                    "The msg_id belongs to over 300 seconds in the past. "
+                    "Most likely the client time has to be synchronized."
+                )
+        return True
+
     async def _dispatch_packet(self, data: Any) -> None:
         """Run O(1) replay checks and dispatch one unpacked packet in arrival order."""
         messages = data.body.messages if isinstance(data.body, MsgContainer) else [data]
@@ -1386,52 +1501,28 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
             stored_set = set(self.stored_msg_ids)
             self._stored_msg_ids_set = stored_set
 
+        has_stale_replayed = False
+
         for msg in messages:
-            if msg.seq_no % 2 != 0:
+            is_content_related = msg.seq_no % 2 != 0
+            if is_content_related:
                 if msg.msg_id in self.pending_acks:
                     continue
                 self.pending_acks.add(msg.msg_id)
 
             try:
-                if len(self.stored_msg_ids) > Session.STORED_MSG_IDS_MAX_SIZE:
-                    evict = Session.STORED_MSG_IDS_MAX_SIZE // 2
-                    evicted_slice = self.stored_msg_ids[:evict]
-                    if evicted_slice:
-                        self._min_evicted_msg_id = max(
-                            int(self._min_evicted_msg_id),
-                            int(evicted_slice[-1]),
-                        )
-                        for old_id in evicted_slice:
-                            stored_set.discard(old_id)
-                    del self.stored_msg_ids[:evict]
-
-                min_evicted = int(self._min_evicted_msg_id)
-                if self.stored_msg_ids or min_evicted:
-                    if min_evicted and msg.msg_id <= min_evicted:
-                        raise SecurityCheckMismatch(
-                            "The msg_id is lower than the evicted replay watermark"
-                        )
-                    if msg.msg_id in stored_set:
-                        raise SecurityCheckMismatch(
-                            "The msg_id is equal to any of the stored values"
-                        )
-                    time_diff = (msg.msg_id - MsgId()) / 2**32
-                    if time_diff > 30:
-                        raise SecurityCheckMismatch(
-                            "The msg_id belongs to over 30 seconds in the future. "
-                            "Most likely the client time has to be synchronized."
-                        )
-                    if time_diff < -300:
-                        raise SecurityCheckMismatch(
-                            "The msg_id belongs to over 300 seconds in the past. "
-                            "Most likely the client time has to be synchronized."
-                        )
+                should_process = self._validate_incoming_msg_id(
+                    msg, stored_set, is_content_related=is_content_related
+                )
             except SecurityCheckMismatch as exc:
                 _session_log.info("Discarding packet: %s", exc)
                 connection = getattr(self, "connection", None)
                 if connection is not None:
                     await connection.close()
                 return
+            if not should_process:
+                has_stale_replayed = True
+                continue
             bisect.insort(self.stored_msg_ids, msg.msg_id)
             stored_set.add(msg.msg_id)
 
@@ -1446,9 +1537,10 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 continue
 
             msg_id = None
-            if isinstance(
-                msg.body, (raw.types.BadMsgNotification, raw.types.BadServerSalt)
-            ):
+            if isinstance(msg.body, raw.types.BadServerSalt):
+                self.salt = msg.body.new_server_salt
+                msg_id = msg.body.bad_msg_id
+            elif isinstance(msg.body, raw.types.BadMsgNotification):
                 msg_id = msg.body.bad_msg_id
             elif isinstance(msg.body, (FutureSalts, raw.types.RpcResult)):
                 msg_id = msg.body.req_msg_id
@@ -1461,8 +1553,8 @@ class ResilientSession(Session):  # pylint: disable=too-many-instance-attributes
                 self.results[msg_id].value = getattr(msg.body, "result", msg.body)
                 self.results[msg_id].event.set()
 
-        if len(self.pending_acks) >= self.ACKS_THRESHOLD:
-            self._schedule_ack_flush()
+        if self.pending_acks:
+            self._schedule_ack_flush(immediate=has_stale_replayed)
 
     async def handle_packet(self, packet: bytes) -> None:
         """Unpack incoming MTProto packets with minimal copies and O(1) replay checks."""

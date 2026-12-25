@@ -1698,6 +1698,250 @@ class Wave2PerformanceOptimizationsTestCase(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_resilient_session_acks_and_ignores_stale_replayed_messages(self):
+        import time as _time  # pylint: disable=import-outside-toplevel
+
+        auth_key = os.urandom(256)
+        session_id = os.urandom(8)
+
+        async def _run():
+            closed = {"count": 0}
+            acked_batches: list[list[int]] = []
+            ack_sent = asyncio.Event()
+            handle_updates = mock.AsyncMock()
+            fake_client = SimpleNamespace(
+                disconnect_handler=None, handle_updates=handle_updates
+            )
+            sess = fd.ResilientSession(
+                fake_client, dc_id=5, auth_key=auth_key, test_mode=False, is_media=False
+            )
+            sess.session_id = session_id
+            sess.salt = 42
+            sess.loop = asyncio.get_running_loop()
+            sess.is_started.set()
+
+            async def _close():
+                closed["count"] += 1
+
+            async def _capture_send(data, wait_response=True, timeout=15):
+                if isinstance(data, raw.types.MsgsAck):
+                    acked_batches.append(list(data.msg_ids))
+                    ack_sent.set()
+                return None
+
+            sess.connection = SimpleNamespace(close=_close, send=mock.AsyncMock())
+            sess.send = _capture_send  # type: ignore[method-assign]
+
+            now_s = int(_time.time())
+            stale_1 = ((now_s - 600) << 32) | 1
+            stale_2 = ((now_s - 599) << 32) | 1
+            fresh_id = (now_s << 32) | 1
+
+            # 1) Server replays two stale (>300s old) content-related messages
+            # on a fresh reconnected session (NewSessionCreated + RpcResult).
+            stale_new_session = Message(
+                body=raw.types.NewSessionCreated(
+                    first_msg_id=stale_1, unique_id=12345, server_salt=777
+                ),
+                msg_id=stale_1,
+                seq_no=1,
+                length=32,
+            )
+            stale_rpc = Message(
+                body=raw.types.RpcResult(
+                    req_msg_id=999999,
+                    result=raw.types.Pong(msg_id=999999, ping_id=1),
+                ),
+                msg_id=stale_2,
+                seq_no=3,
+                length=32,
+            )
+            stale_waiter = SimpleNamespace(event=asyncio.Event(), value=None)
+            sess.results[999999] = stale_waiter
+
+            await sess._dispatch_packet(
+                stale_new_session
+            )  # pylint: disable=protected-access
+            await sess._dispatch_packet(stale_rpc)  # pylint: disable=protected-access
+
+            # Connection must stay open, stale messages are not stored/dispatched,
+            # and they are immediately acknowledged so the server stops replaying.
+            self.assertEqual(closed["count"], 0)
+            self.assertEqual(sess.stored_msg_ids, [])
+            self.assertFalse(stale_waiter.event.is_set())
+            handle_updates.assert_not_called()
+
+            await asyncio.wait_for(ack_sent.wait(), timeout=0.5)
+            if sess._ack_task is not None:  # pylint: disable=protected-access
+                await asyncio.wait_for(
+                    sess._ack_task, timeout=0.5
+                )  # pylint: disable=protected-access
+            all_acked = {mid for batch in acked_batches for mid in batch}
+            self.assertEqual(all_acked, {stale_1, stale_2})
+            self.assertEqual(sess.pending_acks, set())
+
+            # 2) Fresh traffic continues normally on the same connection.
+            fresh_waiter = SimpleNamespace(event=asyncio.Event(), value=None)
+            sess.results[fresh_id - 1] = fresh_waiter
+            fresh_pong = Message(
+                body=raw.types.Pong(msg_id=fresh_id - 1, ping_id=7),
+                msg_id=fresh_id,
+                seq_no=0,
+                length=16,
+            )
+            await sess._dispatch_packet(fresh_pong)  # pylint: disable=protected-access
+            self.assertEqual(closed["count"], 0)
+            self.assertTrue(fresh_waiter.event.is_set())
+            self.assertEqual(sess.stored_msg_ids, [fresh_id])
+
+            # 3) A stale content-related replay arriving AFTER stored_msg_ids
+            # is populated is still ACKed and ignored without closing.
+            ack_sent.clear()
+            stale_3 = ((now_s - 500) << 32) | 1
+            stale_update = Message(
+                body=raw.types.UpdatesTooLong(),
+                msg_id=stale_3,
+                seq_no=5,
+                length=16,
+            )
+            await sess._dispatch_packet(
+                stale_update
+            )  # pylint: disable=protected-access
+            self.assertEqual(closed["count"], 0)
+            await asyncio.wait_for(ack_sent.wait(), timeout=0.5)
+            if sess._ack_task is not None:  # pylint: disable=protected-access
+                await asyncio.wait_for(
+                    sess._ack_task, timeout=0.5
+                )  # pylint: disable=protected-access
+            all_acked = {mid for batch in acked_batches for mid in batch}
+            self.assertIn(stale_3, all_acked)
+            handle_updates.assert_not_called()
+
+            # 4) BadServerSalt for a fire-and-forget send still updates salt.
+            salt_msg = Message(
+                body=raw.types.BadServerSalt(
+                    bad_msg_id=123456,
+                    bad_msg_seqno=0,
+                    error_code=48,
+                    new_server_salt=987654321,
+                ),
+                msg_id=(now_s << 32) | 5,
+                seq_no=0,
+                length=32,
+            )
+            await sess._dispatch_packet(salt_msg)  # pylint: disable=protected-access
+            self.assertEqual(sess.salt, 987654321)
+            self.assertEqual(closed["count"], 0)
+
+            # 5) Stale non-content-related packet (even seq_no) still trips
+            # the replay/clock-skew guard once stored_msg_ids is non-empty.
+            stale_non_content = Message(
+                body=raw.types.Pong(msg_id=1, ping_id=2),
+                msg_id=((now_s - 450) << 32) | 1,
+                seq_no=2,
+                length=16,
+            )
+            await sess._dispatch_packet(
+                stale_non_content
+            )  # pylint: disable=protected-access
+            self.assertEqual(closed["count"], 1)
+
+        asyncio.run(_run())
+
+    def test_resilient_session_flushes_small_pending_acks_without_lingering(self):
+        import time as _time  # pylint: disable=import-outside-toplevel
+
+        auth_key = os.urandom(256)
+        session_id = os.urandom(8)
+
+        async def _run():
+            acked_batches: list[list[int]] = []
+            first_send_entered = asyncio.Event()
+            allow_first_send = asyncio.Event()
+            fake_client = SimpleNamespace(
+                disconnect_handler=None, handle_updates=mock.AsyncMock()
+            )
+            sess = fd.ResilientSession(
+                fake_client, dc_id=5, auth_key=auth_key, test_mode=False, is_media=False
+            )
+            sess.session_id = session_id
+            sess.salt = 42
+            sess.loop = asyncio.get_running_loop()
+            sess.ACK_FLUSH_DELAY = 0.02
+            sess.is_started.set()
+            sess.connection = SimpleNamespace(
+                close=mock.AsyncMock(), send=mock.AsyncMock()
+            )
+
+            async def _fake_send(data, wait_response=True, timeout=15):
+                if isinstance(data, raw.types.MsgsAck):
+                    if not first_send_entered.is_set():
+                        first_send_entered.set()
+                        await allow_first_send.wait()
+                    acked_batches.append(list(data.msg_ids))
+                return None
+
+            sess.send = _fake_send  # type: ignore[method-assign]
+
+            now_s = int(_time.time())
+            mid_1 = (now_s << 32) | 1
+            mid_2 = (now_s << 32) | 5
+            mid_3 = (now_s << 32) | 9
+
+            # Only 2 messages (< ACKS_THRESHOLD = 10) arrive after connect.
+            await sess._dispatch_packet(
+                Message(
+                    body=raw.types.NewSessionCreated(
+                        first_msg_id=mid_1, unique_id=1, server_salt=42
+                    ),
+                    msg_id=mid_1,
+                    seq_no=1,
+                    length=32,
+                )
+            )  # pylint: disable=protected-access
+            await sess._dispatch_packet(
+                Message(
+                    body=raw.types.RpcResult(
+                        req_msg_id=10,
+                        result=raw.types.Pong(msg_id=10, ping_id=1),
+                    ),
+                    msg_id=mid_2,
+                    seq_no=3,
+                    length=32,
+                )
+            )  # pylint: disable=protected-access
+
+            # Coalesced into one flush once ACK_FLUSH_DELAY elapses.
+            await asyncio.wait_for(first_send_entered.wait(), timeout=0.5)
+
+            # While the first MsgsAck send is in flight, a 3rd message arrives.
+            await sess._dispatch_packet(
+                Message(
+                    body=raw.types.RpcResult(
+                        req_msg_id=11,
+                        result=raw.types.Pong(msg_id=11, ping_id=2),
+                    ),
+                    msg_id=mid_3,
+                    seq_no=5,
+                    length=32,
+                )
+            )  # pylint: disable=protected-access
+            allow_first_send.set()
+
+            if sess._ack_task is not None:  # pylint: disable=protected-access
+                await asyncio.wait_for(
+                    sess._ack_task, timeout=0.5
+                )  # pylint: disable=protected-access
+
+            self.assertEqual(
+                [set(batch) for batch in acked_batches],
+                [{mid_1, mid_2}, {mid_3}],
+            )
+            self.assertEqual(sess.pending_acks, set())
+            self.assertIsNone(sess._ack_task)  # pylint: disable=protected-access
+
+        asyncio.run(_run())
+
     def test_pool_lock_free_parallel_acquire_nonblocking_release_and_salt_reuse(self):
         import time as _time  # pylint: disable=import-outside-toplevel
 
